@@ -1,5 +1,5 @@
 /**
- * Cloudflare Pages Edge Function: /api/yt-music (v109)
+ * Cloudflare Pages Edge Function: /api/yt-music (v110)
  *
  * Zero-dependency Edge API powering Manifestudio YT Music:
  *  - action=search    : Parallel YouTube Music (WEB_REMIX) + YouTube Web (WEB) InnerTube search
@@ -522,34 +522,71 @@ const AUDIO_NOISE_SET = new Set([
   'mp3', 'youtube', 'topic', 'version', 'ver', 'full', 'lagu', 'terbaru', 'viral', 'feat', 'ft',
   'records', 'entertainment', 'channel', 'indonesia', 'live', 'tiktok', 'trend', 'trending',
   'preset', 'bass', 'horeg', 'kane', 'song', 'clip', '2024', '2025', '2026', '2027', 'terpopuler',
+  'remix', 'breakbeat', 'mashup', 'slow', 'slowed', 'reverb', 'sound', 'jj', 'jedag', 'jedug',
+  'funkot', 'fvnky', 'style', 'rmx', 'team', 'fyp', 'nonstop', 'edit',
 ]);
+
+function collapseRepeatedPhrases(text) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length < 4) return words.join(' ');
+  const out = [...words];
+  for (let span = 5; span >= 2; span -= 1) {
+    let i = 0;
+    while (i + span * 2 <= out.length) {
+      let same = true;
+      for (let k = 0; k < span; k += 1) {
+        if (out[i + k].toLowerCase() !== out[i + span + k].toLowerCase()) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        out.splice(i + span, span);
+      } else {
+        i += 1;
+      }
+    }
+  }
+  return out.join(' ');
+}
+
+function isPurePromoChunk(chunk) {
+  const clean = String(chunk || '').trim();
+  if (!clean) return true;
+  if (/^(?:musik|lagu|lanjutan|kumpulan)\s+viral\b/i.test(clean)) return true;
+  const tokens = normalizeTokens(clean);
+  if (tokens.length === 0) return true;
+  const nonNoise = tokens.filter((t) => !AUDIO_NOISE_SET.has(t) && t !== 'dj');
+  return nonNoise.length === 0;
+}
 
 export function extractPrimarySongTitle(rawTitle) {
   let s = String(rawTitle || '').normalize('NFKC').trim();
   if (!s) return '';
   // Remove bracketed/parenthesized metadata tags like (Official Music Video), [HD], etc.
   s = s.replace(/\([^)]*\)|\[[^\]]*\]|【[^】]*】/g, ' ');
-  // Split off mashup/event/channel suffixes separated by ||, |, //, •, or long dashes
-  const parts = s.split(/\s*(?:\|\||\|+|\/\/+|•|—)\s*/).map((p) => p.trim()).filter(Boolean);
-  // Skip pure promo prefixes like "MUSIK VIRAL ALA DRACIN!" if a real song title follows
-  let primary = parts[0] || s;
-  if (
-    parts.length > 1 &&
-    /^(?:musik|lagu|lanjutan|kumpulan)\s+viral\b/i.test(primary)
-  ) {
-    primary = parts[1];
-  }
+  // Split off mashup/event/channel/emoji suffixes separated by ||, |, //, •, —, or decorative emojis
+  const parts = s
+    .split(/\s*(?:\|\||\|+|\/\/+|•|—|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]+)\s*/u)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  // Skip pure promo prefixes like "MUSIK VIRAL ALA DRACIN!" or "DJ TIKTOK TERBARU 2026" if a real song title follows
+  let primary = parts.find((p) => !isPurePromoChunk(p)) || parts[0] || s;
   primary = primary.replace(/^(?:musik|lagu|lanjutan)\s+viral[^!-]*[!:-]\s*/i, '');
   // If a DJ/Mashup title chains multiple tracks with " X ", keep the first primary track when it already has >= 3 words
   const xParts = primary.split(/\s+[xX×]\s+/).map((p) => p.trim()).filter(Boolean);
   if (xParts.length > 1 && xParts[0].split(/\s+/).length >= 3) {
     primary = xParts[0];
   }
-  // Strip trailing viral/promo filler words that pollute SoundCloud/Audius search
+  // Strip trailing/inline viral & DJ genre filler words that pollute SoundCloud/Audius search
   primary = primary
-    .replace(/\b(?:official\s+(?:music\s+)?video|video\s+clip(?:\s+music)?|lyric\s+video|full\s+(?:song|bass|album)|viral\s+tiktok(?:\s+terbaru)?|trend\s+tiktok|preset|terbaru\s*20\d\d|20\d\d)\b/gi, ' ')
+    .replace(
+      /\b(?:official\s+(?:music\s+)?video|video\s+clip(?:\s+music)?|lyric\s+video|full\s+(?:song|bass|album)|viral\s+tiktok(?:\s+terbaru)?|trend\s+tiktok|remix\s+breakbeat|breakbeat|sound\s+jj|jedag\s+jedug|preset|terbaru|viral|tiktok|fyp|20\d\d)\b/gi,
+      ' '
+    )
     .replace(/\s+/g, ' ')
     .trim();
+  primary = collapseRepeatedPhrases(primary);
   return primary || s.replace(/\s+/g, ' ').trim();
 }
 
@@ -569,17 +606,20 @@ function compactAlphaNum(raw) {
 export function scoreAudioCandidateMatch(target, candidate) {
   if (!target?.title || !candidate?.title) return 0;
   const candDur = Number(candidate.duration || 0);
-  if (candDur < 75 || candDur > 900) return 0;
+  // Strict lower bound (>= 75s) to block all 30s previews; allow up to 30m for full DJ mixes
+  if (candDur < 75 || candDur > 1800) return 0;
 
   const targetLower = `${target.title} ${target.artist || ''}`.toLowerCase();
   const candLower = `${candidate.title} ${candidate.artist || ''}`.toLowerCase();
-  const targetWantsRemix = /\b(dj|remix|koplo|mashup|breakbeat|slowed|reverb|sped|cover|pop punk|acoustic|akustik|karaoke|instrumental|jedag|jedug|bootleg|funkot|fvnky)\b/i.test(
+  const targetWantsRemix = /\b(dj|remix|rmx|koplo|mashup|breakbeat|slowed|reverb|sped|cover|pop punk|acoustic|akustik|karaoke|instrumental|jedag|jedug|bootleg|funkot|fvnky|nonstop)\b/i.test(
     targetLower
   );
 
   const targetDur = Number(target.duration || 0);
-  const maxDurDiff = targetWantsRemix ? 185 : 120;
-  if (targetDur > 0 && Math.abs(targetDur - candDur) > maxDurDiff) return 0;
+  // Looped YouTube DJ/nonstop mixes (>= 7 min) frequently match the original 2.5–15 min full track on SoundCloud
+  const isLoopedDjMix = targetWantsRemix && targetDur >= 420 && candDur >= 150;
+  const maxDurDiff = targetWantsRemix ? (candDur >= 140 ? 240 : 185) : 120;
+  if (targetDur > 0 && !isLoopedDjMix && Math.abs(targetDur - candDur) > maxDurDiff) return 0;
 
   const primaryTitle = extractPrimarySongTitle(target.title);
   const primaryTokens = extractCoreTokens(primaryTitle);
@@ -587,6 +627,7 @@ export function scoreAudioCandidateMatch(target, candidate) {
   const targetArtistCore = extractCoreTokens(target.artist || '');
 
   const candTitleTokens = normalizeTokens(candidate.title);
+  const candCoreTokens = extractCoreTokens(candidate.title);
   const candTitleSet = new Set(candTitleTokens);
   const candTitleCompact = compactAlphaNum(candidate.title);
   const candAllSet = new Set(normalizeTokens(`${candidate.title} ${candidate.artist || ''}`));
@@ -607,15 +648,39 @@ export function scoreAudioCandidateMatch(target, candidate) {
 
   const primaryHits = countHits(primaryTokens);
   const fullHits = countHits(fullTokens);
-  const usePrimary = primaryTokens.length > 0 && (primaryHits / primaryTokens.length) >= (fullTokens.length > 0 ? fullHits / fullTokens.length : 0);
+  const usePrimary =
+    primaryTokens.length > 0 &&
+    primaryHits / primaryTokens.length >= (fullTokens.length > 0 ? fullHits / fullTokens.length : 0);
   const activeTokens = usePrimary ? primaryTokens : fullTokens;
   const titleHits = usePrimary ? primaryHits : fullHits;
 
   if (activeTokens.length === 0) return 0;
 
-  // Also detect exact compact-phrase match (handles Indonesian spacing like "goyangan mu" vs "goyanganmu")
+  // Detect exact compact-phrase match (handles Indonesian spacing like "goyangan mu" vs "goyanganmu" or "di cari" vs "dicari")
   const primaryCompact = compactAlphaNum(primaryTitle);
-  const hasCompactPhraseMatch = primaryCompact.length >= 8 && candTitleCompact.includes(primaryCompact);
+  const targetCompact = compactAlphaNum(target.title);
+  const hasCompactPhraseMatch =
+    (primaryCompact.length >= 8 && candTitleCompact.includes(primaryCompact)) ||
+    (candTitleCompact.length >= 10 && targetCompact.includes(candTitleCompact));
+
+  // Reverse containment for mashup titles (e.g. target "DJ BOSAN DENGAN GOYANGANMU BANG JONO" vs candidate "BOSAN DENGAN GOYANGANMU")
+  const activeSet = new Set(activeTokens);
+  let candInTargetHits = 0;
+  for (const cTok of candCoreTokens) {
+    if (
+      activeSet.has(cTok) ||
+      (cTok.length >= 4 && activeTokens.some((w) => w.startsWith(cTok) || cTok.startsWith(w))) ||
+      (cTok.length >= 4 && targetCompact.includes(cTok))
+    ) {
+      candInTargetHits += 1;
+    }
+  }
+  const hasMashupSubsongMatch =
+    targetWantsRemix &&
+    activeTokens.length >= 4 &&
+    candCoreTokens.length >= 3 &&
+    candInTargetHits >= 3 &&
+    candInTargetHits / candCoreTokens.length >= 0.75;
 
   const requiredHits =
     activeTokens.length === 1
@@ -623,7 +688,7 @@ export function scoreAudioCandidateMatch(target, candidate) {
       : activeTokens.length === 2
       ? 2
       : Math.max(2, Math.ceil(activeTokens.length * 0.6));
-  if (!hasCompactPhraseMatch && titleHits < requiredHits) return 0;
+  if (!hasCompactPhraseMatch && !hasMashupSubsongMatch && titleHits < requiredHits) return 0;
 
   let artistHits = 0;
   for (const tok of targetArtistCore) {
@@ -635,12 +700,17 @@ export function scoreAudioCandidateMatch(target, candidate) {
     targetArtistCore.length > 0 &&
     artistHits === 0 &&
     !hasCompactPhraseMatch &&
+    !hasMashupSubsongMatch &&
     titleHits < 3
   ) {
     return 0;
   }
 
-  let score = titleHits * 22 + artistHits * 15 + (hasCompactPhraseMatch ? 24 : 0);
+  let score =
+    titleHits * 22 +
+    artistHits * 15 +
+    (hasCompactPhraseMatch ? 24 : 0) +
+    (hasMashupSubsongMatch ? 12 : 0);
   if (targetDur > 0) {
     const diff = Math.abs(targetDur - candDur);
     if (diff <= 10) score += 20;
@@ -655,18 +725,18 @@ export function scoreAudioCandidateMatch(target, candidate) {
     if (/\b(dj|remix|bootleg|jedag|jedug|koplo|pop punk)\b/i.test(candLower)) score -= 18;
     if (/\b(cover)\b/i.test(candLower)) score -= 14;
     if (/\b(original|official|asli)\b/i.test(candLower)) score += 8;
-  } else if (/\b(dj|remix|koplo|mashup|breakbeat|bootleg|kane|fvnky)\b/i.test(candLower)) {
+  } else if (/\b(dj|remix|rmx|koplo|mashup|breakbeat|bootleg|kane|fvnky)\b/i.test(candLower)) {
     score += 10;
   }
 
   return Math.max(0, score);
 }
 
-function buildEdgeAudioLookupQueries(target) {
+export function buildEdgeAudioLookupQueries(target) {
   const primaryTitle = extractPrimarySongTitle(target.title);
   const cleanArtist = String(target.artist || '')
     .replace(/\s*-\s*Topic$/i, '')
-    .replace(/\b(?:official|records|music|entertainment|channel|vevo|tv|pencarian\s+yt\s+music)\b/gi, ' ')
+    .replace(/\b(?:official|records|music|entertainment|channel|vevo|tv|pencarian\s+yt\s+music|rmx\s+team)\b/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -678,17 +748,37 @@ function buildEdgeAudioLookupQueries(target) {
     }
   };
 
-  if (primaryTitle && cleanArtist && !primaryTitle.toLowerCase().includes(cleanArtist.toLowerCase())) {
+  const primaryWords = primaryTitle.split(/\s+/).filter(Boolean);
+  if (
+    primaryTitle &&
+    cleanArtist &&
+    primaryWords.length <= 5 &&
+    !primaryTitle.toLowerCase().includes(cleanArtist.toLowerCase())
+  ) {
     pushQ(`${primaryTitle} ${cleanArtist}`);
   }
-  pushQ(primaryTitle);
+  pushQ(primaryWords.slice(0, 7).join(' '));
 
-  // Also try compacting trailing separated Indonesian pronouns like "goyangan mu" -> "goyanganmu"
-  if (/\b(goyangan|bayangan|senyuman|pelukan|kenangan)\s+mu\b/i.test(primaryTitle)) {
-    pushQ(primaryTitle.replace(/\b(goyangan|bayangan|senyuman|pelukan|kenangan)\s+mu\b/gi, '$1mu'));
+  // If title mentions MASHUP in the middle (e.g. "DJ BANG JONO MASHUP BOSAN DENGAN GOYANGANMU"), query the second half too
+  const mashupMatch = primaryTitle.match(/\bmashup\s+(.+)$/i);
+  if (mashupMatch && mashupMatch[1].trim().split(/\s+/).length >= 2) {
+    pushQ(`DJ ${mashupMatch[1].trim().split(/\s+/).slice(0, 5).join(' ')}`);
   }
 
-  return queries.slice(0, 2);
+  // Short 4-word core hook for long Indonesian DJ/remix titles
+  if (primaryWords.length >= 5) {
+    pushQ(primaryWords.slice(0, 4).join(' '));
+  }
+
+  // Also try compacting separated Indonesian words like "goyangan mu" -> "goyanganmu", "di cari" -> "dicari"
+  const compacted = primaryTitle
+    .replace(/\b(goyangan|bayangan|senyuman|pelukan|kenangan)\s+mu\b/gi, '$1mu')
+    .replace(/\bdi\s+(cari|bayar|sayang|tinggal|sakiti|rindu)\b/gi, 'di$1');
+  if (compacted !== primaryTitle) {
+    pushQ(compacted.split(/\s+/).slice(0, 6).join(' '));
+  }
+
+  return queries.slice(0, 3);
 }
 
 async function resolveDirectYoutubeEdgeAudio(videoId) {
@@ -774,7 +864,7 @@ async function resolveAudiusEdgeAudio(target) {
         seen.add(item.id);
         if (item.is_streamable === false || item.access?.stream === false) continue;
         const dur = Number(item.duration || 0);
-        if (dur < 75 || dur > 900) continue;
+        if (dur < 75 || dur > 1800) continue;
         const score = scoreAudioCandidateMatch(target, {
           title: item.title,
           artist: item.user?.name || item.user?.handle || '',
@@ -869,7 +959,7 @@ async function resolveSoundCloudEdgeAudio(target) {
         seen.add(item.id);
         if (item.policy === 'SNIP' || item.policy === 'BLOCK') continue;
         const dur = Math.round(Number(item.duration || 0) / 1000);
-        if (dur < 75 || dur > 900) continue;
+        if (dur < 75 || dur > 1800) continue;
         const transcodings = Array.isArray(item.media?.transcodings) ? item.media.transcodings : [];
         const prog = transcodings.find((t) => t?.format?.protocol === 'progressive' && t?.url);
         const hlsAac = transcodings.find(

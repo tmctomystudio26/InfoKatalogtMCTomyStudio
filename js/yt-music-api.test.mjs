@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildEdgeAudioLookupQueries,
   extractPrimarySongTitle,
   isAllowedAudioProxyUrl,
   mergeYtAndYtmSearchItems,
@@ -240,6 +241,47 @@ test('extractPrimarySongTitle and scoreAudioCandidateMatch resolve long Indonesi
   assert.ok(scMatchCompact >= 35, `Expected strong match for compact DJ candidate, got ${scMatchCompact}`);
   assert.equal(scShortPreview, 0, '30s preview must always be rejected');
   assert.equal(scUnrelatedDj, 0, 'Unrelated DJ track by same uploader must be rejected');
+});
+
+test('extractPrimarySongTitle, buildEdgeAudioLookupQueries, and scoreAudioCandidateMatch handle looped Onty DJ mixes, emojis, and unseparated mashups', () => {
+  const ontyTitle =
+    'DJ DI CARI ONTY ONTY DI CARI ONTY ONTY DI BAYAR 8 JUTA REMIX BREAKBEAT VIRAL TIKTOK TERBARU 2026';
+  assert.equal(extractPrimarySongTitle(ontyTitle), 'DJ DI CARI ONTY ONTY DI BAYAR 8 JUTA');
+
+  const emojiTitle = 'DJ TIKTOK TERBARU 2026🎵DJ DI CARI ONTY ONTY 🎵DJ AMNESIA';
+  assert.equal(extractPrimarySongTitle(emojiTitle), 'DJ DI CARI ONTY ONTY');
+
+  const queries = buildEdgeAudioLookupQueries({
+    title: ontyTitle,
+    artist: 'BORLEN RMX TEAM',
+    duration: 739,
+  });
+  assert.ok(queries.length >= 2 && queries.length <= 3);
+  assert.ok(queries.some((q) => /DJ DI CARI ONTY ONTY/i.test(q)));
+
+  const ontyScore = scoreAudioCandidateMatch(
+    { title: ontyTitle, artist: 'BORLEN RMX TEAM', duration: 739 },
+    {
+      title: 'DJ DI CARI ONTY ONTY DI CARI ONTY ONTY DI BAYAR 8 JUTA VIRAL TIKTOK TERBARU 2026',
+      artist: 'annà',
+      duration: 368,
+    }
+  );
+  assert.ok(ontyScore >= 60, `Expected high score for looped 739s Onty mix matching 368s SC full track, got ${ontyScore}`);
+
+  const mashupScore = scoreAudioCandidateMatch(
+    {
+      title: 'DJ BANG JONO MASHUP BOSAN DENGAN GOYANGANMU REMIX VIRAL',
+      artist: 'INDO MUSIC',
+      duration: 784,
+    },
+    {
+      title: 'BOSAN DENGAN GOYANGANMU',
+      artist: 'DJ BONSAI',
+      duration: 214,
+    }
+  );
+  assert.ok(mashupScore >= 35, `Expected mashup reverse-containment match, got ${mashupScore}`);
 });
 
 test('music-logic URL helpers allow same-origin /api/yt-music streams and skip CORS-poisoning fetch probes', () => {
