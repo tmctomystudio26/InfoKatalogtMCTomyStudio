@@ -67,7 +67,7 @@ import {
   shouldStopSilentHoldAndPauseNotification,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=108';
+} from './music-logic.js?v=109';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -76,7 +76,7 @@ const MUSIC_REPEAT_KEY = 'manifestudio_music_repeat_v2';
 const MUSIC_SESSION_KEY = 'manifestudio_music_session_v1';
 const MUSIC_CLICK_PLAY_KEY = 'manifestudio_music_clickplay_v1';
 const LEGACY_MUSIC_STREAM_CACHE_KEY = 'manifestudio_music_stream_cache_v1';
-const MUSIC_STREAM_CACHE_KEY = 'manifestudio_music_stream_cache_v3';
+const MUSIC_STREAM_CACHE_KEY = 'manifestudio_music_stream_cache_v4';
 const MUSIC_DAILY_CHART_CACHE_KEY = 'manifestudio_music_daily_chart_v1';
 const MUSIC_HEADSET_MODE_KEY = 'manifestudio_music_headset_v1';
 const MUSIC_FAB_HIDDEN_KEY = 'manifestudio_music_fab_hidden_v1';
@@ -1723,9 +1723,9 @@ export function initMusicPlayer() {
 
   function attachAudioStreamSource(targetUrl, { forceReload = false } = {}) {
     const cleanUrl = String(targetUrl || '').trim();
-    if (!cleanUrl) return;
+    if (!cleanUrl) return 'empty';
     const sameActive = !forceReload && activeAudioSourceUrl === cleanUrl && !audio.error && audio.readyState >= 1;
-    if (sameActive) return;
+    if (sameActive) return 'ready';
 
     destroyHlsInstance();
     activeAudioSourceUrl = cleanUrl;
@@ -1738,30 +1738,67 @@ export function initMusicPlayer() {
       );
       if (canNativeHls) {
         audio.src = cleanUrl;
-        return;
+        return 'ready';
       }
+      const startMountedHlsPlayback = () => {
+        if (explicitPaused || activeEngine !== 'audio-el' || activeAudioSourceUrl !== cleanUrl) return;
+        if (!audio.paused && audio.readyState >= 2) return;
+        audio
+          .play()
+          .then(() => {
+            if (activeAudioSourceUrl !== cleanUrl || explicitPaused) return;
+            applyPendingAudioSeek();
+            isPlaying = true;
+            isLoading = false;
+            consecutiveErrors = 0;
+            startTimeTicker();
+            syncMediaPositionState();
+            renderWidget();
+            notifySubscribers('play');
+            scheduleStreamPrewarm(600);
+          })
+          .catch((err) => {
+            if (err?.name === 'AbortError') return;
+            if (err?.name === 'NotAllowedError') {
+              isPlaying = false;
+              isLoading = false;
+              stopSilentHoldAndSyncPaused({ pauseYt: false });
+              renderWidget();
+              notifySubscribers('pause');
+            }
+          });
+      };
       const mountHls = (HlsCtor) => {
         if (activeAudioSourceUrl !== cleanUrl) return;
         if (HlsCtor && typeof HlsCtor.isSupported === 'function' && HlsCtor.isSupported()) {
           destroyHlsInstance();
+          let networkRetries = 0;
+          let mediaRetries = 0;
           const hls = new HlsCtor({
             enableWorker: true,
             lowLatencyMode: false,
             startFragPrefetch: true,
-            maxBufferLength: 45,
-            maxMaxBufferLength: 120,
+            maxBufferLength: 180,
+            maxMaxBufferLength: 360,
+            backBufferLength: 30,
           });
           hlsInstance = hls;
+          hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+            if (hlsInstance !== hls || activeAudioSourceUrl !== cleanUrl) return;
+            startMountedHlsPlayback();
+          });
           hls.on(HlsCtor.Events.ERROR, (_ev, data) => {
             if (!data?.fatal || hlsInstance !== hls) return;
-            if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
+            if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR && networkRetries < 3) {
+              networkRetries += 1;
               try {
                 hls.startLoad();
                 return;
               } catch {
                 // Fall through to fatal error
               }
-            } else if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
+            } else if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+              mediaRetries += 1;
               try {
                 hls.recoverMediaError();
                 return;
@@ -1782,18 +1819,17 @@ export function initMusicPlayer() {
 
       if (typeof window !== 'undefined' && window.Hls) {
         mountHls(window.Hls);
-      } else {
-        ensureHlsJs().then((HlsCtor) => {
-          mountHls(HlsCtor);
-          if (!explicitPaused && activeEngine === 'audio-el' && activeAudioSourceUrl === cleanUrl) {
-            audio.play().catch(() => {});
-          }
-        });
+        return 'ready';
       }
-      return;
+      ensureHlsJs().then((HlsCtor) => {
+        mountHls(HlsCtor);
+        startMountedHlsPlayback();
+      });
+      return 'hls-loading';
     }
 
     audio.src = cleanUrl;
+    return 'ready';
   }
 
   function recordGoodPosition(track, sec, { force = false } = {}) {
@@ -2596,33 +2632,45 @@ export function initMusicPlayer() {
       pausedDueToBackgroundWait = false;
       backgroundAttemptDoneForTrackId = '';
       recordGoodPosition(target, resumeSec, { force: true });
+      if (isHlsAudioStreamUrl(target.streamUrl)) {
+        await ensureHlsJs();
+        if (explicitPaused || currentTrack?.id !== target.id) return false;
+      }
       activeEngine = 'audio-el';
       isSwitchingSource = true;
       stopSilentHold();
-      attachAudioStreamSource(target.streamUrl);
+      const attachStatus = attachAudioStreamSource(target.streamUrl);
       audio.muted = isMuted;
       audio.volume = isMuted ? 0 : volume;
       ensureBackgroundAudioKeepAlive();
-      const playProm = audio.play();
+      const playProm = attachStatus === 'hls-loading' ? Promise.resolve() : audio.play();
       isSwitchingSource = false;
       try {
         await playProm;
       } catch (playErr) {
-        // If native <audio> play failed while yt-iframe can stay alive (foreground or desktop/laptop), keep yt-iframe alive
-        const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
-        if ((isDesktopBrowser || !isHiddenNow) && prevEngine === 'yt-iframe' && ytReady && ytPlayer) {
-          invalidateCachedStreamUrl(target.videoId, target.streamUrl);
-          target.streamUrl = '';
-          activeEngine = 'yt-iframe';
-          startSilentHoldForBackgroundTransition({ force: true });
-          try {
-            if (getYtPlayerStateSafe() !== 1 && ytPlayer.playVideo) ytPlayer.playVideo();
-          } catch {
-            // Ignore
+        if (
+          (playErr?.name === 'AbortError' ||
+            (playErr?.name === 'NotSupportedError' && isHlsAudioStreamUrl(target.streamUrl))) &&
+          (hlsInstance || activeAudioSourceUrl === target.streamUrl)
+        ) {
+          // HLS MediaSource is still attaching/parsing manifest; MANIFEST_PARSED will start playback cleanly
+        } else {
+          // If native <audio> play failed while yt-iframe can stay alive (foreground or desktop/laptop), keep yt-iframe alive
+          const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
+          if ((isDesktopBrowser || !isHiddenNow) && prevEngine === 'yt-iframe' && ytReady && ytPlayer) {
+            invalidateCachedStreamUrl(target.videoId, target.streamUrl);
+            target.streamUrl = '';
+            activeEngine = 'yt-iframe';
+            startSilentHoldForBackgroundTransition({ force: true });
+            try {
+              if (getYtPlayerStateSafe() !== 1 && ytPlayer.playVideo) ytPlayer.playVideo();
+            } catch {
+              // Ignore
+            }
+            return false;
           }
-          return false;
+          throw playErr;
         }
-        throw playErr;
       }
       try {
         if (ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo();
@@ -3054,8 +3102,9 @@ export function initMusicPlayer() {
       stopSilentHold();
       const alreadyLoadedSameStream =
         isSameTrackRestart && activeAudioSourceUrl === targetStreamUrl && !audio.error && audio.readyState >= 1;
+      let attachStatus = 'ready';
       if (!alreadyLoadedSameStream) {
-        attachAudioStreamSource(targetStreamUrl);
+        attachStatus = attachAudioStreamSource(targetStreamUrl);
       } else if (targetStart >= 0 && Math.abs((audio.currentTime || 0) - targetStart) > 2) {
         pendingSeekSeconds = targetStart;
       } else {
@@ -3065,6 +3114,10 @@ export function initMusicPlayer() {
       audio.volume = isMuted ? 0 : volume;
       renderWidget();
       notifySubscribers('loading');
+      if (attachStatus === 'hls-loading') {
+        isSwitchingSource = false;
+        return;
+      }
       const playPromise = audio.play();
       isSwitchingSource = false;
       playPromise
@@ -3082,6 +3135,14 @@ export function initMusicPlayer() {
         })
         .catch((err) => {
           if (explicitPaused || currentTrack?.id !== track.id) return;
+          if (
+            (err?.name === 'AbortError' ||
+              (err?.name === 'NotSupportedError' && isHlsAudioStreamUrl(targetStreamUrl))) &&
+            (hlsInstance || activeAudioSourceUrl === targetStreamUrl)
+          ) {
+            // Valid HLS stream is mid-attachment; MANIFEST_PARSED will resume audio.play() cleanly
+            return;
+          }
           const fallbackResumeSec = getResumeSecondsForTrack(track);
           if (err?.name === 'NotAllowedError') {
             // Browser autoplay policy blocked unattended playback before a user tap:
@@ -4379,14 +4440,20 @@ export function initMusicPlayer() {
         activeEngine = 'audio-el';
         isSwitchingSource = true;
         stopSilentHold();
-        if (currentTrack.streamUrl) {
-          attachAudioStreamSource(currentTrack.streamUrl);
-        }
+        const attachStatus = currentTrack.streamUrl ? attachAudioStreamSource(currentTrack.streamUrl) : 'ready';
         audio.muted = isMuted;
         audio.volume = isMuted ? 0 : volume;
         if (resumeSec > 1 && Math.abs((audio.currentTime || 0) - resumeSec) > 2.5) {
           pendingSeekSeconds = resumeSec;
           applyPendingAudioSeek();
+        }
+        if (attachStatus === 'hls-loading') {
+          isSwitchingSource = false;
+          isLoading = true;
+          isPlaying = true;
+          renderWidget();
+          notifySubscribers('loading');
+          return;
         }
         const p = audio.play();
         isSwitchingSource = false;
@@ -4398,12 +4465,15 @@ export function initMusicPlayer() {
           syncMediaPositionState();
           renderWidget();
           notifySubscribers('play');
-        }).catch(() =>
+        }).catch((err) => {
+          if (err?.name === 'AbortError' && (hlsInstance || activeAudioSourceUrl === currentTrack.streamUrl)) {
+            return;
+          }
           this.playTrack(currentTrack, {
             startSeconds: resumeSec,
             selectionSource: trackSelectionSource,
-          })
-        );
+          });
+        });
       } else if (ytReady && ytPlayer?.playVideo) {
         try {
           startSilentHoldForBackgroundTransition();

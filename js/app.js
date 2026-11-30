@@ -1828,7 +1828,7 @@ async function bootstrap() {
     // Ignore
   }
   const bootMusicLazy = () => {
-    import('./music.js?v=108')
+    import('./music.js?v=109')
       .then((m) => m.initMusicPlayer?.())
       .catch(() => {});
   };

@@ -353,7 +353,7 @@ async function initOrderPage() {
 
   initPerformanceClass();
   scheduleIdleTask(() => {
-    import('./music.js?v=108').then(({ initMusicPlayer }) => initMusicPlayer()).catch(() => {});
+    import('./music.js?v=109').then(({ initMusicPlayer }) => initMusicPlayer()).catch(() => {});
   }, 1800);
 }
 

@@ -58,7 +58,7 @@ const loadSongFinderMod = () => (_songFinderMod ? Promise.resolve(_songFinderMod
 const loadMusicMods = () =>
   _musicMods
     ? Promise.resolve(_musicMods)
-    : Promise.all([import('./music.js?v=108'), import('./music-logic.js?v=108')]).then(([music, logic]) => {
+    : Promise.all([import('./music.js?v=109'), import('./music-logic.js?v=109')]).then(([music, logic]) => {
         _musicMods = { music, logic };
         return _musicMods;
       });

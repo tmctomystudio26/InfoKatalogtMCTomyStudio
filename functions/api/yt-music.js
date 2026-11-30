@@ -1,5 +1,5 @@
 /**
- * Cloudflare Pages Edge Function: /api/yt-music (v108)
+ * Cloudflare Pages Edge Function: /api/yt-music (v109)
  *
  * Zero-dependency Edge API powering Manifestudio YT Music:
  *  - action=search    : Parallel YouTube Music (WEB_REMIX) + YouTube Web (WEB) InnerTube search
@@ -520,8 +520,38 @@ function normalizeTokens(raw) {
 const AUDIO_NOISE_SET = new Set([
   'official', 'music', 'video', 'mv', 'lyric', 'lyrics', 'lirik', 'audio', 'hd', 'hq',
   'mp3', 'youtube', 'topic', 'version', 'ver', 'full', 'lagu', 'terbaru', 'viral', 'feat', 'ft',
-  'records', 'entertainment', 'channel', 'indonesia', 'live',
+  'records', 'entertainment', 'channel', 'indonesia', 'live', 'tiktok', 'trend', 'trending',
+  'preset', 'bass', 'horeg', 'kane', 'song', 'clip', '2024', '2025', '2026', '2027', 'terpopuler',
 ]);
+
+export function extractPrimarySongTitle(rawTitle) {
+  let s = String(rawTitle || '').normalize('NFKC').trim();
+  if (!s) return '';
+  // Remove bracketed/parenthesized metadata tags like (Official Music Video), [HD], etc.
+  s = s.replace(/\([^)]*\)|\[[^\]]*\]|【[^】]*】/g, ' ');
+  // Split off mashup/event/channel suffixes separated by ||, |, //, •, or long dashes
+  const parts = s.split(/\s*(?:\|\||\|+|\/\/+|•|—)\s*/).map((p) => p.trim()).filter(Boolean);
+  // Skip pure promo prefixes like "MUSIK VIRAL ALA DRACIN!" if a real song title follows
+  let primary = parts[0] || s;
+  if (
+    parts.length > 1 &&
+    /^(?:musik|lagu|lanjutan|kumpulan)\s+viral\b/i.test(primary)
+  ) {
+    primary = parts[1];
+  }
+  primary = primary.replace(/^(?:musik|lagu|lanjutan)\s+viral[^!-]*[!:-]\s*/i, '');
+  // If a DJ/Mashup title chains multiple tracks with " X ", keep the first primary track when it already has >= 3 words
+  const xParts = primary.split(/\s+[xX×]\s+/).map((p) => p.trim()).filter(Boolean);
+  if (xParts.length > 1 && xParts[0].split(/\s+/).length >= 3) {
+    primary = xParts[0];
+  }
+  // Strip trailing viral/promo filler words that pollute SoundCloud/Audius search
+  primary = primary
+    .replace(/\b(?:official\s+(?:music\s+)?video|video\s+clip(?:\s+music)?|lyric\s+video|full\s+(?:song|bass|album)|viral\s+tiktok(?:\s+terbaru)?|trend\s+tiktok|preset|terbaru\s*20\d\d|20\d\d)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return primary || s.replace(/\s+/g, ' ').trim();
+}
 
 function extractCoreTokens(raw) {
   const all = normalizeTokens(raw);
@@ -529,66 +559,136 @@ function extractCoreTokens(raw) {
   return [...new Set(core.length > 0 ? core : all)];
 }
 
+function compactAlphaNum(raw) {
+  return String(raw || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
 export function scoreAudioCandidateMatch(target, candidate) {
   if (!target?.title || !candidate?.title) return 0;
   const candDur = Number(candidate.duration || 0);
   if (candDur < 75 || candDur > 900) return 0;
 
-  const targetDur = Number(target.duration || 0);
-  if (targetDur > 0 && Math.abs(targetDur - candDur) > 120) return 0;
+  const targetLower = `${target.title} ${target.artist || ''}`.toLowerCase();
+  const candLower = `${candidate.title} ${candidate.artist || ''}`.toLowerCase();
+  const targetWantsRemix = /\b(dj|remix|koplo|mashup|breakbeat|slowed|reverb|sped|cover|pop punk|acoustic|akustik|karaoke|instrumental|jedag|jedug|bootleg|funkot|fvnky)\b/i.test(
+    targetLower
+  );
 
-  const targetTitleCore = extractCoreTokens(target.title);
+  const targetDur = Number(target.duration || 0);
+  const maxDurDiff = targetWantsRemix ? 185 : 120;
+  if (targetDur > 0 && Math.abs(targetDur - candDur) > maxDurDiff) return 0;
+
+  const primaryTitle = extractPrimarySongTitle(target.title);
+  const primaryTokens = extractCoreTokens(primaryTitle);
+  const fullTokens = extractCoreTokens(target.title);
   const targetArtistCore = extractCoreTokens(target.artist || '');
-  const candTitleSet = new Set(normalizeTokens(candidate.title));
+
+  const candTitleTokens = normalizeTokens(candidate.title);
+  const candTitleSet = new Set(candTitleTokens);
+  const candTitleCompact = compactAlphaNum(candidate.title);
   const candAllSet = new Set(normalizeTokens(`${candidate.title} ${candidate.artist || ''}`));
 
-  if (targetTitleCore.length === 0) return 0;
-  let titleHits = 0;
-  for (const tok of targetTitleCore) {
-    if (candTitleSet.has(tok) || (tok.length >= 4 && [...candTitleSet].some((w) => w.startsWith(tok)))) {
-      titleHits += 1;
+  const countHits = (tokens) => {
+    let hits = 0;
+    for (const tok of tokens) {
+      if (
+        candTitleSet.has(tok) ||
+        (tok.length >= 4 && candTitleTokens.some((w) => w.startsWith(tok) || tok.startsWith(w))) ||
+        (tok.length >= 4 && candTitleCompact.includes(tok))
+      ) {
+        hits += 1;
+      }
     }
-  }
+    return hits;
+  };
+
+  const primaryHits = countHits(primaryTokens);
+  const fullHits = countHits(fullTokens);
+  const usePrimary = primaryTokens.length > 0 && (primaryHits / primaryTokens.length) >= (fullTokens.length > 0 ? fullHits / fullTokens.length : 0);
+  const activeTokens = usePrimary ? primaryTokens : fullTokens;
+  const titleHits = usePrimary ? primaryHits : fullHits;
+
+  if (activeTokens.length === 0) return 0;
+
+  // Also detect exact compact-phrase match (handles Indonesian spacing like "goyangan mu" vs "goyanganmu")
+  const primaryCompact = compactAlphaNum(primaryTitle);
+  const hasCompactPhraseMatch = primaryCompact.length >= 8 && candTitleCompact.includes(primaryCompact);
 
   const requiredHits =
-    targetTitleCore.length === 1
+    activeTokens.length === 1
       ? 1
-      : targetTitleCore.length === 2
+      : activeTokens.length === 2
       ? 2
-      : Math.max(2, Math.ceil(targetTitleCore.length * 0.6));
-  if (titleHits < requiredHits) return 0;
+      : Math.max(2, Math.ceil(activeTokens.length * 0.6));
+  if (!hasCompactPhraseMatch && titleHits < requiredHits) return 0;
 
   let artistHits = 0;
   for (const tok of targetArtistCore) {
     if (candAllSet.has(tok)) artistHits += 1;
   }
 
-  if (targetArtistCore.length > 0 && artistHits === 0 && titleHits < 3) {
+  // For single/2-word generic titles (e.g. "Duka", "Bukti"), require artist match unless it's a long unique phrase/DJ remix
+  if (
+    targetArtistCore.length > 0 &&
+    artistHits === 0 &&
+    !hasCompactPhraseMatch &&
+    titleHits < 3
+  ) {
     return 0;
   }
 
-  let score = titleHits * 22 + artistHits * 15;
+  let score = titleHits * 22 + artistHits * 15 + (hasCompactPhraseMatch ? 24 : 0);
   if (targetDur > 0) {
     const diff = Math.abs(targetDur - candDur);
     if (diff <= 10) score += 20;
     else if (diff <= 30) score += 10;
+    else if (diff <= 75) score += 4;
   }
 
   // Penalize slowed/sped-up/cover/remix when target is NOT asking for them
-  const targetLower = `${target.title} ${target.artist || ''}`.toLowerCase();
-  const candLower = `${candidate.title} ${candidate.artist || ''}`.toLowerCase();
-  const targetWantsRemix = /\b(dj|remix|koplo|slowed|reverb|sped|cover|pop punk|acoustic|akustik|karaoke|instrumental)\b/i.test(
-    targetLower
-  );
   if (!targetWantsRemix) {
     if (/\b(karaoke|instrumental|minus one)\b/i.test(candLower)) score -= 45;
     if (/\b(slowed|sped up|nightcore|8d audio)\b/i.test(candLower)) score -= 24;
     if (/\b(dj|remix|bootleg|jedag|jedug|koplo|pop punk)\b/i.test(candLower)) score -= 18;
     if (/\b(cover)\b/i.test(candLower)) score -= 14;
     if (/\b(original|official|asli)\b/i.test(candLower)) score += 8;
+  } else if (/\b(dj|remix|koplo|mashup|breakbeat|bootleg|kane|fvnky)\b/i.test(candLower)) {
+    score += 10;
   }
 
   return Math.max(0, score);
+}
+
+function buildEdgeAudioLookupQueries(target) {
+  const primaryTitle = extractPrimarySongTitle(target.title);
+  const cleanArtist = String(target.artist || '')
+    .replace(/\s*-\s*Topic$/i, '')
+    .replace(/\b(?:official|records|music|entertainment|channel|vevo|tv|pencarian\s+yt\s+music)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const queries = [];
+  const pushQ = (q) => {
+    const clean = String(q || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+    if (clean.length >= 2 && !queries.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+      queries.push(clean);
+    }
+  };
+
+  if (primaryTitle && cleanArtist && !primaryTitle.toLowerCase().includes(cleanArtist.toLowerCase())) {
+    pushQ(`${primaryTitle} ${cleanArtist}`);
+  }
+  pushQ(primaryTitle);
+
+  // Also try compacting trailing separated Indonesian pronouns like "goyangan mu" -> "goyanganmu"
+  if (/\b(goyangan|bayangan|senyuman|pelukan|kenangan)\s+mu\b/i.test(primaryTitle)) {
+    pushQ(primaryTitle.replace(/\b(goyangan|bayangan|senyuman|pelukan|kenangan)\s+mu\b/gi, '$1mu'));
+  }
+
+  return queries.slice(0, 2);
 }
 
 async function resolveDirectYoutubeEdgeAudio(videoId) {
@@ -650,36 +750,40 @@ async function resolveDirectYoutubeEdgeAudio(videoId) {
 }
 
 async function resolveAudiusEdgeAudio(target) {
-  const cleanQuery = `${target.title} ${target.artist || ''}`
-    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
-    .replace(/\s*\|.*$/, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleanQuery.length < 2) return null;
+  const queries = buildEdgeAudioLookupQueries(target);
+  if (queries.length === 0) return null;
   try {
-    const res = await fetchWithTimeout(
-      `${AUDIUS_API_BASE}/tracks/search?query=${encodeURIComponent(cleanQuery)}&app_name=Manifestudio`,
-      { headers: { 'User-Agent': USER_AGENT_WEB } },
-      3200
+    const responses = await Promise.all(
+      queries.map((q) =>
+        fetchWithTimeout(
+          `${AUDIUS_API_BASE}/tracks/search?query=${encodeURIComponent(q)}&app_name=Manifestudio`,
+          { headers: { 'User-Agent': USER_AGENT_WEB } },
+          3200
+        )
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      )
     );
-    if (!res.ok) return null;
-    const json = await res.json();
-    const items = Array.isArray(json?.data) ? json.data : [];
+    const seen = new Set();
     let best = null;
     let bestScore = 0;
-    for (const item of items) {
-      if (!item?.id || !item?.title) continue;
-      if (item.is_streamable === false || item.access?.stream === false) continue;
-      const dur = Number(item.duration || 0);
-      if (dur < 75 || dur > 900) continue;
-      const score = scoreAudioCandidateMatch(target, {
-        title: item.title,
-        artist: item.user?.name || item.user?.handle || '',
-        duration: dur,
-      });
-      if (score > bestScore) {
-        bestScore = score;
-        best = item;
+    for (const json of responses) {
+      const items = Array.isArray(json?.data) ? json.data : [];
+      for (const item of items) {
+        if (!item?.id || !item?.title || seen.has(item.id)) continue;
+        seen.add(item.id);
+        if (item.is_streamable === false || item.access?.stream === false) continue;
+        const dur = Number(item.duration || 0);
+        if (dur < 75 || dur > 900) continue;
+        const score = scoreAudioCandidateMatch(target, {
+          title: item.title,
+          artist: item.user?.name || item.user?.handle || '',
+          duration: dur,
+        });
+        if (score > bestScore) {
+          bestScore = score;
+          best = item;
+        }
       }
     }
     if (!best || bestScore < 22) return null;
@@ -731,65 +835,65 @@ async function resolveSoundCloudEdgeAudio(target) {
   const clientId = await getSoundCloudClientId();
   if (!clientId) return null;
 
-  const cleanTitle = String(target.title || '')
-    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
-    .replace(/\s*\|.*$/, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const cleanArtist = String(target.artist || '')
-    .replace(/\s*-\s*Topic$/i, '')
-    .replace(/\b(?:official|records|music|entertainment|channel|vevo|tv)\b/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const query = cleanArtist && !cleanTitle.toLowerCase().includes(cleanArtist.toLowerCase())
-    ? `${cleanTitle} ${cleanArtist}`
-    : cleanTitle;
-  if (query.length < 2) return null;
+  const queries = buildEdgeAudioLookupQueries(target);
+  if (queries.length === 0) return null;
 
   try {
-    const sr = await fetchWithTimeout(
-      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${encodeURIComponent(clientId)}&limit=10`,
-      { headers: { 'User-Agent': USER_AGENT_WEB } },
-      3600
+    const responses = await Promise.all(
+      queries.map((q) =>
+        fetchWithTimeout(
+          `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&client_id=${encodeURIComponent(clientId)}&limit=10`,
+          { headers: { 'User-Agent': USER_AGENT_WEB } },
+          3600
+        )
+          .then(async (sr) => {
+            if (!sr.ok) {
+              if (sr.status === 401 || sr.status === 403) {
+                cachedScClientId = '';
+                cachedScClientIdAt = 0;
+              }
+              return null;
+            }
+            return sr.json();
+          })
+          .catch(() => null)
+      )
     );
-    if (!sr.ok) {
-      if (sr.status === 401 || sr.status === 403) {
-        cachedScClientId = '';
-        cachedScClientIdAt = 0;
-      }
-      return null;
-    }
-    const sj = await sr.json();
-    const list = Array.isArray(sj?.collection) ? sj.collection : [];
 
+    const seen = new Set();
     const scored = [];
-    for (const item of list) {
-      if (!item || item.policy === 'SNIP' || item.policy === 'BLOCK') continue;
-      const dur = Math.round(Number(item.duration || 0) / 1000);
-      if (dur < 75 || dur > 900) continue;
-      const transcodings = Array.isArray(item.media?.transcodings) ? item.media.transcodings : [];
-      const prog = transcodings.find((t) => t?.format?.protocol === 'progressive' && t?.url);
-      const hlsAac = transcodings.find(
-        (t) => t?.format?.protocol === 'hls' && /mp4|aac/i.test(t?.format?.mime_type || '') && t?.url
-      );
-      const hlsMpeg = transcodings.find(
-        (t) => t?.format?.protocol === 'hls' && /mpeg/i.test(t?.format?.mime_type || '') && t?.url
-      );
-      const chosen = prog || hlsAac || hlsMpeg;
-      if (!chosen) continue;
+    for (const sj of responses) {
+      const list = Array.isArray(sj?.collection) ? sj.collection : [];
+      for (const item of list) {
+        if (!item || !item.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+        if (item.policy === 'SNIP' || item.policy === 'BLOCK') continue;
+        const dur = Math.round(Number(item.duration || 0) / 1000);
+        if (dur < 75 || dur > 900) continue;
+        const transcodings = Array.isArray(item.media?.transcodings) ? item.media.transcodings : [];
+        const prog = transcodings.find((t) => t?.format?.protocol === 'progressive' && t?.url);
+        const hlsAac = transcodings.find(
+          (t) => t?.format?.protocol === 'hls' && /mp4|aac/i.test(t?.format?.mime_type || '') && t?.url
+        );
+        const hlsMpeg = transcodings.find(
+          (t) => t?.format?.protocol === 'hls' && /mpeg/i.test(t?.format?.mime_type || '') && t?.url
+        );
+        const chosen = prog || hlsAac || hlsMpeg;
+        if (!chosen) continue;
 
-      const score = scoreAudioCandidateMatch(target, {
-        title: item.title,
-        artist: item.user?.username || item.user?.full_name || '',
-        duration: dur,
-      });
-      if (score >= 20) {
-        scored.push({
-          score: score + (prog ? 6 : 0),
-          dur,
-          chosen,
-          isProgressive: Boolean(prog),
+        const score = scoreAudioCandidateMatch(target, {
+          title: item.title,
+          artist: item.user?.username || item.user?.full_name || '',
+          duration: dur,
         });
+        if (score >= 20) {
+          scored.push({
+            score: score + (prog ? 6 : 0),
+            dur,
+            chosen,
+            isProgressive: Boolean(prog),
+          });
+        }
       }
     }
 

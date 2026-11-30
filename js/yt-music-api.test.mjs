@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  extractPrimarySongTitle,
   isAllowedAudioProxyUrl,
   mergeYtAndYtmSearchItems,
   parseFlexibleDurationSeconds,
@@ -196,6 +197,49 @@ test('scoreAudioCandidateMatch accepts full-length matches and rejects 30s previ
   assert.equal(badShortSnip, 0);
   assert.ok(badKaraoke < goodOriginal);
   assert.ok(badUnrelated < 30);
+});
+
+test('extractPrimarySongTitle and scoreAudioCandidateMatch resolve long Indonesian DJ/mashup YouTube titles', () => {
+  const rawMashup =
+    'DJ BOSAN DENGAN GOYANGAN MU || DJ BANG JONO MASHUP X AKU KIRA AKIMILAKU VIRAL TREND TIKTOK PRESET';
+  assert.equal(extractPrimarySongTitle(rawMashup), 'DJ BOSAN DENGAN GOYANGAN MU');
+
+  assert.equal(
+    extractPrimarySongTitle('MUSIK VIRAL ALA DRACIN! | Bosan Dengan Bayanganmu (Official Music Video) 2026'),
+    'Bosan Dengan Bayanganmu'
+  );
+
+  const target = {
+    title: rawMashup,
+    artist: 'DJ SONIC FVNKY',
+    duration: 314,
+  };
+
+  const scMatchSpaced = scoreAudioCandidateMatch(target, {
+    title: 'DJ BOSAN DENGAN GOYANGAN MU KANE VIRAL TIKTOK 2026',
+    artist: 'Iko',
+    duration: 249,
+  });
+  const scMatchCompact = scoreAudioCandidateMatch(target, {
+    title: 'BOSAN DENGAN GOYANGANMU',
+    artist: 'DJ BONSAI',
+    duration: 214,
+  });
+  const scShortPreview = scoreAudioCandidateMatch(target, {
+    title: 'DJ BOSAN DENGAN GOYANGAN MU',
+    artist: 'DJ SONIC FVNKY',
+    duration: 30,
+  });
+  const scUnrelatedDj = scoreAudioCandidateMatch(target, {
+    title: 'DJ TERENA METE VIRAL TIKTOK FULL BASS',
+    artist: 'DJ SONIC FVNKY',
+    duration: 260,
+  });
+
+  assert.ok(scMatchSpaced >= 35, `Expected strong match for spaced DJ candidate, got ${scMatchSpaced}`);
+  assert.ok(scMatchCompact >= 35, `Expected strong match for compact DJ candidate, got ${scMatchCompact}`);
+  assert.equal(scShortPreview, 0, '30s preview must always be rejected');
+  assert.equal(scUnrelatedDj, 0, 'Unrelated DJ track by same uploader must be rejected');
 });
 
 test('music-logic URL helpers allow same-origin /api/yt-music streams and skip CORS-poisoning fetch probes', () => {

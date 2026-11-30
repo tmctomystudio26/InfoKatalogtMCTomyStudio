@@ -1,4 +1,4 @@
-import { createToolsHubController } from './tools-ui.js?v=108';
+import { createToolsHubController } from './tools-ui.js?v=109';
 import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=85';
 import {
   inferBannerUtilityId,
@@ -1388,7 +1388,7 @@ function bindStudioSectionEvents() {
       const targetTab = openToolEl.getAttribute('data-studio-open-tool');
       if (targetTab) {
         if (targetTab === 'music') {
-          import('./music.js?v=108')
+          import('./music.js?v=109')
             .then((m) => m.initMusicPlayer?.()?.restoreFab?.())
             .catch(() => {});
         }
@@ -1544,7 +1544,7 @@ async function bootstrap() {
 
   // Keep floating YT Music icon available on Manifestudio (hidden only if user explicitly closed it inside popover)
   const bootMusicWidget = () => {
-    import('./music.js?v=108')
+    import('./music.js?v=109')
       .then((m) => {
         const ctrl = m.initMusicPlayer?.();
         if (currentTab === 'music') {
