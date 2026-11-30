@@ -17,6 +17,7 @@ import {
   addTrackToPlaylist,
   buildAudiusLookupQueries,
   buildCleanAudioLookupQuery,
+  buildDailyFreshTrackPool,
   clampMusicFabPosition,
   computeSafeResumeSeconds,
   createUserPlaylist,
@@ -27,11 +28,13 @@ import {
   filterPresetCategoryTracks,
   formatAudioTime,
   getLoadingProgressMeta,
+  getLocalDateKey,
   getPopoverAnchorClasses,
   getSilentHoldPcmSample,
   getValidCachedStreamUrl,
   hasPendingSeekSettled,
   isBlockedAudioWrapperUrl,
+  isHlsAudioStreamUrl,
   isInstantAudioPreviewUrl,
   isMobileTouchPlatform,
   isStrictAudioMatch,
@@ -60,10 +63,11 @@ import {
   shouldIgnoreTimeUpdateDuringPendingSeek,
   shouldKeepSilentHoldBridgeActive,
   shouldPoisonExactYoutubeIdOnError,
+  shouldProbeViaFetch,
   shouldStopSilentHoldAndPauseNotification,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=60';
+} from './music-logic.js?v=108';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -72,20 +76,16 @@ const MUSIC_REPEAT_KEY = 'manifestudio_music_repeat_v2';
 const MUSIC_SESSION_KEY = 'manifestudio_music_session_v1';
 const MUSIC_CLICK_PLAY_KEY = 'manifestudio_music_clickplay_v1';
 const LEGACY_MUSIC_STREAM_CACHE_KEY = 'manifestudio_music_stream_cache_v1';
-const MUSIC_STREAM_CACHE_KEY = 'manifestudio_music_stream_cache_v2';
+const MUSIC_STREAM_CACHE_KEY = 'manifestudio_music_stream_cache_v3';
+const MUSIC_DAILY_CHART_CACHE_KEY = 'manifestudio_music_daily_chart_v1';
 const MUSIC_HEADSET_MODE_KEY = 'manifestudio_music_headset_v1';
 const MUSIC_FAB_HIDDEN_KEY = 'manifestudio_music_fab_hidden_v1';
 
-// Community open-source YT Music / YouTube search API endpoints + parallel Tioo/Ummy audio stream resolvers
-const SIPUTZX_YT_SEARCH_URL = 'https://api.siputzx.my.id/api/s/youtube';
-const SIPUTZX_UMMY_URL = 'https://api.siputzx.my.id/api/d/ummy';
-const TIOO_BACKENDS = [
-  'https://backend1.tioo.eu.org',
-  'https://backend2.tioo.eu.org',
-  'https://backend3.tioo.eu.org',
-  'https://backend4.tioo.eu.org',
-];
+// Same-origin Cloudflare Pages Edge API for YouTube Music Search, Daily Charts, and Background-Safe Audio Streams
+const YT_MUSIC_API_BASE = '/api/yt-music';
 const AUDIUS_API_BASE = 'https://api.audius.co/v1';
+const DAILY_CHART_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
+let hlsJsLoadPromise = null;
 const ytExactStreamCache = new Map();
 const ytExactInFlight = new Map();
 const trackStreamInFlight = new Map();
@@ -990,6 +990,11 @@ async function probePlayableAudioStream(url, timeoutMs = 3800) {
   if (!clean || isBlockedAudioWrapperUrl(clean) || failedStreamUrls.has(clean)) {
     return false;
   }
+  // Never run fetch() CORS probes against Audius (returns ACAO: null on redirected CDN),
+  // same-origin /api/yt-music streams, or HLS .m3u8 playlists — <audio> & hls.js play them directly!
+  if (!shouldProbeViaFetch(clean)) {
+    return true;
+  }
   if (/vidsnap\.app/i.test(clean) && isMusicNodeOpen('https://api.vidsnap.app/')) {
     return false;
   }
@@ -1025,10 +1030,90 @@ async function probePlayableAudioStream(url, timeoutMs = 3800) {
     if (needsCorsAnonymousAudio(clean) && typeof document !== 'undefined' && !document.hidden) {
       return probeAudioElementMetadata(clean, Math.min(timeoutMs, 3000));
     }
-    failedStreamUrls.add(clean);
     return false;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+function ensureHlsJs() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (window.Hls) return Promise.resolve(window.Hls);
+  if (hlsJsLoadPromise) return hlsJsLoadPromise;
+  hlsJsLoadPromise = new Promise((resolve) => {
+    const existing = document.querySelector('script[data-hls-vendor="true"]');
+    if (existing) {
+      if (window.Hls) {
+        resolve(window.Hls);
+        return;
+      }
+      existing.addEventListener('load', () => resolve(window.Hls || null), { once: true });
+      existing.addEventListener('error', () => resolve(null), { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    try {
+      script.src = new URL('./vendor/hls.min.js', import.meta.url).href;
+    } catch {
+      script.src = './js/vendor/hls.min.js';
+    }
+    script.async = true;
+    script.dataset.hlsVendor = 'true';
+    script.onload = () => resolve(window.Hls || null);
+    script.onerror = () => resolve(null);
+    document.head.appendChild(script);
+    setTimeout(() => resolve(window.Hls || null), 6000);
+  });
+  return hlsJsLoadPromise;
+}
+
+function readDailyChartCache(dateKey) {
+  try {
+    const raw = localStorage.getItem(MUSIC_DAILY_CHART_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.dateKey !== dateKey || !Array.isArray(parsed.tracks) || parsed.tracks.length < 6) {
+      return null;
+    }
+    if (Date.now() - Number(parsed.fetchedAt || 0) > DAILY_CHART_CACHE_TTL_MS) {
+      return null;
+    }
+    return parsed.tracks
+      .map((item) =>
+        normalizeYtMusicTrack(item, {
+          genre: item.genre || 'Sedang Tren',
+          isIndonesianViral: true,
+          sourceLabel: 'YT Music Daily',
+          fromYtSearch: true,
+        })
+      )
+      .filter(Boolean)
+      .map((t) => ({ ...t, isDailyChart: true, chartDate: dateKey }));
+  } catch {
+    return null;
+  }
+}
+
+function writeDailyChartCache(dateKey, trackList) {
+  try {
+    if (!Array.isArray(trackList) || trackList.length === 0) return;
+    localStorage.setItem(
+      MUSIC_DAILY_CHART_CACHE_KEY,
+      JSON.stringify({
+        dateKey,
+        fetchedAt: Date.now(),
+        tracks: trackList.slice(0, 60).map((t) => ({
+          ...serializeMusicTrack(t),
+          genre: t.genre || 'Sedang Tren',
+          isDailyChart: true,
+          chartDate: dateKey,
+        })),
+      })
+    );
+  } catch {
+    // Ignore storage quota errors
   }
 }
 
@@ -1070,147 +1155,77 @@ function browserSupportsOpusAudio() {
   }
 }
 
-async function resolveSiputzxUmmyAudioStream(ytUrl) {
-  const canPlayOpus = browserSupportsOpusAudio();
-  if (isMusicNodeOpen('https://api.vidsnap.app/')) return '';
+async function fetchEdgeYtMusicSearchItems(query, timeoutMs = 7500) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const url = `${YT_MUSIC_API_BASE}?action=search&q=${encodeURIComponent(q)}&limit=28`;
   try {
-    const data = await fetchJsonTimeout(`${SIPUTZX_UMMY_URL}?url=${encodeURIComponent(ytUrl)}`, 10500);
-    const allCandidates = selectUmmyAudioStreamCandidates(data, { canPlayOpus });
-    if (allCandidates.length === 0) return '';
-    const safeCandidates = allCandidates
-      .filter((c) => {
-        try {
-          return !decodeURIComponent(c).includes('gcr=id');
-        } catch {
-          return true;
-        }
-      })
-      .slice(0, 2);
-    for (const cand of safeCandidates.length > 0 ? safeCandidates : allCandidates.slice(0, 1)) {
-      if (failedStreamUrls.has(cand)) continue;
-      if (/vidsnap\.app/i.test(cand) && isMusicNodeOpen('https://api.vidsnap.app/')) continue;
-      const ok = await probePlayableAudioStream(cand, 2600).catch(() => false);
-      if (ok) return cand;
+    const json = await fetchJsonTimeout(url, timeoutMs);
+    const items = Array.isArray(json?.tracks) ? json.tracks : Array.isArray(json?.data) ? json.data : [];
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchEdgeDailyTrending(dateKey = getLocalDateKey(), { forceRefresh = false } = {}) {
+  const cleanDate = String(dateKey || getLocalDateKey());
+  if (!forceRefresh) {
+    const cached = readDailyChartCache(cleanDate);
+    if (cached && cached.length >= 6) return cached;
+  }
+  const url = `${YT_MUSIC_API_BASE}?action=trending&date=${encodeURIComponent(cleanDate)}`;
+  try {
+    const json = await fetchJsonTimeout(url, 8000);
+    const rawItems = Array.isArray(json?.tracks) ? json.tracks : [];
+    const normalized = rawItems
+      .map((item) =>
+        normalizeYtMusicTrack(item, {
+          genre: item.genre || 'Sedang Tren',
+          isIndonesianViral: true,
+          sourceLabel: 'YT Music Daily',
+          fromYtSearch: true,
+        })
+      )
+      .filter(Boolean)
+      .map((t) => ({ ...t, isDailyChart: true, chartDate: json?.chartDate || cleanDate }));
+    if (normalized.length > 0) {
+      writeDailyChartCache(cleanDate, normalized);
+    }
+    return normalized;
+  } catch {
+    return readDailyChartCache(cleanDate) || [];
+  }
+}
+
+async function resolveEdgeAudioStream(track, timeoutMs = 7500) {
+  if (!track) return '';
+  const params = new URLSearchParams({ action: 'stream' });
+  if (track.videoId) params.set('videoId', track.videoId);
+  if (track.title) params.set('title', String(track.title).slice(0, 140));
+  if (track.artist) params.set('artist', String(track.artist).slice(0, 90));
+  if (Number(track.duration) > 0) params.set('duration', String(Math.round(Number(track.duration))));
+  const url = `${YT_MUSIC_API_BASE}?${params.toString()}`;
+  try {
+    const json = await fetchJsonTimeout(url, timeoutMs);
+    const streamUrl = String(json?.streamUrl || '').trim();
+    if (streamUrl && !failedStreamUrls.has(streamUrl) && !isBlockedAudioWrapperUrl(streamUrl)) {
+      if (Number(json?.duration) >= MIN_FULL_TRACK_SECONDS && (!track.duration || track.duration < MIN_FULL_TRACK_SECONDS)) {
+        track.duration = Math.round(Number(json.duration));
+      }
+      return streamUrl;
     }
   } catch {
-    // Ignore transient Ummy timeout
+    // Ignore transient edge stream failure
   }
   return '';
-}
-
-async function resolveTiooAudioStream(ytUrl) {
-  if (isMusicNodeOpen('https://api.vidsnap.app/')) return '';
-  const encoded = encodeURIComponent(ytUrl);
-  for (const host of TIOO_BACKENDS.slice(0, 2)) {
-    if (isMusicNodeOpen('https://api.vidsnap.app/')) break;
-    const endpoint = `${host}/youtube?url=${encoded}`;
-    try {
-      const data = await fetchJsonTimeout(endpoint, 5800);
-      const candidates = selectTiooAudioStreamCandidates(data);
-      if (candidates.length === 0) continue;
-      const nonIdCandidates = candidates.filter((c) => {
-        try {
-          const decoded = decodeURIComponent(c);
-          return !/[?&]gcr=id(?:[&#]|$)/i.test(decoded);
-        } catch {
-          return true;
-        }
-      });
-      const prioritized = nonIdCandidates.length > 0 ? nonIdCandidates : candidates;
-      for (const cand of prioritized.slice(0, 1)) {
-        if (failedStreamUrls.has(cand)) continue;
-        if (/vidsnap\.app/i.test(cand) && isMusicNodeOpen('https://api.vidsnap.app/')) continue;
-        const ok = await probePlayableAudioStream(cand, 2400).catch(() => false);
-        if (ok) return cand;
-      }
-    } catch {
-      // Try next backend cleanly
-    }
-  }
-  return '';
-}
-
-async function resolveExactYoutubeAudioStream(videoId, { bypassCache = false } = {}) {
-  const cleanId = extractYouTubeVideoId(videoId);
-  if (!cleanId) return '';
-  if (!bypassCache && failedExactVideoIds.has(cleanId)) return '';
-  if (!bypassCache) {
-    const cached = getCachedStreamUrl(cleanId);
-    if (cached) return cached;
-  }
-  if (!bypassCache && ytExactInFlight.has(cleanId)) {
-    return ytExactInFlight.get(cleanId);
-  }
-  if (isMusicNodeOpen('https://api.vidsnap.app/')) return '';
-
-  const ytUrl = `https://www.youtube.com/watch?v=${cleanId}`;
-
-  const job = (async () => {
-    try {
-      // Race Tioo extractor against Siputzx Ummy cleanly
-      const winner = await resolveFirstTruthy([
-        resolveTiooAudioStream(ytUrl),
-        resolveSiputzxUmmyAudioStream(ytUrl),
-      ]);
-
-      if (winner && !failedStreamUrls.has(winner)) {
-        failedExactVideoIds.delete(cleanId);
-        persistResolvedStreamUrl(cleanId, winner);
-        return winner;
-      }
-    } finally {
-      ytExactInFlight.delete(cleanId);
-    }
-    return '';
-  })();
-
-  ytExactInFlight.set(cleanId, job);
-  return job;
-}
-
-async function fetchSiputzxYoutubeItems(query, timeoutMs = 10500) {
-  const q = String(query || '').trim();
-  if (!q) return [];
-  const url = `${SIPUTZX_YT_SEARCH_URL}?query=${encodeURIComponent(q)}`;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const json = await fetchJsonTimeout(url, timeoutMs);
-      const items = Array.isArray(json?.data) ? json.data : [];
-      if (items.length > 0) return items;
-    } catch {
-      // Retry after brief pause on transient timeout/rate-limit hiccup
-    }
-    if (attempt < 2) {
-      await new Promise((r) => setTimeout(r, 550 * (attempt + 1)));
-    }
-  }
-  return [];
-}
-
-async function fetchRawYoutubeCandidates(query, limit = 12) {
-  const q = String(query || '').trim();
-  if (!q) return [];
-  const results = [];
-  const seenIds = new Set();
-  const pushItem = (item) => {
-    const norm = normalizeYtMusicTrack(item, { sourceLabel: 'YT Music API', fromYtSearch: true });
-    if (norm?.videoId && !seenIds.has(norm.videoId)) {
-      seenIds.add(norm.videoId);
-      results.push(norm);
-    }
-  };
-
-  const items = await fetchSiputzxYoutubeItems(q, 9000);
-  items.slice(0, limit).forEach(pushItem);
-
-  return results;
 }
 
 async function resolveBackgroundStreamForTrack(track, { allowAltYt = true, bypassCache = false, priority = false } = {}) {
   if (!track) return '';
   if (!bypassCache) {
     hydrateTrackStreamFromCache(track);
-    if (track.streamUrl && !failedStreamUrls.has(track.streamUrl)) {
+    if (track.streamUrl && !failedStreamUrls.has(track.streamUrl) && !isBlockedAudioWrapperUrl(track.streamUrl)) {
       return track.streamUrl;
     }
     track.streamUrl = '';
@@ -1236,67 +1251,40 @@ async function resolveBackgroundStreamForTrack(track, { allowAltYt = true, bypas
         return track.streamUrl;
       }
 
-      const audiusQueries = buildAudiusLookupQueries(track);
-      const cleanQuery = audiusQueries[0] || buildCleanAudioLookupQuery(track) || `${track.title || ''} ${track.artist || ''}`.trim();
+      if (
+        track._audiusCandidateUrl &&
+        !failedStreamUrls.has(track._audiusCandidateUrl) &&
+        !isBlockedAudioWrapperUrl(track._audiusCandidateUrl)
+      ) {
+        track.streamUrl = track._audiusCandidateUrl;
+        if (track.videoId) persistResolvedStreamUrl(track.videoId, track._audiusCandidateUrl);
+        return track._audiusCandidateUrl;
+      }
 
-      // 1. Try full-length (>=75s) Audius direct stream first (zero 403 proxy dependency)
+      // 1. Primary: Cloudflare Edge full-length stream resolver (YT Edge + Audius + SoundCloud HLS/MP3)
+      const edgeStream = await resolveEdgeAudioStream(track, priority ? 7500 : 6200).catch(() => '');
+      if (edgeStream && !failedStreamUrls.has(edgeStream) && !isBlockedAudioWrapperUrl(edgeStream)) {
+        track.streamUrl = edgeStream;
+        if (track.videoId) persistResolvedStreamUrl(track.videoId, edgeStream);
+        return edgeStream;
+      }
+
+      // 2. Direct client-side Audius fallback (never CORS-probe redirected Audius streams)
+      const audiusQueries = buildAudiusLookupQueries(track);
       if (audiusQueries.length > 0) {
-        const candidatePool = [];
-        if (track._audiusCandidateUrl && !failedStreamUrls.has(track._audiusCandidateUrl)) {
-          candidatePool.push({ streamUrl: track._audiusCandidateUrl });
-        }
-        for (const aq of audiusQueries) {
+        for (const aq of audiusQueries.slice(0, 2)) {
           const matches = await fetchAudiusDirectTracks(aq, {
             genre: track.genre || 'Viral Indonesia',
             isIndonesianViral: Boolean(track.isIndonesianViral),
-            limit: 12,
+            limit: 10,
           }).catch(() => []);
-          for (const a of matches) {
-            if (a.streamUrl && !failedStreamUrls.has(a.streamUrl) && isStrictAudioMatch(track, a)) {
-              if (!candidatePool.some((c) => c.streamUrl === a.streamUrl)) {
-                candidatePool.push(a);
-              }
-            }
-          }
-          for (const hit of candidatePool.slice(0, 3)) {
-            const ok = await probePlayableAudioStream(hit.streamUrl, 2800).catch(() => false);
-            if (ok) {
-              track.streamUrl = hit.streamUrl;
-              if (track.videoId) persistResolvedStreamUrl(track.videoId, hit.streamUrl);
-              return hit.streamUrl;
-            }
-          }
-        }
-      }
-
-      // 2. Fallback to exact YouTube audio extractor only when Audius had no verified stream
-      if (
-        track.videoId &&
-        (bypassCache || !failedExactVideoIds.has(track.videoId)) &&
-        !isMusicNodeOpen('https://api.vidsnap.app/')
-      ) {
-        const exactWinner = await resolveExactYoutubeAudioStream(track.videoId, { bypassCache }).catch(() => '');
-        if (exactWinner && !failedStreamUrls.has(exactWinner) && !isBlockedAudioWrapperUrl(exactWinner)) {
-          track.streamUrl = exactWinner;
-          persistResolvedStreamUrl(track.videoId, exactWinner);
-          return exactWinner;
-        }
-      }
-
-      if (allowAltYt && cleanQuery && !isMusicNodeOpen('https://api.vidsnap.app/')) {
-        const fetchedAlts = await fetchRawYoutubeCandidates(cleanQuery, 8).catch(() => []);
-        const matchingAlts = dedupeMatchingAltTracks(track, [...SEED_VIRAL_INDO_TRACKS, ...fetchedAlts], {
-          failedIds: failedExactVideoIds,
-          maxAlts: 2,
-        });
-        if (matchingAlts.length > 0) {
-          const altWinner = await resolveFirstTruthy(
-            matchingAlts.map((alt) => resolveExactYoutubeAudioStream(alt.videoId))
+          const hit = matches.find(
+            (a) => a.streamUrl && !failedStreamUrls.has(a.streamUrl) && isStrictAudioMatch(track, a)
           );
-          if (altWinner && !failedStreamUrls.has(altWinner) && !isBlockedAudioWrapperUrl(altWinner)) {
-            track.streamUrl = altWinner;
-            if (track.videoId) persistResolvedStreamUrl(track.videoId, altWinner);
-            return altWinner;
+          if (hit?.streamUrl) {
+            track.streamUrl = hit.streamUrl;
+            if (track.videoId) persistResolvedStreamUrl(track.videoId, hit.streamUrl);
+            return hit.streamUrl;
           }
         }
       }
@@ -1316,10 +1304,10 @@ async function fetchYtMusicSearch(query, { genre = 'YT Music', isIndonesianViral
   const q = String(query || '').trim();
   if (!q) return [];
 
-  // Run full-length Audius Direct and Siputzx YT Search in PARALLEL (never 30s iTunes previews!)
-  const [audiusItems, siputzxItems] = await Promise.all([
-    fetchAudiusDirectTracks(q, { genre, isIndonesianViral, limit: 12 }).catch(() => []),
-    fetchSiputzxYoutubeItems(q, 10500)
+  // Run same-origin Edge YouTube Music + YouTube Web InnerTube search in parallel with Audius Direct
+  const [audiusItems, edgeYtItems] = await Promise.all([
+    fetchAudiusDirectTracks(q, { genre, isIndonesianViral, limit: 10 }).catch(() => []),
+    fetchEdgeYtMusicSearchItems(q, 7500)
       .then((items) => {
         const normalized = items
           .map((item) =>
@@ -1338,7 +1326,7 @@ async function fetchYtMusicSearch(query, { genre = 'YT Music', isIndonesianViral
   ]);
 
   const ytMap = new Map();
-  for (const item of siputzxItems) {
+  for (const item of edgeYtItems) {
     const key = item?.videoId ? `yt-${item.videoId}` : item?.id;
     if (key && !ytMap.has(key)) {
       hydrateTrackStreamFromCache(item);
@@ -1350,11 +1338,14 @@ async function fetchYtMusicSearch(query, { genre = 'YT Music', isIndonesianViral
     allowYoutubeSearchOrder: true,
   });
   const ytItems = (
-    rankedYtItems.length > 0 ? rankedYtItems : filterFullLengthTracks(rawYtItems, MIN_FULL_TRACK_SECONDS)
+    rankedYtItems.length > 0
+      ? rankedYtItems
+      : filterFullLengthTracks(rawYtItems, MIN_FULL_TRACK_SECONDS).length > 0
+      ? filterFullLengthTracks(rawYtItems, MIN_FULL_TRACK_SECONDS)
+      : rawYtItems
   ).slice(0, limit);
 
-  // Attach verified full-length native <audio> streamUrl from curated Seed tracks immediately,
-  // and store Audius search hits as unverified candidates so prewarm/resolve probes them cleanly without 403/429 spam!
+  // Attach verified full-length streamUrl from curated Seed tracks or Audius search hits immediately
   for (let i = 0; i < ytItems.length; i += 1) {
     const yt = ytItems[i];
     if (yt.streamUrl) continue;
@@ -1481,10 +1472,18 @@ export function initMusicPlayer() {
   musicLibrary.playlists.forEach((pl) => {
     if (Array.isArray(pl.tracks)) pl.tracks.forEach(hydrateTrackStreamFromCache);
   });
-  let tracks = shuffleTracksFisherYates(SEED_VIRAL_INDO_TRACKS);
+  const initialDailyTracks = readDailyChartCache(getLocalDateKey()) || [];
+  let tracks = buildDailyFreshTrackPool({
+    liveTracks: initialDailyTracks,
+    seedTracks: SEED_VIRAL_INDO_TRACKS,
+    dateKey: getLocalDateKey(),
+    maxTracks: 60,
+  });
   let poolLoaded = false;
   let poolPromise = null;
-  let activeCategory = 'viral-indo';
+  let activeCategory = 'trending-live';
+  let activeAudioSourceUrl = '';
+  let hlsInstance = null;
   let liveCategories = MUSIC_PRESET_CATEGORIES.map((c) => ({ ...c }));
   let liveTrendChips = [];
   let trendUpdatedAt = 0;
@@ -1712,6 +1711,91 @@ export function initMusicPlayer() {
     }
   }
 
+  function destroyHlsInstance() {
+    if (!hlsInstance) return;
+    try {
+      hlsInstance.destroy();
+    } catch {
+      // Ignore HLS destroy errors
+    }
+    hlsInstance = null;
+  }
+
+  function attachAudioStreamSource(targetUrl, { forceReload = false } = {}) {
+    const cleanUrl = String(targetUrl || '').trim();
+    if (!cleanUrl) return;
+    const sameActive = !forceReload && activeAudioSourceUrl === cleanUrl && !audio.error && audio.readyState >= 1;
+    if (sameActive) return;
+
+    destroyHlsInstance();
+    activeAudioSourceUrl = cleanUrl;
+    audio.loop = false;
+    configureAudioCors(cleanUrl);
+
+    if (isHlsAudioStreamUrl(cleanUrl)) {
+      const canNativeHls = Boolean(
+        audio.canPlayType('application/vnd.apple.mpegurl') || audio.canPlayType('application/x-mpegURL')
+      );
+      if (canNativeHls) {
+        audio.src = cleanUrl;
+        return;
+      }
+      const mountHls = (HlsCtor) => {
+        if (activeAudioSourceUrl !== cleanUrl) return;
+        if (HlsCtor && typeof HlsCtor.isSupported === 'function' && HlsCtor.isSupported()) {
+          destroyHlsInstance();
+          const hls = new HlsCtor({
+            enableWorker: true,
+            lowLatencyMode: false,
+            startFragPrefetch: true,
+            maxBufferLength: 45,
+            maxMaxBufferLength: 120,
+          });
+          hlsInstance = hls;
+          hls.on(HlsCtor.Events.ERROR, (_ev, data) => {
+            if (!data?.fatal || hlsInstance !== hls) return;
+            if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
+              try {
+                hls.startLoad();
+                return;
+              } catch {
+                // Fall through to fatal error
+              }
+            } else if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
+              try {
+                hls.recoverMediaError();
+                return;
+              } catch {
+                // Fall through to fatal error
+              }
+            }
+            destroyHlsInstance();
+            audio.dispatchEvent(new Event('error'));
+          });
+          hls.loadSource(cleanUrl);
+          hls.attachMedia(audio);
+          return;
+        }
+        // Last resort if MSE/hls.js is unavailable
+        audio.src = cleanUrl;
+      };
+
+      if (typeof window !== 'undefined' && window.Hls) {
+        mountHls(window.Hls);
+      } else {
+        ensureHlsJs().then((HlsCtor) => {
+          mountHls(HlsCtor);
+          if (!explicitPaused && activeEngine === 'audio-el' && activeAudioSourceUrl === cleanUrl) {
+            audio.play().catch(() => {});
+          }
+        });
+      }
+      return;
+    }
+
+    audio.src = cleanUrl;
+  }
+
   function recordGoodPosition(track, sec, { force = false } = {}) {
     if (!track?.id) return;
     const val = Math.max(0, Number(sec) || 0);
@@ -1763,7 +1847,7 @@ export function initMusicPlayer() {
     }
   }
 
-  function ensureBackgroundAudioKeepAlive() {
+  function ensureBackgroundAudioKeepAlive({ forceOscillator = false } = {}) {
     if (typeof window === 'undefined') return;
     try {
       if (typeof navigator !== 'undefined' && 'audioSession' in navigator && navigator.audioSession) {
@@ -1771,6 +1855,16 @@ export function initMusicPlayer() {
       }
     } catch {
       // Ignore audioSession assignment error
+    }
+    // When native HTML5 <audio> is already actively playing a real music stream,
+    // do NOT spin up a Web Audio oscillator (which can conflict with Android/iOS MediaSession focus).
+    const playingRealNativeAudio =
+      activeEngine === 'audio-el' && !isSilentHold && Boolean(audio.src || activeAudioSourceUrl) && !audio.paused;
+    if (playingRealNativeAudio && !forceOscillator) {
+      if (silentAudioCtx && silentAudioCtx.state === 'running') {
+        silentAudioCtx.suspend().catch(() => {});
+      }
+      return;
     }
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -1781,8 +1875,6 @@ export function initMusicPlayer() {
       if (silentAudioCtx.state === 'suspended') {
         silentAudioCtx.resume().catch(() => {});
       }
-      // Create a continuous near-zero-gain oscillator so mobile OS keeps the audio session
-      // alive across track transitions when screen is locked or user is in another tab/app
       if (!silentOscillator && silentAudioCtx) {
         const osc = silentAudioCtx.createOscillator();
         const gain = silentAudioCtx.createGain();
@@ -1805,7 +1897,7 @@ export function initMusicPlayer() {
     const hasActiveRealAudioStream =
       activeEngine === 'audio-el' &&
       !isSilentHold &&
-      Boolean(audio.src) &&
+      Boolean(audio.src || activeAudioSourceUrl) &&
       audio.src !== holdUrl &&
       !audio.paused &&
       !audio.error;
@@ -1822,6 +1914,8 @@ export function initMusicPlayer() {
       return;
     }
     try {
+      destroyHlsInstance();
+      activeAudioSourceUrl = '';
       isSilentHold = true;
       audioElUnlocked = true;
       audio.removeAttribute('crossorigin');
@@ -1857,6 +1951,8 @@ export function initMusicPlayer() {
     audio.loop = false;
     if (clearSrc && activeEngine !== 'audio-el') {
       try {
+        destroyHlsInstance();
+        activeAudioSourceUrl = '';
         audio.pause();
         audio.removeAttribute('src');
         audio.load();
@@ -2503,11 +2599,7 @@ export function initMusicPlayer() {
       activeEngine = 'audio-el';
       isSwitchingSource = true;
       stopSilentHold();
-      audio.loop = false;
-      configureAudioCors(target.streamUrl);
-      if (audio.src !== target.streamUrl) {
-        audio.src = target.streamUrl;
-      }
+      attachAudioStreamSource(target.streamUrl);
       audio.muted = isMuted;
       audio.volume = isMuted ? 0 : volume;
       ensureBackgroundAudioKeepAlive();
@@ -2960,12 +3052,10 @@ export function initMusicPlayer() {
       const targetStreamUrl = track.streamUrl;
       isSwitchingSource = true;
       stopSilentHold();
-      audio.loop = false;
-      configureAudioCors(targetStreamUrl);
       const alreadyLoadedSameStream =
-        isSameTrackRestart && audio.src === targetStreamUrl && !audio.error && audio.readyState >= 1;
+        isSameTrackRestart && activeAudioSourceUrl === targetStreamUrl && !audio.error && audio.readyState >= 1;
       if (!alreadyLoadedSameStream) {
-        audio.src = targetStreamUrl;
+        attachAudioStreamSource(targetStreamUrl);
       } else if (targetStart >= 0 && Math.abs((audio.currentTime || 0) - targetStart) > 2) {
         pendingSeekSeconds = targetStart;
       } else {
@@ -3095,7 +3185,7 @@ export function initMusicPlayer() {
       (isDesktopBrowser || !isHiddenAtStart) && track.videoId && !failedYtIframeVideoIds.has(track.videoId)
         ? Promise.race([
             bgPromise,
-            new Promise((resolve) => setTimeout(() => resolve('__YT_FAST_FALLBACK__'), 3600)),
+            new Promise((resolve) => setTimeout(() => resolve('__YT_FAST_FALLBACK__'), 4800)),
           ])
         : bgPromise;
 
@@ -3185,12 +3275,9 @@ export function initMusicPlayer() {
     isSyncingTrends = true;
     notifySubscribers('trends');
     try {
+      const dateKey = getLocalDateKey();
       const [ytTrendItems, audiusTrending] = await Promise.all([
-        fetchYtMusicSearch('Lagu Trending YouTube Music Indonesia Hari Ini', {
-          genre: 'Sedang Tren',
-          isIndonesianViral: true,
-          limit: 10,
-        }).catch(() => []),
+        fetchEdgeDailyTrending(dateKey, { forceRefresh: force }).catch(() => []),
         fetchAudiusTrendingTracks(8).catch(() => []),
       ]);
       const merged = mergeRealtimeTrendCategories(MUSIC_PRESET_CATEGORIES, {
@@ -3214,40 +3301,36 @@ export function initMusicPlayer() {
     if (poolPromise) return poolPromise;
     poolPromise = (async () => {
       try {
-        await new Promise((r) => setTimeout(r, 900));
-        if (isSearching || activeUserResolveCount > 0) {
-          poolLoaded = true;
-          return tracks;
-        }
-        const preset = liveCategories.find((c) => c.id === activeCategory) || liveCategories[0];
-        const primaryQuery = preset.queries[0] || 'Lagu Viral Indonesia 2026';
-        const fetchedGroup = await fetchYtMusicSearch(primaryQuery, {
-          genre: preset.label || 'Viral Indonesia',
-          isIndonesianViral: true,
-          limit: 16,
-        }).catch(() => []);
-        const merged = new Map(
-          SEED_VIRAL_INDO_TRACKS.map((t) => [t.id, hydrateTrackStreamFromCache(t)])
-        );
-        const filteredFetched = filterPresetCategoryTracks(fetchedGroup, {
-          minSeconds: MIN_FULL_TRACK_SECONDS,
-          maxSeconds: 900,
-        });
-        for (const item of filteredFetched) {
-          const key = item?.videoId ? `yt-${item.videoId}` : item?.id;
-          if (key && (!item.videoId || !blockedVideoIds.has(item.videoId)) && !merged.has(key)) {
-            merged.set(key, hydrateTrackStreamFromCache(item));
+        ensureHlsJs().catch(() => {});
+        const dateKey = getLocalDateKey();
+        const dailyTracks = await fetchEdgeDailyTrending(dateKey).catch(() => []);
+        if (!isSearching) {
+          const freshPool = buildDailyFreshTrackPool({
+            liveTracks: dailyTracks,
+            seedTracks: SEED_VIRAL_INDO_TRACKS,
+            blockedVideoIds,
+            dateKey,
+            maxTracks: 60,
+          });
+          freshPool.forEach(hydrateTrackStreamFromCache);
+          if (freshPool.length > 0) {
+            tracks = freshPool;
+          }
+          if (dailyTracks.length > 0 && liveTrendChips.length === 0) {
+            const merged = mergeRealtimeTrendCategories(MUSIC_PRESET_CATEGORIES, {
+              ytTrendItems: dailyTracks.slice(0, 12),
+              audiusTrending: [],
+              syncedAt: Date.now(),
+            });
+            liveCategories = merged.categories;
+            liveTrendChips = merged.trendChips;
+            trendUpdatedAt = merged.updatedAt || Date.now();
           }
         }
-        const singlesOnly = filterPresetCategoryTracks([...merged.values()], {
-          minSeconds: MIN_FULL_TRACK_SECONDS,
-          maxSeconds: 900,
-        });
-        tracks = shuffleTracksFisherYates(singlesOnly.length > 0 ? singlesOnly : [...merged.values()]);
         poolLoaded = true;
         notifySubscribers('pool');
         scheduleStreamPrewarm(250);
-        // Quietly sync real-time YT Music & Audius trending categories in background
+        // Quietly enrich real-time trending chips in background
         refreshRealtimeCategories().catch(() => {});
       } catch {
         poolLoaded = true;
@@ -4084,6 +4167,10 @@ export function initMusicPlayer() {
     subscribe(cb) {
       if (typeof cb !== 'function') return () => {};
       subscribers.add(cb);
+      ensureHlsJs().catch(() => {});
+      if (!poolLoaded && !poolPromise) {
+        ensureTrackPool();
+      }
       cb(getSnapshot(), 'init');
       return () => subscribers.delete(cb);
     },
@@ -4292,12 +4379,8 @@ export function initMusicPlayer() {
         activeEngine = 'audio-el';
         isSwitchingSource = true;
         stopSilentHold();
-        audio.loop = false;
         if (currentTrack.streamUrl) {
-          configureAudioCors(currentTrack.streamUrl);
-          if (audio.src !== currentTrack.streamUrl || audio.error) {
-            audio.src = currentTrack.streamUrl;
-          }
+          attachAudioStreamSource(currentTrack.streamUrl);
         }
         audio.muted = isMuted;
         audio.volume = isMuted ? 0 : volume;
@@ -4624,41 +4707,61 @@ export function initMusicPlayer() {
       renderWidget();
       notifySubscribers('search');
       try {
-        const jobs = (preset.queries || []).map((q) =>
-          fetchYtMusicSearch(q, {
-            genre: preset.label,
-            isIndonesianViral: /indo|koplo|dj|galau|religi|nostalgia|daerah|trending/i.test(preset.id),
-            limit: 14,
-          }).catch(() => [])
-        );
-        const settled = await Promise.all(jobs);
-        advanceLoadingProgress(76, `Menyusun daftar putar "${preset.label}"...`);
-        const merged = new Map();
-        for (const group of settled) {
-          for (const t of group) {
-            const key = t?.videoId ? `yt-${t.videoId}` : t?.id;
-            if (key && (!t.videoId || !blockedVideoIds.has(t.videoId)) && !merged.has(key)) {
-              merged.set(key, t);
+        const dateKey = getLocalDateKey();
+        if (preset.id === 'trending-live') {
+          const liveDaily = await fetchEdgeDailyTrending(dateKey, { forceRefresh: false }).catch(() => []);
+          advanceLoadingProgress(78, `Menyusun chart harian "${preset.label}"...`);
+          const dailyPool = buildDailyFreshTrackPool({
+            liveTracks: liveDaily,
+            seedTracks: SEED_VIRAL_INDO_TRACKS,
+            blockedVideoIds,
+            dateKey,
+            maxTracks: 60,
+          });
+          if (dailyPool.length > 0) {
+            dailyPool.forEach(hydrateTrackStreamFromCache);
+            tracks = dailyPool;
+          }
+        } else {
+          const jobs = (preset.queries || []).slice(0, 2).map((q) =>
+            fetchYtMusicSearch(q, {
+              genre: preset.label,
+              isIndonesianViral: /indo|koplo|dj|galau|religi|nostalgia|daerah|trending/i.test(preset.id),
+              limit: 16,
+            }).catch(() => [])
+          );
+          const settled = await Promise.all(jobs);
+          advanceLoadingProgress(76, `Menyusun daftar putar "${preset.label}"...`);
+          const merged = new Map();
+          for (const group of settled) {
+            for (const t of group) {
+              const key = t?.videoId ? `yt-${t.videoId}` : t?.id;
+              if (key && (!t.videoId || !blockedVideoIds.has(t.videoId)) && !merged.has(key)) {
+                merged.set(key, t);
+              }
             }
           }
-        }
-        for (const seed of SEED_VIRAL_INDO_TRACKS) {
-          if (
-            preset.id === 'viral-indo' ||
-            preset.id === 'trending-live' ||
-            seed.genre.toLowerCase().includes(preset.id.split('-')[0])
-          ) {
-            if (!merged.has(seed.id)) merged.set(seed.id, seed);
+          // Only mix local seeds when live YT Music returned sparse results (< 8 tracks)
+          if (merged.size < 8) {
+            for (const seed of SEED_VIRAL_INDO_TRACKS) {
+              if (
+                preset.id === 'viral-indo' ||
+                seed.genre.toLowerCase().includes(preset.id.split('-')[0])
+              ) {
+                if (!merged.has(seed.id)) merged.set(seed.id, seed);
+              }
+            }
           }
-        }
-        const combinedRaw = [...merged.values()];
-        const combined = filterPresetCategoryTracks(combinedRaw, {
-          minSeconds: MIN_FULL_TRACK_SECONDS,
-          maxSeconds: 900,
-        });
-        if (combined.length > 0) {
-          combined.forEach(hydrateTrackStreamFromCache);
-          tracks = shuffleTracksFisherYates(combined);
+          const combinedRaw = [...merged.values()];
+          const filtered = filterPresetCategoryTracks(combinedRaw, {
+            minSeconds: MIN_FULL_TRACK_SECONDS,
+            maxSeconds: 900,
+          });
+          const finalPool = filtered.length >= 6 ? filtered : combinedRaw;
+          if (finalPool.length > 0) {
+            finalPool.forEach(hydrateTrackStreamFromCache);
+            tracks = shuffleTracksFisherYates(finalPool);
+          }
         }
       } catch {
         // Keep existing pool on transient failure
@@ -4829,9 +4932,9 @@ export function initMusicPlayer() {
     autoResumeAttempts = 0;
     isPlaying = true;
     isLoading = false;
-    ensureBackgroundAudioKeepAlive();
     applyPendingAudioSeek();
     startTimeTicker();
+    syncMediaSession(currentTrack);
     syncMediaPositionState();
     renderWidget();
     notifySubscribers('play');
@@ -4840,6 +4943,8 @@ export function initMusicPlayer() {
   audio.addEventListener('playing', () => {
     if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el') return;
     applyPendingAudioSeek();
+    syncMediaSession(currentTrack);
+    syncMediaPositionState();
   });
 
   // Native timeupdate fires even when setInterval is throttled in background tabs or locked screens!
@@ -5017,7 +5122,6 @@ export function initMusicPlayer() {
     lastFocusTransitionAt = Date.now();
     hiddenTransitionAt = Date.now();
     if (explicitPaused) return;
-    ensureBackgroundAudioKeepAlive();
     if (isPlaying || isLoading) {
       const resumeSec = getResumeSecondsForTrack(currentTrack);
       saveMusicSession({
@@ -5028,10 +5132,26 @@ export function initMusicPlayer() {
         currentTime: resumeSec,
         trackSelectionSource,
       });
-      if (!pipHeadsetMode) {
-        applyPipHeadsetTransition('auto-pip-background');
+
+      // If native <audio> is ALREADY playing a real background-safe stream, do NOT disrupt it
+      // with AudioContext oscillators or PiP DOM mutations on mobile tab-switch / browser exit!
+      const isPlayingRealNativeAudio =
+        activeEngine === 'audio-el' &&
+        !isSilentHold &&
+        Boolean(audio.src || activeAudioSourceUrl) &&
+        !audio.paused &&
+        !audio.error;
+      if (isPlayingRealNativeAudio) {
+        syncMediaSession(currentTrack);
+        syncMediaPositionState();
+        return;
       }
+
+      ensureBackgroundAudioKeepAlive();
       if (activeEngine === 'yt-iframe') {
+        if (!pipHeadsetMode) {
+          applyPipHeadsetTransition('auto-pip-background');
+        }
         if (isDesktopBrowser) {
           // On desktop/laptop browsers, YT IFrame keeps playing natively when minimized, tab-switched, or blurred.
           // Only silently upgrade to <audio> if a verified streamUrl resolves; NEVER pause or swap away from YT IFrame!
@@ -5073,13 +5193,14 @@ export function initMusicPlayer() {
         }
       } else if (audio.ended) {
         triggerSeamlessAutoNext('ended');
-      } else if (audio.paused && audio.src && !isSwitchingSource) {
+      } else if (audio.paused && (audio.src || activeAudioSourceUrl) && !isSwitchingSource) {
         if (!isSilentHold && audio.currentTime < 1.5 && resumeSec > 2) {
           pendingSeekSeconds = resumeSec;
           applyPendingAudioSeek();
         }
         audio.play().then(() => applyPendingAudioSeek()).catch(() => {});
       }
+      syncMediaSession(currentTrack);
       syncMediaPositionState();
     }
   }
@@ -5102,7 +5223,7 @@ export function initMusicPlayer() {
     if (activeEngine === 'audio-el') {
       if (audio.ended) {
         triggerSeamlessAutoNext('ended');
-      } else if (audio.error || !audio.src || isSilentHold) {
+      } else if (audio.error || (!audio.src && !activeAudioSourceUrl) || isSilentHold) {
         executePlaybackNow(currentTrack, { startSeconds: resumeSec });
       } else {
         if (audio.currentTime < 1.5 && resumeSec > 2) {
@@ -5110,7 +5231,6 @@ export function initMusicPlayer() {
           applyPendingAudioSeek();
         }
         if (audio.paused && !isSwitchingSource) {
-          ensureBackgroundAudioKeepAlive();
           audio
             .play()
             .then(() => applyPendingAudioSeek())
@@ -5174,8 +5294,18 @@ export function initMusicPlayer() {
           currentTime: resumeSec,
           trackSelectionSource,
         });
-        ensureBackgroundAudioKeepAlive();
+        const isPlayingRealNativeAudio =
+          activeEngine === 'audio-el' &&
+          !isSilentHold &&
+          Boolean(audio.src || activeAudioSourceUrl) &&
+          !audio.paused &&
+          !audio.error;
+        if (isPlayingRealNativeAudio) {
+          syncMediaPositionState();
+          return;
+        }
         if (activeEngine === 'yt-iframe') {
+          ensureBackgroundAudioKeepAlive();
           if (isDesktopBrowser) {
             // Switching desktop apps does not suspend YT IFrame; only upgrade seamlessly if streamUrl is already cached
             if (currentTrack?.streamUrl && !failedStreamUrls.has(currentTrack.streamUrl)) {
@@ -5186,7 +5316,7 @@ export function initMusicPlayer() {
             handoffToBackgroundSafeAudio('window-blur', resumeSec);
           }
         } else if (activeEngine === 'audio-el') {
-          if (audio.paused && !audio.ended && audio.src && !isSwitchingSource) {
+          if (audio.paused && !audio.ended && (audio.src || activeAudioSourceUrl) && !isSwitchingSource) {
             audio.play().catch(() => {});
           }
         }
@@ -5207,11 +5337,20 @@ export function initMusicPlayer() {
         trackSelectionSource,
       });
       if (!explicitPaused && (isPlaying || isLoading)) {
-        ensureBackgroundAudioKeepAlive();
+        const isPlayingRealNativeAudio =
+          activeEngine === 'audio-el' &&
+          !isSilentHold &&
+          Boolean(audio.src || activeAudioSourceUrl) &&
+          !audio.paused &&
+          !audio.error;
+        if (isPlayingRealNativeAudio) {
+          return;
+        }
         if (activeEngine === 'yt-iframe') {
+          ensureBackgroundAudioKeepAlive();
           startSilentHoldForBackgroundTransition({ force: true });
           handoffToBackgroundSafeAudio('pagehide', resumeSec);
-        } else if (activeEngine === 'audio-el' && audio.paused && !audio.ended && audio.src) {
+        } else if (activeEngine === 'audio-el' && audio.paused && !audio.ended && (audio.src || activeAudioSourceUrl)) {
           audio.play().catch(() => {});
         }
       }

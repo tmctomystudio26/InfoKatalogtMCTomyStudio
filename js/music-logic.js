@@ -58,10 +58,10 @@ export function parseDurationSeconds(raw) {
     const val = Math.max(0, Number(str));
     return val > 36000 ? Math.round(val / 1000) : val;
   }
-  const parts = str.split(':').map((p) => Number(p.trim()));
+  const parts = str.split(/[:.]/).map((p) => Number(p.trim()));
   if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
-  if (parts.length === 2) return parts[0] * 60 + parts[1];
-  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2 && parts[1] < 60) return parts[0] * 60 + parts[1];
+  if (parts.length === 3 && parts[1] < 60 && parts[2] < 60) return parts[0] * 3600 + parts[1] * 60 + parts[2];
   return 0;
 }
 
@@ -322,13 +322,36 @@ export function isInstantAudioPreviewUrl(rawUrl = '') {
 
 export function isBlockedAudioWrapperUrl(rawUrl = '') {
   const s = String(rawUrl || '').trim();
-  if (!s || !/^https?:\/\//i.test(s)) return true;
+  if (!s) return true;
+  // Allow same-origin Edge audio stream endpoints (/api/yt-music?action=sc-hls|sc-media)
+  const isSameOriginEdge = /^\/api\/yt-music\?/i.test(s);
+  if (!isSameOriginEdge && !/^https?:\/\//i.test(s)) return true;
   if (/savetube\.vip|sf-converter\.com|ytshortdown\.com|y2mate\.com|ssyoutube\.com/i.test(s)) {
     return true;
   }
   if (isInstantAudioPreviewUrl(s)) return true;
   if (/\.html(\?|#|$)/i.test(s)) return true;
   return false;
+}
+
+export function isHlsAudioStreamUrl(rawUrl = '') {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  return /action=sc-hls\b|\.m3u8(?:[?#]|$)/i.test(s);
+}
+
+/**
+ * Returns false for cross-origin media hosts (like Audius creator nodes) that omit CORS headers
+ * on Range fetch() even though native <audio src="..."> plays them seamlessly, as well as
+ * same-origin /api/yt-music endpoints already verified server-side.
+ */
+export function shouldProbeViaFetch(rawUrl = '') {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  if (/^\/api\/yt-music\?/i.test(s)) return false;
+  if (/^https?:\/\/(?:[^/]+\.)?audius\.co\//i.test(s)) return false;
+  if (isHlsAudioStreamUrl(s)) return false;
+  return true;
 }
 
 export function wrapMusicAudioCorsProxyIfNeeded(rawUrl = '') {
@@ -1693,5 +1716,84 @@ export function pickBackgroundSafeNextTrack({
     : -1;
   return activePool[(idx + 1) % activePool.length] || activePool[0];
 }
+
+export function getLocalDateKey(now = new Date()) {
+  const d = now instanceof Date ? now : new Date(now);
+  if (Number.isNaN(d.getTime())) return new Date().toISOString().slice(0, 10);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function hashSeedString(str) {
+  let h = 2166136261;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function createSeededRng(seedStr) {
+  let state = hashSeedString(seedStr) || 123456789;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Builds the daily-fresh Beranda track pool so live YouTube Music Indonesia charts
+ * ALWAYS appear first and rotate cleanly every calendar day (`YYYY-MM-DD`),
+ * rather than repeating the same static seed list every day.
+ */
+export function buildDailyFreshTrackPool({
+  liveTracks = [],
+  seedTracks = [],
+  blockedVideoIds = new Set(),
+  dateKey = getLocalDateKey(),
+  maxTracks = 48,
+} = {}) {
+  const seen = new Set();
+  const pushUnique = (list, target) => {
+    for (const item of Array.isArray(list) ? list : []) {
+      if (!item) continue;
+      const key = item.videoId ? `yt-${item.videoId}` : item.id;
+      if (!key || seen.has(key)) continue;
+      if (item.videoId && blockedVideoIds.has(item.videoId)) continue;
+      seen.add(key);
+      target.push(item);
+    }
+  };
+
+  const cleanLive = [];
+  pushUnique(liveTracks, cleanLive);
+
+  // Preserve top fresh chart tracks near the top with deterministic daily rotation so
+  // the Beranda feels fresh each day without hiding #1-#15 trending songs
+  if (cleanLive.length > 0) {
+    const rng = createSeededRng(`manifestudio-daily-${dateKey}`);
+    const topBand = shuffleTracksFisherYates(cleanLive.slice(0, Math.min(18, cleanLive.length)), rng);
+    const restBand = shuffleTracksFisherYates(cleanLive.slice(Math.min(18, cleanLive.length)), rng);
+    const combined = [...topBand, ...restBand];
+    if (combined.length < 18 && Array.isArray(seedTracks) && seedTracks.length > 0) {
+      const seedTail = [];
+      pushUnique(shuffleTracksFisherYates(seedTracks, rng), seedTail);
+      combined.push(...seedTail.slice(0, Math.max(0, 24 - combined.length)));
+    }
+    return combined.slice(0, maxTracks);
+  }
+
+  // Offline fallback only: deterministic daily-rotated seed catalog
+  const fallback = [];
+  const rng = createSeededRng(`manifestudio-seed-${dateKey}`);
+  pushUnique(shuffleTracksFisherYates(seedTracks, rng), fallback);
+  return fallback.slice(0, maxTracks);
+}
+
 
 

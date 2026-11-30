@@ -1,0 +1,978 @@
+/**
+ * Cloudflare Pages Edge Function: /api/yt-music (v108)
+ *
+ * Zero-dependency Edge API powering Manifestudio YT Music:
+ *  - action=search    : Parallel YouTube Music (WEB_REMIX) + YouTube Web (WEB) InnerTube search
+ *  - action=trending  : Live daily YouTube Music Indonesia Charts (Trending 20 + Top Songs ID)
+ *  - action=stream    : Full-length background-safe audio stream resolver
+ *                       (Direct YT Edge attempt -> Audius strict match -> SoundCloud full-length HLS/MP3)
+ *  - action=sc-hls    : Same-origin CORS-safe SoundCloud HLS manifest proxy (strict CDN host allowlist)
+ *  - action=sc-media  : Same-origin Range-capable audio segment/MP3 proxy (strict CDN host allowlist)
+ */
+
+const USER_AGENT_WEB =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
+const YTM_CLIENT_VERSION = '1.20261101.01.00';
+const YT_WEB_CLIENT_VERSION = '2.20261101.00.00';
+const AUDIUS_API_BASE = 'https://api.audius.co/v1';
+
+// Official YouTube Music Indonesia daily chart playlist IDs (dynamically refreshed from FEmusic_charts)
+const FALLBACK_ID_CHART_PLAYLISTS = [
+  'VLOLAK5uy_n7Ig_LAUbKE6_ZeQ1pwHmJcEhwX7BekBo', // Trending 20 Indonesia
+  'VLPL4fGSI1pDJn5QPpj0R4vVgRWk8sSq549G', // Top 100 Songs Indonesia
+  'VLPL4fGSI1pDJn4lW6MJA2q37CfnraqAizqE', // Top Daily Music Videos Indonesia
+];
+
+const ALLOWED_MEDIA_HOST_PATTERNS = [
+  /\.sndcdn\.com$/i,
+  /\.soundcloud\.cloud$/i,
+  /\.soundcloud\.com$/i,
+  /\.googlevideo\.com$/i,
+  /\.audius\.co$/i,
+];
+
+const SOUNDCLOUD_CLIENT_ID_TTL_MS = 6 * 60 * 60 * 1000;
+let cachedScClientId = '';
+let cachedScClientIdAt = 0;
+
+function corsHeaders(extra = {}) {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Range',
+    'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Content-Type, Accept-Ranges',
+    ...extra,
+  };
+}
+
+function jsonResponse(data, status = 200, cacheControl = 'no-store') {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: corsHeaders({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': cacheControl,
+      'X-Content-Type-Options': 'nosniff',
+    }),
+  });
+}
+
+export function isAllowedAudioProxyUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return ALLOWED_MEDIA_HOST_PATTERNS.some((re) => re.test(host));
+  } catch {
+    return false;
+  }
+}
+
+export function parseFlexibleDurationSeconds(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const val = Math.max(0, Math.round(raw));
+    return val > 36000 ? Math.round(val / 1000) : val;
+  }
+  const str = String(raw || '').trim();
+  if (!str) return 0;
+  if (/^\d+$/.test(str)) {
+    const val = Math.max(0, Number(str));
+    return val > 36000 ? Math.round(val / 1000) : val;
+  }
+  // Support both colon ("3:45", "1:02:10") and Indonesian dot ("3.45", "1.02.10") formats
+  const match = str.match(/^(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?$/);
+  if (!match) return 0;
+  const a = Number(match[1]);
+  const b = Number(match[2]);
+  const c = match[3] !== undefined ? Number(match[3]) : null;
+  if (c !== null) {
+    if (b >= 60 || c >= 60) return 0;
+    return a * 3600 + b * 60 + c;
+  }
+  if (b >= 60) return 0;
+  return a * 60 + b;
+}
+
+function extractRunsText(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node.trim();
+  if (typeof node.simpleText === 'string') return node.simpleText.trim();
+  if (Array.isArray(node.runs)) {
+    return node.runs.map((r) => String(r?.text || '')).join('').trim();
+  }
+  return '';
+}
+
+function collectNodesByKey(root, targetKey, out = [], depth = 0) {
+  if (!root || typeof root !== 'object' || depth > 28) return out;
+  if (Array.isArray(root)) {
+    for (let i = 0; i < root.length; i += 1) {
+      collectNodesByKey(root[i], targetKey, out, depth + 1);
+    }
+    return out;
+  }
+  if (Object.prototype.hasOwnProperty.call(root, targetKey) && root[targetKey]) {
+    out.push(root[targetKey]);
+  }
+  const values = Object.values(root);
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (v && typeof v === 'object') {
+      collectNodesByKey(v, targetKey, out, depth + 1);
+    }
+  }
+  return out;
+}
+
+const META_SEPARATOR_RE = /\s*[•·]\s*/;
+const NOISE_META_RE =
+  /^(?:lagu|song|video|episode|album|single|ep|artis|artist|playlist|live|podcast|\d[\d.,\s]*(?:jt|rb|k|m|b)?\s*(?:x\s*ditonton|views?|pemutaran|plays?|kali)|ditonton|\d{4})$/i;
+
+function parseYtmArtistAndDuration(metaCols = [], fixedCols = []) {
+  let duration = 0;
+  let artist = '';
+
+  for (const fc of fixedCols) {
+    const dur = parseFlexibleDurationSeconds(fc);
+    if (dur > 0) {
+      duration = dur;
+      break;
+    }
+  }
+
+  for (const col of metaCols) {
+    const parts = String(col || '')
+      .split(META_SEPARATOR_RE)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      const dur = parseFlexibleDurationSeconds(part);
+      if (dur > 0) {
+        if (!duration) duration = dur;
+        continue;
+      }
+      if (NOISE_META_RE.test(part)) continue;
+      if (/\b(?:x\s*ditonton|views?|pemutaran|plays?|subscribers?|ditambahkan)\b/i.test(part)) continue;
+      if (/^\d{1,2}\s+[a-z]{3,9}\s+\d{4}$/i.test(part)) continue;
+      if (!artist) {
+        artist = part.replace(/\s*-\s*Topic$/i, '').trim();
+      }
+    }
+  }
+
+  return { artist: artist || 'Artis YT Music', duration };
+}
+
+export function parseYtmInnerTubeItems(payload, { genre = 'YT Music', sourceLabel = 'YT Music Live' } = {}) {
+  const renderers = collectNodesByKey(payload, 'musicResponsiveListItemRenderer');
+  const seen = new Set();
+  const tracks = [];
+
+  for (const it of renderers) {
+    const videoId = String(
+      it?.playlistItemData?.videoId ||
+        it?.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
+          ?.playNavigationEndpoint?.watchEndpoint?.videoId ||
+        it?.navigationEndpoint?.watchEndpoint?.videoId ||
+        ''
+    ).trim();
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId) || seen.has(videoId)) continue;
+
+    const flexTexts = (it?.flexColumns || [])
+      .map((c) => extractRunsText(c?.musicResponsiveListItemFlexColumnRenderer?.text))
+      .filter(Boolean);
+    const fixedTexts = (it?.fixedColumns || [])
+      .map((c) => extractRunsText(c?.musicResponsiveListItemFixedColumnRenderer?.text))
+      .filter(Boolean);
+
+    const title = String(flexTexts[0] || '').trim();
+    if (!title) continue;
+
+    const { artist, duration } = parseYtmArtistAndDuration(flexTexts.slice(1), fixedTexts);
+    const thumbList = it?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+    const bestThumb = thumbList[thumbList.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+    seen.add(videoId);
+    tracks.push({
+      videoId,
+      title,
+      artist,
+      duration,
+      thumbnail: bestThumb,
+      genre,
+      sourceLabel,
+      fromYtSearch: true,
+    });
+  }
+
+  return tracks;
+}
+
+export function parseYoutubeWebSearchItems(payload, { genre = 'YT Music', sourceLabel = 'YouTube Live' } = {}) {
+  const renderers = collectNodesByKey(payload, 'videoRenderer');
+  const seen = new Set();
+  const tracks = [];
+
+  for (const it of renderers) {
+    const videoId = String(it?.videoId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId) || seen.has(videoId)) continue;
+
+    const title = extractRunsText(it?.title);
+    if (!title) continue;
+
+    // Skip livestreams with no fixed duration unless clearly a regular video
+    const badgesText = JSON.stringify(it?.badges || '').toLowerCase();
+    const lengthText = extractRunsText(it?.lengthText);
+    const duration = parseFlexibleDurationSeconds(lengthText);
+    if (duration === 0 && badgesText.includes('live')) continue;
+
+    const artist = (
+      extractRunsText(it?.ownerText) ||
+      extractRunsText(it?.longBylineText) ||
+      extractRunsText(it?.shortBylineText) ||
+      'Artis YouTube'
+    )
+      .replace(/\s*-\s*Topic$/i, '')
+      .trim();
+
+    const thumbList = it?.thumbnail?.thumbnails || [];
+    const bestThumb = thumbList[thumbList.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+    seen.add(videoId);
+    tracks.push({
+      videoId,
+      title,
+      artist,
+      duration,
+      thumbnail: bestThumb,
+      genre,
+      sourceLabel,
+      fromYtSearch: true,
+    });
+  }
+
+  return tracks;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 4800) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: ac.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function queryYtmSearch(query, timeoutMs = 4500) {
+  const res = await fetchWithTimeout(
+    'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': USER_AGENT_WEB,
+        Origin: 'https://music.youtube.com',
+        Referer: 'https://music.youtube.com/',
+        'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB_REMIX',
+            clientVersion: YTM_CLIENT_VERSION,
+            hl: 'id',
+            gl: 'ID',
+          },
+        },
+        query,
+      }),
+    },
+    timeoutMs
+  );
+  if (!res.ok) return [];
+  const json = await res.json();
+  return parseYtmInnerTubeItems(json, { genre: 'Pencarian YT Music', sourceLabel: 'YT Music Live' });
+}
+
+async function queryYoutubeWebSearch(query, timeoutMs = 4500) {
+  const res = await fetchWithTimeout(
+    'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': USER_AGENT_WEB,
+        Origin: 'https://www.youtube.com',
+        Referer: 'https://www.youtube.com/',
+        'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: YT_WEB_CLIENT_VERSION,
+            hl: 'id',
+            gl: 'ID',
+          },
+        },
+        query,
+      }),
+    },
+    timeoutMs
+  );
+  if (!res.ok) return [];
+  const json = await res.json();
+  return parseYoutubeWebSearchItems(json, { genre: 'Pencarian YT Music', sourceLabel: 'YouTube Live' });
+}
+
+export function mergeYtAndYtmSearchItems(ytmItems = [], webItems = [], limit = 26) {
+  const webById = new Map();
+  for (const w of webItems) {
+    if (w?.videoId && !webById.has(w.videoId)) webById.set(w.videoId, w);
+  }
+
+  const merged = [];
+  const seen = new Set();
+
+  // Prioritize YouTube Web results first when they have exact duration + typo correction,
+  // interleaved cleanly with YouTube Music song hits enriched with duration from Web.
+  const maxLen = Math.max(webItems.length, ytmItems.length);
+  for (let i = 0; i < maxLen && merged.length < limit; i += 1) {
+    const ytm = ytmItems[i];
+    if (ytm?.videoId && !seen.has(ytm.videoId)) {
+      const webMatch = webById.get(ytm.videoId);
+      const enriched = {
+        ...ytm,
+        duration: ytm.duration || webMatch?.duration || 0,
+        artist: ytm.artist && ytm.artist !== 'Artis YT Music' ? ytm.artist : webMatch?.artist || ytm.artist,
+      };
+      seen.add(ytm.videoId);
+      merged.push(enriched);
+    }
+    if (merged.length >= limit) break;
+    const web = webItems[i];
+    if (web?.videoId && !seen.has(web.videoId)) {
+      seen.add(web.videoId);
+      merged.push(web);
+    }
+  }
+
+  return merged.slice(0, limit);
+}
+
+async function browseYtmPlaylist(browseId, { genre = 'Sedang Tren', sourceLabel = 'YT Music Chart ID' } = {}) {
+  const res = await fetchWithTimeout(
+    'https://music.youtube.com/youtubei/v1/browse?prettyPrint=false',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': USER_AGENT_WEB,
+        Origin: 'https://music.youtube.com',
+        Referer: 'https://music.youtube.com/',
+        'Accept-Language': 'id-ID,id;q=0.9,en;q=0.8',
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB_REMIX',
+            clientVersion: YTM_CLIENT_VERSION,
+            hl: 'id',
+            gl: 'ID',
+          },
+        },
+        browseId,
+      }),
+    },
+    5200
+  );
+  if (!res.ok) return [];
+  const json = await res.json();
+  return parseYtmInnerTubeItems(json, { genre, sourceLabel });
+}
+
+async function discoverIndonesiaChartPlaylistIds(region = 'ID') {
+  try {
+    const res = await fetchWithTimeout(
+      'https://music.youtube.com/youtubei/v1/browse?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': USER_AGENT_WEB,
+          Origin: 'https://music.youtube.com',
+          Referer: 'https://music.youtube.com/',
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'WEB_REMIX',
+              clientVersion: YTM_CLIENT_VERSION,
+              hl: 'id',
+              gl: region,
+            },
+          },
+          browseId: 'FEmusic_charts',
+          formData: { selectedValues: [region] },
+        }),
+      },
+      4200
+    );
+    if (!res.ok) return FALLBACK_ID_CHART_PLAYLISTS;
+    const text = await res.text();
+    const matches = [...text.matchAll(/"browseId":"(VL[A-Za-z0-9_-]{12,})"/g)].map((m) => m[1]);
+    const unique = [...new Set(matches)];
+    return unique.length > 0 ? unique.slice(0, 3) : FALLBACK_ID_CHART_PLAYLISTS;
+  } catch {
+    return FALLBACK_ID_CHART_PLAYLISTS;
+  }
+}
+
+async function handleTrendingAction(url) {
+  const region = /^[A-Z]{2}$/.test(String(url.searchParams.get('region') || '').toUpperCase())
+    ? String(url.searchParams.get('region')).toUpperCase()
+    : 'ID';
+  const chartDate =
+    String(url.searchParams.get('date') || '').match(/^\d{4}-\d{2}-\d{2}$/)?.[0] ||
+    new Date().toISOString().slice(0, 10);
+
+  const playlistIds = await discoverIndonesiaChartPlaylistIds(region);
+  const settled = await Promise.all(
+    playlistIds.map((pid, idx) =>
+      browseYtmPlaylist(pid, {
+        genre: idx === 0 ? 'Sedang Tren' : 'Top Hits Indonesia',
+        sourceLabel: idx === 0 ? 'YT Music Trending ID' : 'YT Music Top Chart ID',
+      }).catch(() => [])
+    )
+  );
+
+  // Interleave Trending 20 + Top Songs + Top Daily Videos so Beranda mixes fresh viral + top hits
+  const merged = [];
+  const seen = new Set();
+  const maxLen = Math.max(...settled.map((list) => list.length), 0);
+  for (let i = 0; i < maxLen && merged.length < 55; i += 1) {
+    for (let g = 0; g < settled.length; g += 1) {
+      const item = settled[g]?.[i];
+      if (!item?.videoId || seen.has(item.videoId)) continue;
+      if (item.duration > 0 && (item.duration < 75 || item.duration > 900)) continue;
+      seen.add(item.videoId);
+      merged.push({
+        ...item,
+        isIndonesianViral: true,
+        isDailyChart: true,
+        chartDate,
+      });
+      if (merged.length >= 55) break;
+    }
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      region,
+      chartDate,
+      updatedAt: Date.now(),
+      playlistIds,
+      tracks: merged,
+    },
+    200,
+    'public, max-age=1800'
+  );
+}
+
+async function handleSearchAction(url) {
+  const q = String(url.searchParams.get('q') || '').trim().slice(0, 160);
+  if (!q) {
+    return jsonResponse({ ok: false, error: 'Parameter q wajib diisi.', tracks: [] }, 400);
+  }
+  const limit = Math.max(5, Math.min(35, Number(url.searchParams.get('limit')) || 24));
+
+  const [ytmItems, webItems] = await Promise.all([
+    queryYtmSearch(q, 4500).catch(() => []),
+    queryYoutubeWebSearch(q, 4500).catch(() => []),
+  ]);
+
+  const tracks = mergeYtAndYtmSearchItems(ytmItems, webItems, limit);
+  return jsonResponse(
+    {
+      ok: true,
+      query: q,
+      updatedAt: Date.now(),
+      tracks,
+    },
+    200,
+    'public, max-age=300'
+  );
+}
+
+// ---------- Full-Length Background-Safe Audio Stream Resolution ----------
+
+function normalizeTokens(raw) {
+  return String(raw || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+}
+
+const AUDIO_NOISE_SET = new Set([
+  'official', 'music', 'video', 'mv', 'lyric', 'lyrics', 'lirik', 'audio', 'hd', 'hq',
+  'mp3', 'youtube', 'topic', 'version', 'ver', 'full', 'lagu', 'terbaru', 'viral', 'feat', 'ft',
+  'records', 'entertainment', 'channel', 'indonesia', 'live',
+]);
+
+function extractCoreTokens(raw) {
+  const all = normalizeTokens(raw);
+  const core = all.filter((w) => !AUDIO_NOISE_SET.has(w));
+  return [...new Set(core.length > 0 ? core : all)];
+}
+
+export function scoreAudioCandidateMatch(target, candidate) {
+  if (!target?.title || !candidate?.title) return 0;
+  const candDur = Number(candidate.duration || 0);
+  if (candDur < 75 || candDur > 900) return 0;
+
+  const targetDur = Number(target.duration || 0);
+  if (targetDur > 0 && Math.abs(targetDur - candDur) > 120) return 0;
+
+  const targetTitleCore = extractCoreTokens(target.title);
+  const targetArtistCore = extractCoreTokens(target.artist || '');
+  const candTitleSet = new Set(normalizeTokens(candidate.title));
+  const candAllSet = new Set(normalizeTokens(`${candidate.title} ${candidate.artist || ''}`));
+
+  if (targetTitleCore.length === 0) return 0;
+  let titleHits = 0;
+  for (const tok of targetTitleCore) {
+    if (candTitleSet.has(tok) || (tok.length >= 4 && [...candTitleSet].some((w) => w.startsWith(tok)))) {
+      titleHits += 1;
+    }
+  }
+
+  const requiredHits =
+    targetTitleCore.length === 1
+      ? 1
+      : targetTitleCore.length === 2
+      ? 2
+      : Math.max(2, Math.ceil(targetTitleCore.length * 0.6));
+  if (titleHits < requiredHits) return 0;
+
+  let artistHits = 0;
+  for (const tok of targetArtistCore) {
+    if (candAllSet.has(tok)) artistHits += 1;
+  }
+
+  if (targetArtistCore.length > 0 && artistHits === 0 && titleHits < 3) {
+    return 0;
+  }
+
+  let score = titleHits * 22 + artistHits * 15;
+  if (targetDur > 0) {
+    const diff = Math.abs(targetDur - candDur);
+    if (diff <= 10) score += 20;
+    else if (diff <= 30) score += 10;
+  }
+
+  // Penalize slowed/sped-up/cover/remix when target is NOT asking for them
+  const targetLower = `${target.title} ${target.artist || ''}`.toLowerCase();
+  const candLower = `${candidate.title} ${candidate.artist || ''}`.toLowerCase();
+  const targetWantsRemix = /\b(dj|remix|koplo|slowed|reverb|sped|cover|pop punk|acoustic|akustik|karaoke|instrumental)\b/i.test(
+    targetLower
+  );
+  if (!targetWantsRemix) {
+    if (/\b(karaoke|instrumental|minus one)\b/i.test(candLower)) score -= 45;
+    if (/\b(slowed|sped up|nightcore|8d audio)\b/i.test(candLower)) score -= 24;
+    if (/\b(dj|remix|bootleg|jedag|jedug|koplo|pop punk)\b/i.test(candLower)) score -= 18;
+    if (/\b(cover)\b/i.test(candLower)) score -= 14;
+    if (/\b(original|official|asli)\b/i.test(candLower)) score += 8;
+  }
+
+  return Math.max(0, score);
+}
+
+async function resolveDirectYoutubeEdgeAudio(videoId) {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+  try {
+    const r = await fetchWithTimeout(
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent':
+            'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip',
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'ANDROID_VR',
+              clientVersion: '1.61.48',
+              deviceMake: 'Oculus',
+              deviceModel: 'Quest 3',
+              osName: 'Android',
+              osVersion: '12L',
+              hl: 'id',
+              gl: 'ID',
+            },
+          },
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
+      },
+      2200
+    );
+    if (!r.ok) return null;
+    const j = await r.json();
+    if (j?.playabilityStatus?.status !== 'OK') return null;
+    const formats = (j?.streamingData?.adaptiveFormats || []).filter(
+      (f) => String(f?.mimeType || '').startsWith('audio/') && f?.url && isAllowedAudioProxyUrl(f.url)
+    );
+    if (formats.length === 0) return null;
+    // Prefer M4A/AAC (itag 140) for universal Android + iOS compatibility
+    formats.sort((a, b) => {
+      const aM4a = /mp4|aac/i.test(a.mimeType || '') ? 1 : 0;
+      const bM4a = /mp4|aac/i.test(b.mimeType || '') ? 1 : 0;
+      if (bM4a !== aM4a) return bM4a - aM4a;
+      return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+    });
+    const best = formats[0];
+    return {
+      source: 'youtube-edge',
+      streamType: 'direct',
+      streamUrl: `/api/yt-music?action=sc-media&u=${encodeURIComponent(best.url)}`,
+      duration: Math.round(Number(best.approxDurationMs || 0) / 1000) || 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveAudiusEdgeAudio(target) {
+  const cleanQuery = `${target.title} ${target.artist || ''}`
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\s*\|.*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleanQuery.length < 2) return null;
+  try {
+    const res = await fetchWithTimeout(
+      `${AUDIUS_API_BASE}/tracks/search?query=${encodeURIComponent(cleanQuery)}&app_name=Manifestudio`,
+      { headers: { 'User-Agent': USER_AGENT_WEB } },
+      3200
+    );
+    if (!res.ok) return null;
+    const json = await res.json();
+    const items = Array.isArray(json?.data) ? json.data : [];
+    let best = null;
+    let bestScore = 0;
+    for (const item of items) {
+      if (!item?.id || !item?.title) continue;
+      if (item.is_streamable === false || item.access?.stream === false) continue;
+      const dur = Number(item.duration || 0);
+      if (dur < 75 || dur > 900) continue;
+      const score = scoreAudioCandidateMatch(target, {
+        title: item.title,
+        artist: item.user?.name || item.user?.handle || '',
+        duration: dur,
+      });
+      if (score > bestScore) {
+        bestScore = score;
+        best = item;
+      }
+    }
+    if (!best || bestScore < 22) return null;
+    return {
+      source: 'audius',
+      streamType: 'direct',
+      streamUrl: `${AUDIUS_API_BASE}/tracks/${encodeURIComponent(best.id)}/stream?app_name=Manifestudio`,
+      duration: Number(best.duration || 0),
+      score: bestScore,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function getSoundCloudClientId() {
+  if (cachedScClientId && Date.now() - cachedScClientIdAt < SOUNDCLOUD_CLIENT_ID_TTL_MS) {
+    return cachedScClientId;
+  }
+  try {
+    const homeRes = await fetchWithTimeout(
+      'https://soundcloud.com/',
+      { headers: { 'User-Agent': USER_AGENT_WEB } },
+      3500
+    );
+    if (!homeRes.ok) return '';
+    const html = await homeRes.text();
+    const scripts = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)].map(
+      (m) => m[1]
+    );
+    for (const sUrl of scripts.slice(-5).reverse()) {
+      const jsRes = await fetchWithTimeout(sUrl, { headers: { 'User-Agent': USER_AGENT_WEB } }, 3000);
+      if (!jsRes.ok) continue;
+      const js = await jsRes.text();
+      const m = js.match(/client_id[:=]"([a-zA-Z0-9]{24,40})"/);
+      if (m) {
+        cachedScClientId = m[1];
+        cachedScClientIdAt = Date.now();
+        return cachedScClientId;
+      }
+    }
+  } catch {
+    // Ignore transient SC client_id fetch error
+  }
+  return '';
+}
+
+async function resolveSoundCloudEdgeAudio(target) {
+  const clientId = await getSoundCloudClientId();
+  if (!clientId) return null;
+
+  const cleanTitle = String(target.title || '')
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\s*\|.*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const cleanArtist = String(target.artist || '')
+    .replace(/\s*-\s*Topic$/i, '')
+    .replace(/\b(?:official|records|music|entertainment|channel|vevo|tv)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const query = cleanArtist && !cleanTitle.toLowerCase().includes(cleanArtist.toLowerCase())
+    ? `${cleanTitle} ${cleanArtist}`
+    : cleanTitle;
+  if (query.length < 2) return null;
+
+  try {
+    const sr = await fetchWithTimeout(
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${encodeURIComponent(clientId)}&limit=10`,
+      { headers: { 'User-Agent': USER_AGENT_WEB } },
+      3600
+    );
+    if (!sr.ok) {
+      if (sr.status === 401 || sr.status === 403) {
+        cachedScClientId = '';
+        cachedScClientIdAt = 0;
+      }
+      return null;
+    }
+    const sj = await sr.json();
+    const list = Array.isArray(sj?.collection) ? sj.collection : [];
+
+    const scored = [];
+    for (const item of list) {
+      if (!item || item.policy === 'SNIP' || item.policy === 'BLOCK') continue;
+      const dur = Math.round(Number(item.duration || 0) / 1000);
+      if (dur < 75 || dur > 900) continue;
+      const transcodings = Array.isArray(item.media?.transcodings) ? item.media.transcodings : [];
+      const prog = transcodings.find((t) => t?.format?.protocol === 'progressive' && t?.url);
+      const hlsAac = transcodings.find(
+        (t) => t?.format?.protocol === 'hls' && /mp4|aac/i.test(t?.format?.mime_type || '') && t?.url
+      );
+      const hlsMpeg = transcodings.find(
+        (t) => t?.format?.protocol === 'hls' && /mpeg/i.test(t?.format?.mime_type || '') && t?.url
+      );
+      const chosen = prog || hlsAac || hlsMpeg;
+      if (!chosen) continue;
+
+      const score = scoreAudioCandidateMatch(target, {
+        title: item.title,
+        artist: item.user?.username || item.user?.full_name || '',
+        duration: dur,
+      });
+      if (score >= 20) {
+        scored.push({
+          score: score + (prog ? 6 : 0),
+          dur,
+          chosen,
+          isProgressive: Boolean(prog),
+        });
+      }
+    }
+
+    if (scored.length === 0) return null;
+    scored.sort((a, b) => b.score - a.score);
+    const best = scored[0];
+
+    const tr = await fetchWithTimeout(
+      `${best.chosen.url}?client_id=${encodeURIComponent(clientId)}`,
+      { headers: { 'User-Agent': USER_AGENT_WEB } },
+      3200
+    );
+    if (!tr.ok) return null;
+    const tj = await tr.json();
+    const resolvedUrl = String(tj?.url || '').trim();
+    if (!resolvedUrl || !isAllowedAudioProxyUrl(resolvedUrl)) return null;
+
+    if (best.isProgressive) {
+      return {
+        source: 'soundcloud-mp3',
+        streamType: 'direct',
+        streamUrl: `/api/yt-music?action=sc-media&u=${encodeURIComponent(resolvedUrl)}`,
+        duration: best.dur,
+        score: best.score,
+      };
+    }
+
+    return {
+      source: 'soundcloud-hls',
+      streamType: 'hls',
+      streamUrl: `/api/yt-music?action=sc-hls&u=${encodeURIComponent(resolvedUrl)}`,
+      duration: best.dur,
+      score: best.score,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function handleStreamAction(url) {
+  const videoId = String(url.searchParams.get('videoId') || '').trim();
+  const title = String(url.searchParams.get('title') || '').trim().slice(0, 180);
+  const artist = String(url.searchParams.get('artist') || '').trim().slice(0, 120);
+  const duration = Number(url.searchParams.get('duration') || 0) || 0;
+
+  if (!videoId && !title) {
+    return jsonResponse({ ok: false, error: 'Parameter videoId atau title wajib diisi.' }, 400);
+  }
+
+  const target = { videoId, title, artist, duration };
+
+  // Race direct YouTube Edge extraction, Audius full-length match, and SoundCloud full-length match in parallel!
+  const [ytEdge, audiusHit, scHit] = await Promise.all([
+    videoId ? resolveDirectYoutubeEdgeAudio(videoId) : Promise.resolve(null),
+    title ? resolveAudiusEdgeAudio(target) : Promise.resolve(null),
+    title ? resolveSoundCloudEdgeAudio(target) : Promise.resolve(null),
+  ]);
+
+  let winner = ytEdge || null;
+  if (!winner) {
+    if (audiusHit && scHit) {
+      // Prefer direct progressive/MP3 Audius if score is competitive, else higher-scoring SoundCloud match
+      winner = audiusHit.score + 5 >= scHit.score ? audiusHit : scHit;
+    } else {
+      winner = audiusHit || scHit;
+    }
+  }
+
+  if (!winner?.streamUrl) {
+    return jsonResponse({ ok: false, streamUrl: '', source: 'none' }, 200, 'no-store');
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      streamUrl: winner.streamUrl,
+      streamType: winner.streamType || 'direct',
+      source: winner.source,
+      duration: winner.duration || duration,
+    },
+    200,
+    'public, max-age=600'
+  );
+}
+
+function rewriteHlsManifest(manifestText, baseManifestUrl) {
+  const lines = String(manifestText || '').split(/\r?\n/);
+  const toProxy = (rawUri) => {
+    try {
+      const abs = new URL(rawUri, baseManifestUrl).toString();
+      if (!isAllowedAudioProxyUrl(abs)) return rawUri;
+      return `/api/yt-music?action=sc-media&u=${encodeURIComponent(abs)}`;
+    } catch {
+      return rawUri;
+    }
+  };
+
+  return lines
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (_m, uri) => `URI="${toProxy(uri)}"`);
+      }
+      return toProxy(trimmed);
+    })
+    .join('\n');
+}
+
+async function handleScHlsProxy(url) {
+  const target = String(url.searchParams.get('u') || '').trim();
+  if (!isAllowedAudioProxyUrl(target)) {
+    return jsonResponse({ ok: false, error: 'URL media tidak diizinkan.' }, 403);
+  }
+  try {
+    const res = await fetchWithTimeout(target, { headers: { 'User-Agent': USER_AGENT_WEB } }, 6000);
+    if (!res.ok) {
+      return new Response('Upstream HLS error', { status: res.status, headers: corsHeaders() });
+    }
+    const text = await res.text();
+    const rewritten = rewriteHlsManifest(text, target);
+    return new Response(rewritten, {
+      status: 200,
+      headers: corsHeaders({
+        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+        'Cache-Control': 'public, max-age=300',
+      }),
+    });
+  } catch {
+    return new Response('HLS proxy timeout', { status: 504, headers: corsHeaders() });
+  }
+}
+
+async function handleScMediaProxy(request, url) {
+  const target = String(url.searchParams.get('u') || '').trim();
+  if (!isAllowedAudioProxyUrl(target)) {
+    return jsonResponse({ ok: false, error: 'URL media tidak diizinkan.' }, 403);
+  }
+  try {
+    const reqHeaders = { 'User-Agent': USER_AGENT_WEB };
+    const range = request.headers.get('range');
+    if (range) reqHeaders.Range = range;
+
+    const upstream = await fetchWithTimeout(target, { headers: reqHeaders }, 10000);
+    const outHeaders = corsHeaders({
+      'Content-Type': upstream.headers.get('content-type') || 'audio/mpeg',
+      'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
+      'Cache-Control': 'public, max-age=3600',
+    });
+    const contentLength = upstream.headers.get('content-length');
+    const contentRange = upstream.headers.get('content-range');
+    if (contentLength) outHeaders['Content-Length'] = contentLength;
+    if (contentRange) outHeaders['Content-Range'] = contentRange;
+
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: outHeaders,
+    });
+  } catch {
+    return new Response('Media proxy error', { status: 502, headers: corsHeaders() });
+  }
+}
+
+export async function handleYtMusicRequest(request) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: corsHeaders() });
+  }
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return jsonResponse({ ok: false, error: 'Method tidak didukung.' }, 405);
+  }
+
+  const url = new URL(request.url);
+  const action = String(url.searchParams.get('action') || 'search').trim().toLowerCase();
+
+  if (action === 'search') return handleSearchAction(url);
+  if (action === 'trending') return handleTrendingAction(url);
+  if (action === 'stream') return handleStreamAction(url);
+  if (action === 'sc-hls') return handleScHlsProxy(url);
+  if (action === 'sc-media') return handleScMediaProxy(request, url);
+
+  return jsonResponse({ ok: false, error: `Action tidak dikenal: ${action}` }, 400);
+}
+
+export async function onRequest(context) {
+  return handleYtMusicRequest(context.request);
+}

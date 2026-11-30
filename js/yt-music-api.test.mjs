@@ -1,0 +1,279 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  isAllowedAudioProxyUrl,
+  mergeYtAndYtmSearchItems,
+  parseFlexibleDurationSeconds,
+  parseYoutubeWebSearchItems,
+  parseYtmInnerTubeItems,
+  scoreAudioCandidateMatch,
+} from '../functions/api/yt-music.js';
+import {
+  buildDailyFreshTrackPool,
+  getLocalDateKey,
+  isBlockedAudioWrapperUrl,
+  isHlsAudioStreamUrl,
+  parseDurationSeconds,
+  shouldProbeViaFetch,
+} from './music-logic.js';
+
+test('parseFlexibleDurationSeconds and parseDurationSeconds handle colon, Indonesian dot, and numeric values', () => {
+  assert.equal(parseFlexibleDurationSeconds('3:45'), 225);
+  assert.equal(parseFlexibleDurationSeconds('6.45'), 405);
+  assert.equal(parseFlexibleDurationSeconds('1.02.15'), 3735);
+  assert.equal(parseFlexibleDurationSeconds('05:39'), 339);
+  assert.equal(parseFlexibleDurationSeconds(240), 240);
+  assert.equal(parseFlexibleDurationSeconds('invalid'), 0);
+
+  assert.equal(parseDurationSeconds('6.45'), 405);
+  assert.equal(parseDurationSeconds('4.55'), 295);
+  assert.equal(parseDurationSeconds('1.05.30'), 3930);
+  assert.equal(parseDurationSeconds('03:30'), 210);
+});
+
+test('isAllowedAudioProxyUrl strictly allowlists official media CDNs and blocks SSRF targets', () => {
+  assert.equal(
+    isAllowedAudioProxyUrl('https://cf-hls-media.sndcdn.com/playlist/abc/128/playlist.m3u8?Policy=xyz'),
+    true
+  );
+  assert.equal(
+    isAllowedAudioProxyUrl('https://media.soundcloud.cloud/media/0/100/stream.mp3'),
+    true
+  );
+  assert.equal(
+    isAllowedAudioProxyUrl('https://rr3---sn-ab5l6nzy.googlevideo.com/videoplayback?id=1'),
+    true
+  );
+  assert.equal(
+    isAllowedAudioProxyUrl('https://api.audius.co/v1/tracks/abc/stream'),
+    true
+  );
+
+  // Security: must reject HTTP, localhost, private IPs, and arbitrary hosts
+  assert.equal(isAllowedAudioProxyUrl('http://cf-hls-media.sndcdn.com/playlist.m3u8'), false);
+  assert.equal(isAllowedAudioProxyUrl('https://localhost:3000/secret'), false);
+  assert.equal(isAllowedAudioProxyUrl('https://127.0.0.1/admin'), false);
+  assert.equal(isAllowedAudioProxyUrl('https://169.254.169.254/latest/meta-data/'), false);
+  assert.equal(isAllowedAudioProxyUrl('https://evil.example.com/sndcdn.com/fake.mp3'), false);
+  assert.equal(isAllowedAudioProxyUrl('javascript:alert(1)'), false);
+});
+
+test('parseYtmInnerTubeItems and parseYoutubeWebSearchItems parse real InnerTube payloads and merge cleanly', () => {
+  const ytmPayload = {
+    contents: {
+      tabbedSearchResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [
+                    {
+                      musicShelfRenderer: {
+                        contents: [
+                          {
+                            musicResponsiveListItemRenderer: {
+                              playlistItemData: { videoId: 'qSMlytDqXHY' },
+                              thumbnail: {
+                                musicThumbnailRenderer: {
+                                  thumbnail: {
+                                    thumbnails: [{ url: 'https://i.ytimg.com/vi/qSMlytDqXHY/hqdefault.jpg' }],
+                                  },
+                                },
+                              },
+                              flexColumns: [
+                                {
+                                  musicResponsiveListItemFlexColumnRenderer: {
+                                    text: { runs: [{ text: 'DJ BOSAN DENGAN GOYANGANMU VIRAL' }] },
+                                  },
+                                },
+                                {
+                                  musicResponsiveListItemFlexColumnRenderer: {
+                                    text: {
+                                      runs: [
+                                        { text: 'Lagu' },
+                                        { text: ' • ' },
+                                        { text: 'DJ Remix Indo' },
+                                        { text: ' • ' },
+                                        { text: '4.55' },
+                                      ],
+                                    },
+                                  },
+                                },
+                              ],
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  };
+
+  const ytWebPayload = {
+    contents: {
+      twoColumnSearchResultsRenderer: {
+        primaryContents: {
+          sectionListRenderer: {
+            contents: [
+              {
+                itemSectionRenderer: {
+                  contents: [
+                    {
+                      videoRenderer: {
+                        videoId: 'qSMlytDqXHY',
+                        title: { runs: [{ text: 'DJ BOSAN DENGAN GOYANGANMU VIRAL' }] },
+                        ownerText: { runs: [{ text: 'DJ Remix Indo' }] },
+                        lengthText: { simpleText: '4:55' },
+                      },
+                    },
+                    {
+                      videoRenderer: {
+                        videoId: 'BRydStSMgH0',
+                        title: { runs: [{ text: 'Onty - Full Song Official' }] },
+                        ownerText: { runs: [{ text: 'Onty Music' }] },
+                        lengthText: { simpleText: '3:42' },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+
+  const ytmItems = parseYtmInnerTubeItems(ytmPayload);
+  assert.equal(ytmItems.length, 1);
+  assert.equal(ytmItems[0].videoId, 'qSMlytDqXHY');
+  assert.equal(ytmItems[0].duration, 295);
+  assert.equal(ytmItems[0].artist, 'DJ Remix Indo');
+
+  const webItems = parseYoutubeWebSearchItems(ytWebPayload);
+  assert.equal(webItems.length, 2);
+  assert.equal(webItems[1].videoId, 'BRydStSMgH0');
+  assert.equal(webItems[1].duration, 222);
+
+  const merged = mergeYtAndYtmSearchItems(ytmItems, webItems, 10);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].videoId, 'qSMlytDqXHY');
+  assert.equal(merged[1].videoId, 'BRydStSMgH0');
+});
+
+test('scoreAudioCandidateMatch accepts full-length matches and rejects 30s previews or unwanted covers', () => {
+  const target = { title: 'Duka', artist: 'Last Child', duration: 339 };
+
+  const goodOriginal = scoreAudioCandidateMatch(target, {
+    title: 'Last Child - Duka',
+    artist: 'Last Child Official',
+    duration: 338,
+  });
+  const badShortSnip = scoreAudioCandidateMatch(target, {
+    title: 'Last Child - Duka',
+    artist: 'Last Child',
+    duration: 30,
+  });
+  const badKaraoke = scoreAudioCandidateMatch(target, {
+    title: 'Duka (Karaoke Instrumental Cover)',
+    artist: 'Random Karaoke',
+    duration: 335,
+  });
+  const badUnrelated = scoreAudioCandidateMatch(target, {
+    title: 'Komang',
+    artist: 'Raim Laode',
+    duration: 222,
+  });
+
+  assert.ok(goodOriginal >= 40, `Expected high score for original, got ${goodOriginal}`);
+  assert.equal(badShortSnip, 0);
+  assert.ok(badKaraoke < goodOriginal);
+  assert.ok(badUnrelated < 30);
+});
+
+test('music-logic URL helpers allow same-origin /api/yt-music streams and skip CORS-poisoning fetch probes', () => {
+  const scHlsUrl = '/api/yt-music?action=sc-hls&u=https%3A%2F%2Fcf-hls-media.sndcdn.com%2Fplaylist.m3u8';
+  const scMediaUrl = '/api/yt-music?action=sc-media&u=https%3A%2F%2Fcf-media.sndcdn.com%2Ftrack.mp3';
+  const audiusUrl = 'https://api.audius.co/v1/tracks/abc123/stream';
+
+  assert.equal(isBlockedAudioWrapperUrl(scHlsUrl), false);
+  assert.equal(isBlockedAudioWrapperUrl(scMediaUrl), false);
+  assert.equal(isBlockedAudioWrapperUrl('https://savetube.vip/dl?url=abc'), true);
+  assert.equal(isBlockedAudioWrapperUrl('https://audio-ssl.itunes.apple.com/preview.m4a'), true);
+
+  assert.equal(isHlsAudioStreamUrl(scHlsUrl), true);
+  assert.equal(isHlsAudioStreamUrl(scMediaUrl), false);
+  assert.equal(isHlsAudioStreamUrl(audiusUrl), false);
+
+  assert.equal(shouldProbeViaFetch(audiusUrl), false);
+  assert.equal(shouldProbeViaFetch(scHlsUrl), false);
+  assert.equal(shouldProbeViaFetch(scMediaUrl), false);
+  assert.equal(shouldProbeViaFetch('https://cdn.example.com/song.mp3'), true);
+});
+
+test('buildDailyFreshTrackPool puts live daily charts first and rotates ordering across days', () => {
+  const liveTracks = Array.from({ length: 12 }, (_, i) => ({
+    id: `yt-live-${i}`,
+    videoId: `liveVid00${String(i).padStart(2, '0')}`,
+    title: `Chart Song ${i}`,
+    artist: `Artist ${i}`,
+    duration: 210 + i,
+    isDailyChart: true,
+  }));
+  const seedTracks = Array.from({ length: 10 }, (_, i) => ({
+    id: `yt-seed-${i}`,
+    videoId: `seedVid00${String(i).padStart(2, '0')}`,
+    title: `Seed Song ${i}`,
+    artist: `Seed Artist ${i}`,
+    duration: 220 + i,
+  }));
+
+  const day1 = buildDailyFreshTrackPool({
+    liveTracks,
+    seedTracks,
+    dateKey: '2026-11-30',
+    maxTracks: 20,
+  });
+  const day2 = buildDailyFreshTrackPool({
+    liveTracks,
+    seedTracks,
+    dateKey: '2026-12-01',
+    maxTracks: 20,
+  });
+
+  // Top 12 should come from live daily charts, NOT hardcoded seeds!
+  assert.equal(day1.length, 20);
+  assert.ok(day1.slice(0, 12).every((t) => t.id.startsWith('yt-live-')));
+  // Offline fallback when liveTracks is empty still returns rotated seeds cleanly
+  const offlineDay1 = buildDailyFreshTrackPool({
+    liveTracks: [],
+    seedTracks,
+    dateKey: '2026-11-30',
+    maxTracks: 10,
+  });
+  const offlineDay2 = buildDailyFreshTrackPool({
+    liveTracks: [],
+    seedTracks,
+    dateKey: '2026-12-01',
+    maxTracks: 10,
+  });
+  assert.equal(offlineDay1.length, 10);
+  assert.notDeepEqual(
+    offlineDay1.map((t) => t.id),
+    offlineDay2.map((t) => t.id),
+    'Seed fallback order must rotate across different calendar dates'
+  );
+  // Same date is deterministic, different dates rotate chart top-slice cleanly
+  assert.notDeepEqual(
+    day1.map((t) => t.id),
+    day2.map((t) => t.id)
+  );
+  assert.match(getLocalDateKey(new Date('2026-11-30T12:00:00Z')), /^\d{4}-\d{2}-\d{2}$/);
+});
