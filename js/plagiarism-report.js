@@ -18,8 +18,8 @@
  */
 
 import { escapePlagHtml, mapAnnotatedSentencesToPageHighlights } from './plagiarism-logic.js?v=69';
-import { loadPdfLib } from './media-engine.js?v=101';
-import { normalizeTypographyForPdf } from './docx-fidelity.js?v=101';
+import { loadPdfLib } from './media-engine.js?v=111';
+import { normalizeTypographyForPdf } from './docx-fidelity.js?v=111';
 
 function sanitizePdfText(str = '') {
   return normalizeTypographyForPdf(String(str || ''))
@@ -700,13 +700,15 @@ export async function generateTurnitinPdfBlobAsync(report) {
           const padX = 5;
           const padY = 5;
 
+          const drawGrid = block.hasBorder !== false;
           for (let ri = 0; ri < block.rows.length; ri += 1) {
             const row = Array.isArray(block.rows[ri]) ? block.rows[ri] : [block.rows[ri]];
-            const rowFont = ri === 0 && block.rows.length > 1 ? fontBold : fontReg;
+            const rowFont = drawGrid && ri === 0 && block.rows.length > 1 ? fontBold : fontReg;
             const wrappedCols = [];
             let maxLines = 1;
             for (let ci = 0; ci < cols; ci += 1) {
-              const rawCell = String(row[ci] ?? '');
+              const cellObj = row[ci];
+              const rawCell = typeof cellObj === 'string' ? cellObj : String(cellObj?.text ?? '');
               const paras = rawCell.split(/\r?\n/);
               const cellLines = [];
               for (const pStr of paras) {
@@ -729,14 +731,16 @@ export async function generateTurnitinPdfBlobAsync(report) {
               const segH = take * cellLineH + padY * 2;
               const boxBottom = y - segH;
 
-              if (ri === 0 && lineOffset === 0 && block.rows.length > 1) {
-                outPage.drawRectangle({ x: leftX, y: boxBottom, width: maxW, height: segH, color: colCardBg });
+              if (drawGrid) {
+                if (ri === 0 && lineOffset === 0 && block.rows.length > 1) {
+                  outPage.drawRectangle({ x: leftX, y: boxBottom, width: maxW, height: segH, color: colCardBg });
+                }
+                outPage.drawRectangle({ x: leftX, y: boxBottom, width: maxW, height: segH, borderColor: colLine, borderWidth: 0.6 });
               }
-              outPage.drawRectangle({ x: leftX, y: boxBottom, width: maxW, height: segH, borderColor: colLine, borderWidth: 0.6 });
 
               for (let ci = 0; ci < cols; ci += 1) {
                 const cx = leftX + ci * colW;
-                if (ci > 0) {
+                if (drawGrid && ci > 0) {
                   outPage.drawLine({ start: { x: cx, y: boxBottom }, end: { x: cx, y }, thickness: 0.5, color: colLine });
                 }
                 const segLines = wrappedCols[ci].slice(lineOffset, lineOffset + take);

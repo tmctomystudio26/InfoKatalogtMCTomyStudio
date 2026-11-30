@@ -496,6 +496,34 @@ function parseParagraphXml(pXml, ctx) {
   const spaceBeforePt = Number((spacingTag.match(/w:before="(\d+)"/) || [])[1] || 0) / 20;
   const spaceAfterPt = Number((spacingTag.match(/w:after="(\d+)"/) || [])[1] || 0) / 20;
 
+  // Paragraph shading (<w:shd w:fill="..."/>) & paragraph borders (<w:pBdr>) — common in CV section headers & dividers!
+  const pShdFill = (pPr.match(/<w:shd\b[^>]*w:fill="([0-9A-Fa-f]{6})"/) || [])[1] || '';
+  const shading = pShdFill && pShdFill.toUpperCase() !== 'AUTO' ? `#${pShdFill.toUpperCase()}` : '';
+  const pBdrXml = (pPr.match(/<w:pBdr[\s>][\s\S]*?<\/w:pBdr>/) || [])[0] || '';
+  const parseBorderEdge = (bdrXml, side) => {
+    const m = bdrXml.match(new RegExp(`<w:${side}\\b([^>]*)\\/?>`, 'i'));
+    if (!m) return null;
+    const attrs = m[1] || '';
+    const val = ((attrs.match(/w:val="([^"]+)"/i) || [])[1] || '').toLowerCase();
+    if (!val || val === 'none' || val === 'nil') return { style: 'none', widthPt: 0, color: '' };
+    const szRaw = Number((attrs.match(/w:sz="(\d+)"/i) || [])[1] || 4);
+    const widthPt = Math.max(0.5, Math.min(6, szRaw / 8));
+    const colRaw = (attrs.match(/w:color="([0-9A-Fa-f]{6})"/i) || [])[1] || '333333';
+    return {
+      style: val === 'dashed' ? 'dashed' : val === 'dotted' ? 'dotted' : val === 'double' ? 'double' : 'solid',
+      widthPt,
+      color: `#${colRaw.toUpperCase()}`,
+    };
+  };
+  const pBorders = pBdrXml
+    ? {
+        top: parseBorderEdge(pBdrXml, 'top'),
+        bottom: parseBorderEdge(pBdrXml, 'bottom'),
+        left: parseBorderEdge(pBdrXml, 'left'),
+        right: parseBorderEdge(pBdrXml, 'right'),
+      }
+    : null;
+
   let pageBreakBefore = /<w:pageBreakBefore(?:\s*\/>|\s+w:val="(?:1|true|on)")/i.test(pPr);
 
   // Heading level detection
@@ -574,6 +602,29 @@ function parseParagraphXml(pXml, ctx) {
     }
   }
 
+  const parseTxbxContentBlocks = (txbxXml = '') => {
+    const innerM = txbxXml.match(/<w:txbxContent[\s>]([\s\S]*?)<\/w:txbxContent>/i);
+    const contentXml = innerM ? innerM[1] : txbxXml;
+    const innerEls = extractTopLevelXmlElements(contentXml, ['w:p', 'w:tbl', 'w:sdt']);
+    const outBlocks = [];
+    const walkInner = (els) => {
+      for (const el of els) {
+        if (el.tag === 'w:sdt') {
+          const cm = el.xml.match(/<w:sdtContent[\s>]([\s\S]*?)<\/w:sdtContent>/);
+          if (cm) walkInner(extractTopLevelXmlElements(cm[1], ['w:p', 'w:tbl', 'w:sdt']));
+        } else if (el.tag === 'w:p') {
+          const p = parseParagraphXml(el.xml, ctx);
+          if (p.plain || p.hasImage) outBlocks.push(p);
+        } else if (el.tag === 'w:tbl') {
+          const t = parseTableXml(el.xml, ctx);
+          if (t.rows.length > 0) outBlocks.push(t);
+        }
+      }
+    };
+    walkInner(innerEls);
+    return outBlocks;
+  };
+
   for (const rBody of rBodies) {
     const rPr = (rBody.match(/<w:rPr[\s>][\s\S]*?<\/w:rPr>/) || [])[0] || '';
     const bExplicitOff = /<w:b\b[^>]*w:val="(?:0|false|none)"/i.test(rPr);
@@ -587,90 +638,150 @@ function parseParagraphXml(pXml, ctx) {
     const szVal = (rPr.match(/<w:sz\b[^>]*w:val="(\d+)"/) || [])[1];
     const fontSize = szVal ? Number(szVal) / 2 : styleObj?.fontSize || ctx.defaultFontSize;
     const colorHex = (rPr.match(/<w:color\b[^>]*w:val="([0-9A-Fa-f]{6})"/) || [])[1] || '';
+    const runFont = (rPr.match(/<w:rFonts\b[^>]*(?:w:ascii|w:hAnsi)="([^"]+)"/) || [])[1] || styleObj?.fontFamily || '';
+
+    // Detect floating anchor metadata (<wp:anchor>) and circular crop (prst="ellipse") — very common for CV profile photos!
+    const isFloating = /<wp:anchor\b/i.test(rBody);
+    const isCircular = /<a:prstGeom\b[^>]*prst="(?:ellipse|oval|circle)"/i.test(rBody);
+    const anchorAlignM = rBody.match(/<wp:positionH\b[^>]*>[\s\S]*?<wp:align>([^<]+)<\/wp:align>/i);
+    const floatAlign = anchorAlignM ? anchorAlignM[1].trim().toLowerCase() : '';
 
     // 1. Check for DrawingML embedded images (<a:blip r:embed="rIdX"/>)
     const blipMatches = [...rBody.matchAll(/<a:blip\b[^>]*r:(?:embed|link)="([^"]+)"/g)];
     if (blipMatches.length > 0) {
-      const extentMatch = rBody.match(/<wp:extent\b[^>]*cx="(\d+)"[^>]*cy="(\d+)"/);
+      const extentMatch =
+        rBody.match(/<wp:extent\b[^>]*cx="(\d+)"[^>]*cy="(\d+)"/) ||
+        rBody.match(/<a:ext\b[^>]*cx="(\d+)"[^>]*cy="(\d+)"/);
       const widthPt = extentMatch ? Math.round((Number(extentMatch[1]) / 12700) * 10) / 10 : null;
       const heightPt = extentMatch ? Math.round((Number(extentMatch[2]) / 12700) * 10) / 10 : null;
       for (const bm of blipMatches) {
         const media = ctx.mediaMap.get(bm[1]);
         if (media) {
-          runs.push({ type: 'image', src: media.src, mime: media.mime, widthPt, heightPt });
+          runs.push({
+            type: 'image',
+            src: media.src,
+            mime: media.mime,
+            widthPt,
+            heightPt,
+            isFloating,
+            floatAlign,
+            isCircular,
+          });
         }
       }
     }
 
-    // 2. Check for legacy Word VML images (<w:pict> ... <v:imagedata r:id="rIdX"/>)
+    // 2. Check for legacy Word / WPS VML images (<w:pict> ... <v:imagedata r:id="rIdX"/>)
     if (blipMatches.length === 0 && /<v:imagedata\b/i.test(rBody)) {
       const vmlMatches = [...rBody.matchAll(/<v:imagedata\b[^>]*(?:r:id|o:relid)="([^"]+)"/gi)];
-      const shapeStyle = (rBody.match(/<v:shape\b[^>]*style="([^"]+)"/i) || [])[1] || '';
+      const shapeStyle = (rBody.match(/<v:(?:shape|oval|rect|roundrect)\b[^>]*style="([^"]+)"/i) || [])[1] || '';
       const widthPt = parseCssPtValue(shapeStyle, 'width');
       const heightPt = parseCssPtValue(shapeStyle, 'height');
+      const vmlCircular = /<v:oval\b/i.test(rBody);
       for (const vm of vmlMatches) {
         const media = ctx.mediaMap.get(vm[1]);
         if (media) {
-          runs.push({ type: 'image', src: media.src, mime: media.mime, widthPt, heightPt });
+          runs.push({
+            type: 'image',
+            src: media.src,
+            mime: media.mime,
+            widthPt,
+            heightPt,
+            isFloating: /position\s*:\s*absolute/i.test(shapeStyle),
+            floatAlign: '',
+            isCircular: vmlCircular,
+          });
         }
       }
     }
 
-    // 3. Check for filled Word banner shapes (DrawingML <wps:wsp> or VML <v:rect>) when no image blip
+    // 3. Check for DrawingML Textboxes & Shapes (<wps:wsp> / <wps:txbx> / <w:txbxContent>) OR VML Shapes/Textboxes (<v:rect> / <v:shape> / <v:textbox>)
+    // IMPORTANT: Handle textboxes even when an image blip ALSO exists in the same run!
     let consumedTextInShape = false;
-    if (blipMatches.length === 0 && !/<v:imagedata\b/i.test(rBody)) {
-      if (/<wps:wsp\b/i.test(rBody) || /<a:prstGeom\b[^>]*prst="rect"/i.test(rBody)) {
-        const extM = rBody.match(/<wp:extent\b[^>]*cx="(\d+)"[^>]*cy="(\d+)"/) || rBody.match(/<a:ext\b[^>]*cx="(\d+)"[^>]*cy="(\d+)"/);
-        const fillM = rBody.match(/<a:solidFill[\s>][\s\S]*?<a:srgbClr\b[^>]*val="([0-9A-Fa-f]{6})"/i);
-        const txbxM = rBody.match(/<wps:txbx[\s>][\s\S]*?<\/wps:txbx>/i);
-        const shapeText = txbxM
+    const hasWpsShape = /<wps:wsp\b/i.test(rBody) || /<wps:txbx\b/i.test(rBody) || (blipMatches.length === 0 && /<a:prstGeom\b[^>]*prst="rect"/i.test(rBody));
+    const hasVmlTextboxOrRect = /<v:textbox\b/i.test(rBody) || (blipMatches.length === 0 && !/<v:imagedata\b/i.test(rBody) && /<v:rect\b/i.test(rBody));
+
+    if (hasWpsShape) {
+      const extM =
+        rBody.match(/<wp:extent\b[^>]*cx="(\d+)"[^>]*cy="(\d+)"/) ||
+        rBody.match(/<a:ext\b[^>]*cx="(\d+)"[^>]*cy="(\d+)"/);
+      const spPrM = rBody.match(/<wps:spPr[\s>][\s\S]*?<\/wps:spPr>/i);
+      const spPrXml = spPrM ? spPrM[0] : rBody;
+      const noFill = /<a:noFill\s*\/>/i.test(spPrXml);
+      const fillM = spPrXml.match(/<a:solidFill[\s>][\s\S]*?<a:srgbClr\b[^>]*val="([0-9A-Fa-f]{6})"/i);
+      const borderColM = spPrXml.match(/<a:ln\b[\s\S]*?<a:solidFill[\s>][\s\S]*?<a:srgbClr\b[^>]*val="([0-9A-Fa-f]{6})"/i);
+      const noBorder = /<a:ln\b[\s\S]*?<a:noFill\s*\/>/i.test(spPrXml);
+      const txbxM = rBody.match(/<wps:txbx[\s>][\s\S]*?<\/wps:txbx>/i) || rBody.match(/<w:txbxContent[\s>][\s\S]*?<\/w:txbxContent>/i);
+      const innerBlocks = txbxM ? parseTxbxContentBlocks(txbxM[0]) : [];
+      const shapeText =
+        innerBlocks.length > 0
+          ? innerBlocks.map((b) => b.plain || '').filter(Boolean).join('\n').trim()
+          : txbxM
           ? [...txbxM[0].matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)].map((tm) => decodeXmlEntities(tm[1] || '')).join('').trim()
           : '';
-        const shapeBold = Boolean(txbxM && /<w:b(?:\s*\/>|\s+w:val="(?:1|true|on)")/i.test(txbxM[0]));
-        const wPt = extM ? Math.round((Number(extM[1]) / 12700) * 10) / 10 : 320;
-        const hPt = extM ? Math.round((Number(extM[2]) / 12700) * 10) / 10 : 28;
-        const col = fillM ? `#${fillM[1].toUpperCase()}` : '#E5E7EB';
-        if (wPt >= 24 && hPt >= 4) {
-          runs.push({
-            type: 'shape',
-            fill: col,
-            fillColor: col,
-            text: shapeText,
-            bold: shapeBold,
-            widthPt: wPt,
-            heightPt: hPt,
-            posLeftPt: null,
-            posTopPt: null,
-          });
-          if (shapeText) {
-            plainParts.push(shapeText);
-            consumedTextInShape = true;
-          }
-        }
-      } else if (/<v:rect\b/i.test(rBody)) {
-        const rectTag = (rBody.match(/<v:rect\b([^>]*)>/i) || [])[1] || '';
-        const st = (rectTag.match(/style="([^"]+)"/i) || [])[1] || '';
-        const fillCol = (rectTag.match(/fillcolor="([^"]+)"/i) || [])[1] || '#E5E7EB';
-        const vTxbxM = rBody.match(/<v:textbox[\s>][\s\S]*?<\/v:textbox>/i);
-        const shapeText = vTxbxM
-          ? [...vTxbxM[0].matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)].map((tm) => decodeXmlEntities(tm[1] || '')).join('').trim()
-          : '';
-        const wPt = parseCssPtValue(st, 'width') || 320;
-        const hPt = parseCssPtValue(st, 'height') || 28;
+      const shapeBold = Boolean(
+        innerBlocks.some((b) => b.bold) || (txbxM && /<w:b(?:\s*\/>|\s+w:val="(?:1|true|on)")/i.test(txbxM[0]))
+      );
+      const wPt = extM ? Math.round((Number(extM[1]) / 12700) * 10) / 10 : 320;
+      const hPt = extM ? Math.round((Number(extM[2]) / 12700) * 10) / 10 : 28;
+      // Preserve true fill color (transparent if <a:noFill/> or no explicit solidFill on a textbox!)
+      const col = fillM ? `#${fillM[1].toUpperCase()}` : noFill || innerBlocks.length > 0 ? 'transparent' : '#E5E7EB';
+      const borderColor = !noBorder && borderColM ? `#${borderColM[1].toUpperCase()}` : '';
+      if (shapeText || innerBlocks.length > 0 || (wPt >= 24 && hPt >= 4 && col !== 'transparent')) {
         runs.push({
           type: 'shape',
-          fill: fillCol,
-          fillColor: fillCol,
+          isTextbox: innerBlocks.length > 0,
+          fill: col,
+          fillColor: col,
+          borderColor,
           text: shapeText,
+          blocks: innerBlocks,
+          bold: shapeBold,
           widthPt: wPt,
           heightPt: hPt,
-          posLeftPt: parseCssPtValue(st, 'margin-left'),
-          posTopPt: parseCssPtValue(st, 'margin-top'),
+          posLeftPt: null,
+          posTopPt: null,
         });
         if (shapeText) {
           plainParts.push(shapeText);
           consumedTextInShape = true;
         }
+      }
+    } else if (hasVmlTextboxOrRect) {
+      const rectTag = (rBody.match(/<v:(?:rect|shape|roundrect)\b([^>]*)>/i) || [])[1] || '';
+      const st = (rectTag.match(/style="([^"]+)"/i) || [])[1] || '';
+      const filledAttr = (rectTag.match(/filled="([^"]+)"/i) || [])[1] || '';
+      const rawFillCol = (rectTag.match(/fillcolor="([^"]+)"/i) || [])[1] || '';
+      const vTxbxM = rBody.match(/<v:textbox[\s>][\s\S]*?<\/v:textbox>/i);
+      const innerBlocks = vTxbxM ? parseTxbxContentBlocks(vTxbxM[0]) : [];
+      const shapeText =
+        innerBlocks.length > 0
+          ? innerBlocks.map((b) => b.plain || '').filter(Boolean).join('\n').trim()
+          : vTxbxM
+          ? [...vTxbxM[0].matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)].map((tm) => decodeXmlEntities(tm[1] || '')).join('').trim()
+          : '';
+      const fillCol =
+        filledAttr === 'f' || filledAttr === 'false'
+          ? 'transparent'
+          : rawFillCol || (innerBlocks.length > 0 ? 'transparent' : '#E5E7EB');
+      const wPt = parseCssPtValue(st, 'width') || 320;
+      const hPt = parseCssPtValue(st, 'height') || 28;
+      runs.push({
+        type: 'shape',
+        isTextbox: innerBlocks.length > 0,
+        fill: fillCol,
+        fillColor: fillCol,
+        borderColor: '',
+        text: shapeText,
+        blocks: innerBlocks,
+        widthPt: wPt,
+        heightPt: hPt,
+        posLeftPt: parseCssPtValue(st, 'margin-left'),
+        posTopPt: parseCssPtValue(st, 'margin-top'),
+      });
+      if (shapeText) {
+        plainParts.push(shapeText);
+        consumedTextInShape = true;
       }
     }
 
@@ -707,7 +818,8 @@ function parseParagraphXml(pXml, ctx) {
         superscript,
         subscript,
         fontSize,
-        color: colorHex ? `#${colorHex}` : '',
+        font: runFont,
+        color: colorHex ? `#${colorHex.toUpperCase()}` : '',
       });
       plainParts.push(runText);
     }
@@ -739,6 +851,8 @@ function parseParagraphXml(pXml, ctx) {
     hangingIndentPt: Math.max(0, hangingTwips / 20),
     spaceBeforePt,
     spaceAfterPt,
+    shading,
+    borders: pBorders,
     fontSize: styleObj?.fontSize || (runs.find((r) => r.type === 'text')?.fontSize ?? ctx.defaultFontSize),
     bold: Boolean(headingLevel > 0 || styleObj?.bold || (runs.length > 0 && runs.filter((r) => r.type === 'text').every((r) => r.bold))),
     pageBreakBefore,
@@ -749,39 +863,190 @@ function parseParagraphXml(pXml, ctx) {
   };
 }
 
+function parseXmlBordersObject(bordersXml = '') {
+  if (!bordersXml) return null;
+  const sides = ['top', 'bottom', 'left', 'right', 'insideH', 'insideV'];
+  const out = {};
+  let anyDeclared = false;
+  for (const side of sides) {
+    const m = bordersXml.match(new RegExp(`<w:${side}\\b([^>]*)\\/?>`, 'i'));
+    if (!m) continue;
+    anyDeclared = true;
+    const attrs = m[1] || '';
+    const val = ((attrs.match(/w:val="([^"]+)"/i) || [])[1] || '').toLowerCase();
+    const szRaw = Number((attrs.match(/w:sz="(\d+)"/i) || [])[1] || 4);
+    const colRaw = (attrs.match(/w:color="([0-9A-Fa-f]{6})"/i) || [])[1] || '444444';
+    if (!val || val === 'none' || val === 'nil' || szRaw === 0) {
+      out[side] = { none: true, style: 'none', widthPt: 0, color: '' };
+    } else {
+      out[side] = {
+        none: false,
+        style: val === 'dashed' ? 'dashed' : val === 'dotted' ? 'dotted' : val === 'double' ? 'double' : 'solid',
+        widthPt: Math.max(0.5, Math.min(4, szRaw / 8)),
+        color: `#${colRaw.toUpperCase()}`,
+      };
+    }
+  }
+  return anyDeclared ? out : null;
+}
+
 /**
  * Parses a `<w:tbl>` XML element into rich rows/cells preserving full multi-paragraph content,
- * runs, borders, shading, and column widths (NEVER truncating cell text!).
+ * nested tables inside cells, runs, actual border styles (borderless CV layout tables vs bordered tables),
+ * cell shading, exact column widths (`gridCol` & `tcW`), `gridSpan` (colSpan), `vMerge` (rowSpan),
+ * and cell margins (NEVER truncating cell text or slapping fake borders on borderless CV tables!).
  */
 function parseTableXml(tblXml, ctx) {
-  const gridCols = [...tblXml.matchAll(/<w:gridCol\b[^>]*w:w="(\d+)"/g)].map((m) => Number(m[1]) / 20);
+  const tblPr = (tblXml.match(/<w:tblPr[\s>][\s\S]*?<\/w:tblPr>/) || [])[0] || '';
+  const tblBordersXml = (tblPr.match(/<w:tblBorders[\s>][\s\S]*?<\/w:tblBorders>/) || [])[0] || '';
+  const tblBorders = parseXmlBordersObject(tblBordersXml);
+  const tblStyle = (tblPr.match(/<w:tblStyle\b[^>]*w:val="([^"]+)"/i) || [])[1] || '';
+  const tblShdM = tblPr.match(/<w:shd\b[^>]*w:fill="([0-9A-Fa-f]{6})"/);
+  const tblShading = tblShdM && tblShdM[1].toUpperCase() !== 'AUTO' ? `#${tblShdM[1].toUpperCase()}` : '';
+
+  // Determine if table is borderless (e.g., 2-column CV layout table with <w:tblBorders> none/nil)
+  let hasBorder = true;
+  if (tblBorders) {
+    const entries = Object.values(tblBorders);
+    hasBorder = entries.some((b) => b && !b.none);
+  } else if (/tableNormal|normalTable|noBorder/i.test(tblStyle)) {
+    hasBorder = false;
+  }
+
+  // Table cell default margins
+  const tblMarXml = (tblPr.match(/<w:tblCellMar[\s>][\s\S]*?<\/w:tblCellMar>/) || [])[0] || '';
+  const parseMarPt = (marXml, side, fallback) => {
+    const m = marXml.match(new RegExp(`<w:${side}\\b[^>]*w:w="(\\d+)"`, 'i'));
+    return m ? Math.round((Number(m[1]) / 20) * 10) / 10 : fallback;
+  };
+  const cellMargins = {
+    top: parseMarPt(tblMarXml, 'top', hasBorder ? 4 : 6),
+    bottom: parseMarPt(tblMarXml, 'bottom', hasBorder ? 4 : 6),
+    left: parseMarPt(tblMarXml, 'left', hasBorder ? 6 : 8),
+    right: parseMarPt(tblMarXml, 'right', hasBorder ? 6 : 8),
+  };
+
+  // Extract top-level <w:tblGrid> only (avoid capturing nested table's gridCols!)
+  const tblGridStart = tblXml.indexOf('<w:tblGrid');
+  const firstTrIdx = tblXml.indexOf('<w:tr');
+  let gridCols = [];
+  if (tblGridStart >= 0 && (firstTrIdx === -1 || tblGridStart < firstTrIdx)) {
+    const tblGridEnd = tblXml.indexOf('</w:tblGrid>', tblGridStart);
+    if (tblGridEnd > tblGridStart) {
+      const gridXml = tblXml.slice(tblGridStart, tblGridEnd + 12);
+      gridCols = [...gridXml.matchAll(/<w:gridCol\b[^>]*w:w="(\d+)"/g)].map((m) => Number(m[1]) / 20);
+    }
+  }
+  const totalGridPt = gridCols.reduce((a, b) => a + b, 0);
+  const colWidthsPct =
+    totalGridPt > 0 ? gridCols.map((w) => Math.round((w / totalGridPt) * 10000) / 100) : [];
+
   const rows = [];
   const plainRowStrings = [];
   const trEls = extractTopLevelXmlElements(tblXml, ['w:tr']);
+
+  // Track vertical merges (<w:vMerge>) by column slot index
+  const activeVMergeByCol = new Map();
 
   for (const tr of trEls) {
     const tcEls = extractTopLevelXmlElements(tr.xml, ['w:tc']);
     const cells = [];
     const plainCells = [];
+    let colCursor = 0;
 
     for (const tc of tcEls) {
-      const shdMatch = tc.xml.match(/<w:shd\b[^>]*w:fill="([0-9A-Fa-f]{6})"/);
-      const shading = shdMatch && shdMatch[1].toUpperCase() !== 'AUTO' ? `#${shdMatch[1]}` : '';
-      const pEls = extractTopLevelXmlElements(tc.xml, ['w:p']);
-      const cellParas = [];
-      for (const pEl of pEls) {
-        const parsedP = parseParagraphXml(pEl.xml, ctx);
-        if (parsedP.plain || parsedP.hasImage) {
-          cellParas.push(parsedP);
-        }
+      const tcPr = (tc.xml.match(/<w:tcPr[\s>][\s\S]*?<\/w:tcPr>/) || [])[0] || '';
+      const shdMatch = tcPr.match(/<w:shd\b[^>]*w:fill="([0-9A-Fa-f]{6})"/);
+      const shading = shdMatch && shdMatch[1].toUpperCase() !== 'AUTO' ? `#${shdMatch[1].toUpperCase()}` : tblShading;
+      const colSpan = Math.max(1, Number((tcPr.match(/<w:gridSpan\b[^>]*w:val="(\d+)"/) || [])[1] || 1));
+
+      const vAlignRaw = ((tcPr.match(/<w:vAlign\b[^>]*w:val="([^"]+)"/i) || [])[1] || 'top').toLowerCase();
+      const vAlign = vAlignRaw === 'center' ? 'middle' : vAlignRaw === 'bottom' ? 'bottom' : 'top';
+
+      const tcWM = tcPr.match(/<w:tcW\b[^>]*w:w="(\d+)"(?:[^>]*w:type="([^"]+)")?/i);
+      let widthPt = null;
+      let widthPct = null;
+      if (tcWM) {
+        const wNum = Number(tcWM[1]) || 0;
+        const wType = (tcWM[2] || 'dxa').toLowerCase();
+        if (wType === 'pct' && wNum > 0) widthPct = Math.round((wNum / 50) * 100) / 100;
+        else if (wNum > 0) widthPt = Math.round((wNum / 20) * 10) / 10;
       }
-      const fullText = cellParas.map((p) => p.plain).filter(Boolean).join('\n');
-      cells.push({
+
+      const tcBordersXml = (tcPr.match(/<w:tcBorders[\s>][\s\S]*?<\/w:tcBorders>/) || [])[0] || '';
+      const cellBorders = parseXmlBordersObject(tcBordersXml);
+
+      const tcMarXml = (tcPr.match(/<w:tcMar[\s>][\s\S]*?<\/w:tcMar>/) || [])[0] || '';
+      const tcPadding = tcMarXml
+        ? {
+            top: parseMarPt(tcMarXml, 'top', cellMargins.top),
+            bottom: parseMarPt(tcMarXml, 'bottom', cellMargins.bottom),
+            left: parseMarPt(tcMarXml, 'left', cellMargins.left),
+            right: parseMarPt(tcMarXml, 'right', cellMargins.right),
+          }
+        : null;
+
+      // Vertical merge (<w:vMerge w:val="restart"/> vs continuation <w:vMerge/>)
+      const vMergeM = tcPr.match(/<w:vMerge(?:\s+w:val="([^"]+)")?\s*\/?>/i);
+      let mergedAway = false;
+      if (vMergeM) {
+        const vVal = (vMergeM[1] || '').toLowerCase();
+        if (vVal === 'restart') {
+          activeVMergeByCol.delete(colCursor);
+        } else if (activeVMergeByCol.has(colCursor)) {
+          const originCell = activeVMergeByCol.get(colCursor);
+          originCell.rowSpan = (originCell.rowSpan || 1) + 1;
+          mergedAway = true;
+        }
+      } else {
+        activeVMergeByCol.delete(colCursor);
+      }
+
+      // Extract paragraphs, NESTED TABLES, and SDTs in exact cell order!
+      const cellBlocks = [];
+      const cellParas = [];
+      const walkCellEls = (els) => {
+        for (const el of els) {
+          if (el.tag === 'w:sdt') {
+            const cm = el.xml.match(/<w:sdtContent[\s>]([\s\S]*?)<\/w:sdtContent>/);
+            if (cm) walkCellEls(extractTopLevelXmlElements(cm[1], ['w:p', 'w:tbl', 'w:sdt']));
+          } else if (el.tag === 'w:p') {
+            const parsedP = parseParagraphXml(el.xml, ctx);
+            if (parsedP.plain || parsedP.hasImage) {
+              cellBlocks.push(parsedP);
+              cellParas.push(parsedP);
+            }
+          } else if (el.tag === 'w:tbl') {
+            const nestedTbl = parseTableXml(el.xml, ctx);
+            if (nestedTbl.rows.length > 0) {
+              cellBlocks.push(nestedTbl);
+            }
+          }
+        }
+      };
+      walkCellEls(extractTopLevelXmlElements(tc.xml, ['w:p', 'w:tbl', 'w:sdt']));
+
+      const fullText = cellBlocks.map((b) => b.plain).filter(Boolean).join('\n');
+      const cellObj = {
         text: fullText,
         paragraphs: cellParas,
+        blocks: cellBlocks,
         shading,
-      });
-      plainCells.push(fullText);
+        colSpan,
+        rowSpan: 1,
+        mergedAway,
+        vAlign,
+        widthPt,
+        widthPct,
+        borders: cellBorders,
+        padding: tcPadding,
+      };
+      if (vMergeM && (vMergeM[1] || '').toLowerCase() === 'restart') {
+        activeVMergeByCol.set(colCursor, cellObj);
+      }
+      cells.push(cellObj);
+      if (!mergedAway) plainCells.push(fullText);
+      colCursor += colSpan;
     }
 
     if (cells.length > 0) {
@@ -792,7 +1057,11 @@ function parseTableXml(tblXml, ctx) {
 
   return {
     type: 'table',
+    hasBorder,
+    borders: tblBorders,
+    cellMargins,
     gridCols,
+    colWidthsPct,
     rows,
     plainRows: plainRowStrings,
     plain: plainRowStrings.map((r) => r.filter(Boolean).join('\n')).filter(Boolean).join('\n'),
@@ -925,16 +1194,17 @@ export async function parseDocxRichModel(arrayBufferOrMap, extractZipEntriesFn) 
       pageHeightPt = Math.round((hTwips / 20) * 100) / 100;
     }
     const pgMar = (sectXml.match(/<w:pgMar\b[^>]*\/?>/) || [])[0] || '';
-    const mTop = Number((pgMar.match(/w:top="(\d+)"/) || [])[1] || 0);
-    const mRight = Number((pgMar.match(/w:right="(\d+)"/) || [])[1] || 0);
-    const mBottom = Number((pgMar.match(/w:bottom="(\d+)"/) || [])[1] || 0);
-    const mLeft = Number((pgMar.match(/w:left="(\d+)"/) || [])[1] || 0);
+    const mTopM = pgMar.match(/w:top="(\d+)"/);
+    const mRightM = pgMar.match(/w:right="(\d+)"/);
+    const mBottomM = pgMar.match(/w:bottom="(\d+)"/);
+    const mLeftM = pgMar.match(/w:left="(\d+)"/);
     const mHeader = Number((pgMar.match(/w:header="(\d+)"/) || [])[1] || 0);
     const mFooter = Number((pgMar.match(/w:footer="(\d+)"/) || [])[1] || 0);
-    if (mTop > 0) margins.top = Math.min(130, Math.max(36, mTop / 20));
-    if (mRight > 0) margins.right = Math.min(110, Math.max(36, mRight / 20));
-    if (mBottom > 0) margins.bottom = Math.min(130, Math.max(36, mBottom / 20));
-    if (mLeft > 0) margins.left = Math.min(110, Math.max(36, mLeft / 20));
+    // Respect narrow / zero full-bleed margins (e.g. modern CV sidebars) while guarding extremes
+    if (mTopM) margins.top = Math.min(130, Math.max(0, Number(mTopM[1]) / 20));
+    if (mRightM) margins.right = Math.min(110, Math.max(0, Number(mRightM[1]) / 20));
+    if (mBottomM) margins.bottom = Math.min(130, Math.max(0, Number(mBottomM[1]) / 20));
+    if (mLeftM) margins.left = Math.min(110, Math.max(0, Number(mLeftM[1]) / 20));
     if (mHeader > 0) margins.header = Math.min(72, Math.max(12, mHeader / 20));
     if (mFooter > 0) margins.footer = Math.min(72, Math.max(12, mFooter / 20));
 
@@ -1345,23 +1615,34 @@ function findWhitePixelGutterY(canvas, idealCssY, minCssY, maxCssY, scale = 1) {
     const imgData = ctx.getImageData(xPad, scanTop, sampleW, bandH).data;
     const scores = new Float32Array(bandH);
     const stepX = Math.max(1, Math.floor(sampleW / 240));
-    const samplesPerRow = Math.max(1, Math.ceil(sampleW / stepX));
+
+    // Detect colored sidebar layout (e.g. CV left/right column shaded dark/accent) so we measure horizontal
+    // row variance against the row's local background rather than assuming full-width pure white!
+    const colStart = 0;
+    const colEnd = sampleW;
+    const samplesPerRow = Math.max(1, Math.ceil((colEnd - colStart) / stepX));
 
     for (let r = 0; r < bandH; r += 1) {
-      let dark = 0;
+      let edgeHits = 0;
       const rowOff = r * sampleW * 4;
-      for (let x = 0; x < sampleW; x += stepX) {
+      const prevRowOff = Math.max(0, r - 1) * sampleW * 4;
+      for (let x = colStart; x < colEnd; x += stepX) {
         const idx = rowOff + x * 4;
+        const pIdx = prevRowOff + x * 4;
         const lum = imgData[idx] * 0.299 + imgData[idx + 1] * 0.587 + imgData[idx + 2] * 0.114;
-        if (lum < 238) dark += 1;
+        const prevLum = imgData[pIdx] * 0.299 + imgData[pIdx + 1] * 0.587 + imgData[pIdx + 2] * 0.114;
+        // Uniform colored sidebar columns have ~0 vertical luminance delta; text glyphs create sharp edges!
+        if (lum < 238 && (r === 0 || Math.abs(lum - prevLum) > 14)) {
+          edgeHits += 1;
+        }
       }
-      scores[r] = dark / samplesPerRow;
+      scores[r] = edgeHits / samplesPerRow;
     }
 
     const bestLocal = findWhiteGutterInRowScores(scores, idealPx - scanTop, {
       minIdx: 0,
       maxIdx: bandH - 1,
-      threshold: 0.002,
+      threshold: 0.003,
     });
     return (scanTop + bestLocal) / s;
   } catch {
@@ -1494,6 +1775,54 @@ export function buildHeaderFooterBandHtml(
 }
 
 /**
+ * Pure OOXML XML sanitizer for `docx-preview` resilience:
+ * - Repairs `<pic:pic>` missing `<pic:spPr>/<a:xfrm>` so `docx-preview` never crashes on null.childNodes.
+ * - Repairs `<wp:anchor>` missing `<wp:extent>`.
+ * - When `neutralizeShapes: true`, NEVER deletes textboxes (`<w:txbxContent>`) — unwraps their
+ *   paragraphs/runs cleanly so Canva/Word CV textbox content is NEVER lost!
+ */
+export function sanitizeDocxXmlForPreview(xmlInput = '', { neutralizeShapes = false } = {}) {
+  let xml = String(xmlInput || '');
+  let changed = false;
+
+  // Ensure every <pic:pic> has <pic:spPr><a:xfrm> so docx-preview's parsePicture never hits null.childNodes
+  xml = xml.replace(/<pic:pic\b([^>]*)>([\s\S]*?)<\/pic:pic>/gi, (full, attrs, inner) => {
+    if (/<pic:spPr\b/i.test(inner)) {
+      if (!/<a:xfrm\b/i.test(inner)) {
+        changed = true;
+        return full.replace(
+          /<pic:spPr\b([^>]*)>/i,
+          '<pic:spPr$1><a:xfrm xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm>'
+        );
+      }
+      return full;
+    }
+    changed = true;
+    return `<pic:pic${attrs}>${inner}<pic:spPr><a:xfrm xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm></pic:spPr></pic:pic>`;
+  });
+
+  if (neutralizeShapes) {
+    // Unwrap <w:drawing> shapes WITHOUT deleting <pic:pic> images OR <w:txbxContent> textbox text!
+    xml = xml.replace(/<w:drawing\b[^>]*>[\s\S]*?<\/w:drawing>/gi, (drawMatch) => {
+      if (/<pic:pic\b/i.test(drawMatch)) return drawMatch;
+      changed = true;
+      const txbxM = drawMatch.match(/<w:txbxContent[\s>]([\s\S]*?)<\/w:txbxContent>/i);
+      if (txbxM) {
+        const innerRuns = [...txbxM[1].matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)]
+          .map((m) => m[1] || '')
+          .filter(Boolean);
+        if (innerRuns.length > 0) {
+          return `<w:t xml:space="preserve">${innerRuns.join(' ')}</w:t>`;
+        }
+      }
+      return '';
+    });
+  }
+
+  return { xml, changed };
+}
+
+/**
  * Sanitizes an OOXML `.docx` buffer in-memory when `docx-preview` encounters a DrawingML /
  * header XML quirk (such as `<pic:pic>` missing `<pic:spPr>`/`<a:xfrm>`, or `<wps:wsp>` shapes
  * inside `header*.xml`/`footer*.xml` which `docx-preview` still parses even when `renderHeaders:false`).
@@ -1515,32 +1844,8 @@ async function sanitizeDocxBufferForPreview(arrayBuffer, JSZip, { stripHeaderFoo
         return;
       }
       if (/^word\/(document|footnotes|endnotes|header\d*|footer\d*)\.xml$/i.test(name)) {
-        let xml = await zf.async('string');
-        let changed = false;
-        // Ensure every <pic:pic> has <pic:spPr><a:xfrm> so docx-preview's parsePicture never hits null.childNodes
-        const fixedPic = xml.replace(/<pic:pic\b([^>]*)>([\s\S]*?)<\/pic:pic>/gi, (full, attrs, inner) => {
-          if (/<pic:spPr\b/i.test(inner)) {
-            if (!/<a:xfrm\b/i.test(inner)) {
-              changed = true;
-              return full.replace(
-                /<pic:spPr\b([^>]*)>/i,
-                '<pic:spPr$1><a:xfrm xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm>'
-              );
-            }
-            return full;
-          }
-          changed = true;
-          return `<pic:pic${attrs}>${inner}<pic:spPr><a:xfrm xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm></pic:spPr></pic:pic>`;
-        });
-        xml = fixedPic;
-        if (neutralizeShapes) {
-          const stripped = xml.replace(/<w:drawing\b[^>]*>[\s\S]*?<\/w:drawing>/gi, (drawMatch) => {
-            if (/<pic:pic\b/i.test(drawMatch)) return drawMatch;
-            changed = true;
-            return '';
-          });
-          xml = stripped;
-        }
+        const rawXml = await zf.async('string');
+        const { xml, changed } = sanitizeDocxXmlForPreview(rawXml, { neutralizeShapes });
         if (changed) {
           zip.file(name, xml);
         }
@@ -1551,20 +1856,48 @@ async function sanitizeDocxBufferForPreview(arrayBuffer, JSZip, { stripHeaderFoo
 }
 
 /**
- * Builds an authentic visual DOM inside `bodyHost` directly from our parsed OOXML `richModel`
- * whenever `docx-preview` cannot parse a malformed/exotic Word file. Keeps exact page dimensions,
- * margins, tables, embedded images, shapes, and serif font stacks so Pass 1 & Pass 2 still render HD pages.
+ * Counts all embedded images inside a parsed `richModel` (including inside tables, nested tables, and textboxes).
  */
-function populateRichModelVisualSection(bodyHost, richModel, docFontStack) {
-  if (!bodyHost || !richModel || !Array.isArray(richModel.blocks)) return;
+export function countRichModelEmbeddedImages(richModel) {
+  let count = 0;
+  const walkBlocks = (blocks = []) => {
+    for (const b of blocks) {
+      if (!b) continue;
+      if (b.type === 'table' && Array.isArray(b.rows)) {
+        for (const row of b.rows) {
+          for (const cell of row || []) {
+            if (cell?.mergedAway) continue;
+            walkBlocks(cell?.blocks || cell?.paragraphs || []);
+          }
+        }
+      } else if (Array.isArray(b.runs)) {
+        for (const r of b.runs) {
+          if (r.type === 'image' && r.src) count += 1;
+          else if (r.type === 'shape' && Array.isArray(r.blocks)) walkBlocks(r.blocks);
+        }
+      }
+    }
+  };
+  walkBlocks(richModel?.blocks || []);
+  return count;
+}
+
+/**
+ * Pure HTML builder for the authentic OOXML visual DOM fallback (`populateRichModelVisualSection`).
+ * Preserves borderless CV 2-column layout tables, exact `<w:gridCol>` widths, `colSpan`/`rowSpan`,
+ * nested tables, dark-sidebar colors & white text, embedded/floating/circular photos, DrawingML/VML
+ * rich textboxes, paragraph shading & section divider borders!
+ */
+export function buildRichModelVisualHtml(richModel, docFontStack = 'Arimo, Arial, sans-serif') {
+  if (!richModel || !Array.isArray(richModel.blocks)) return '';
   const ptToPx = (pt) => Math.round((Number(pt) || 0) * (96 / 72));
-  const pageW = Math.max(480, ptToPx(richModel.pageSize?.widthPt || 595.28));
-  const pageH = Math.max(640, ptToPx(richModel.pageSize?.heightPt || 841.89));
-  const m = richModel.margins || { top: 72, bottom: 72, left: 72, right: 72 };
-  const padTop = Math.max(24, ptToPx(m.top || 72));
-  const padBottom = Math.max(24, ptToPx(m.bottom || 72));
-  const padLeft = Math.max(24, ptToPx(m.left || 72));
-  const padRight = Math.max(24, ptToPx(m.right || 72));
+  const pageW = Math.max(480, ptToPx(richModel.pageWidthPt || richModel.pageSize?.widthPt || 595.28));
+  const pageH = Math.max(640, ptToPx(richModel.pageHeightPt || richModel.pageSize?.heightPt || 841.89));
+  const m = richModel.margins || { top: 48, bottom: 48, left: 48, right: 48 };
+  const padTop = Math.max(0, ptToPx(m.top ?? 48));
+  const padBottom = Math.max(0, ptToPx(m.bottom ?? 48));
+  const padLeft = Math.max(0, ptToPx(m.left ?? 48));
+  const padRight = Math.max(0, ptToPx(m.right ?? 48));
 
   const esc = (s) =>
     String(s ?? '')
@@ -1573,16 +1906,36 @@ function populateRichModelVisualSection(bodyHost, richModel, docFontStack) {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
 
+  const formatBorderCss = (bdr) => {
+    if (!bdr || bdr.none || bdr.style === 'none') return 'none';
+    return `${Math.max(1, Math.round(bdr.widthPt || 1))}px ${bdr.style || 'solid'} ${esc(bdr.color || '#444444')}`;
+  };
+
   const renderRun = (r) => {
     if (r.type === 'image' && r.src) {
       const wPx = r.widthPt ? ptToPx(r.widthPt) : 0;
       const hPx = r.heightPt ? ptToPx(r.heightPt) : 0;
-      return `<img src="${r.src}" alt="" style="${wPx ? `width:${wPx}px;` : ''}${hPx ? `height:${hPx}px;` : 'height:auto;'}max-width:100%;object-fit:contain;vertical-align:middle;" />`;
+      const radius = r.isCircular ? 'border-radius:50%;object-fit:cover;' : 'object-fit:contain;';
+      const floatCss =
+        r.isFloating && r.floatAlign === 'right'
+          ? 'float:right;margin:0 0 8px 12px;'
+          : r.isFloating && r.floatAlign === 'left'
+          ? 'float:left;margin:0 12px 8px 0;'
+          : '';
+      return `<img src="${r.src}" alt="" style="${wPx ? `width:${wPx}px;` : ''}${hPx ? `height:${hPx}px;` : 'height:auto;'}max-width:100%;${radius}${floatCss}vertical-align:middle;" />`;
     }
     if (r.type === 'shape') {
-      const fill = esc(r.fill || r.fillColor || '#E5E7EB');
+      const fill = r.fill || r.fillColor || '';
+      const bgCss = fill && fill !== 'transparent' ? `background:${esc(fill)};` : 'background:transparent;';
+      const bdrCss = r.borderColor ? `border:1px solid ${esc(r.borderColor)};` : '';
+      if (Array.isArray(r.blocks) && r.blocks.length > 0) {
+        const innerBlocksHtml = r.blocks.map(renderBlock).join('');
+        const padCss = fill && fill !== 'transparent' ? 'padding:8px 12px;border-radius:3px;' : 'padding:2px 0;';
+        return `<div class="ms-txbx" style="display:block;width:100%;box-sizing:border-box;${bgCss}${bdrCss}${padCss}margin:4px 0;">${innerBlocksHtml}</div>`;
+      }
       const inner = esc(resolveDynamicPageTokens(r.text || '', 1, 1)).replace(/\n/g, '<br/>');
-      return `<span style="display:inline-flex;align-items:center;background:${fill};padding:4px 10px;border-radius:2px;color:#111111;">${inner}</span>`;
+      if (!inner && (!fill || fill === 'transparent')) return '';
+      return `<span style="display:inline-flex;align-items:center;${bgCss}${bdrCss}padding:4px 10px;border-radius:2px;">${inner}</span>`;
     }
     let inner = esc(resolveDynamicPageTokens(r.text || '', 1, 1)).replace(/\n/g, '<br/>').replace(/\t/g, '&emsp;&emsp;');
     if (r.superscript) inner = `<sup>${inner}</sup>`;
@@ -1595,6 +1948,87 @@ function populateRichModelVisualSection(bodyHost, richModel, docFontStack) {
     if (r.fontSize) st.push(`font-size:${r.fontSize}pt`);
     if (r.font) st.push(`font-family:${mapDocFontStack(r.font)}`);
     return st.length ? `<span style="${st.join(';')}">${inner}</span>` : inner;
+  };
+
+  const renderBlock = (b) => {
+    if (!b) return '';
+    if (b.type === 'table' && Array.isArray(b.rows)) {
+      const hasBorder = b.hasBorder !== false;
+      const defaultBorderCss = hasBorder
+        ? formatBorderCss(b.borders?.insideH || b.borders?.top || { style: 'solid', widthPt: 0.75, color: '#444444' })
+        : 'none';
+      const colGroupHtml =
+        Array.isArray(b.colWidthsPct) && b.colWidthsPct.length > 0
+          ? `<colgroup>${b.colWidthsPct.map((pct) => `<col style="width:${pct}%;" />`).join('')}</colgroup>`
+          : '';
+      const defMar = b.cellMargins || { top: 4, right: 6, bottom: 4, left: 6 };
+
+      const rowsHtml = b.rows
+        .map(
+          (row) =>
+            `<tr>${row
+              .filter((cell) => !cell?.mergedAway)
+              .map((cell) => {
+                const bg = cell.shading ? `background:${esc(cell.shading)};` : '';
+                const csAttr = cell.colSpan > 1 ? ` colspan="${cell.colSpan}"` : '';
+                const rsAttr = cell.rowSpan > 1 ? ` rowspan="${cell.rowSpan}"` : '';
+                const wStyle = cell.widthPct
+                  ? `width:${cell.widthPct}%;`
+                  : cell.widthPt && (!b.colWidthsPct || b.colWidthsPct.length === 0)
+                  ? `width:${ptToPx(cell.widthPt)}px;`
+                  : '';
+                const pad = cell.padding || defMar;
+                const padCss = `padding:${ptToPx(pad.top)}px ${ptToPx(pad.right)}px ${ptToPx(pad.bottom)}px ${ptToPx(pad.left)}px;`;
+                let borderCss = `border:${defaultBorderCss};`;
+                if (cell.borders) {
+                  const parts = [];
+                  if (cell.borders.top) parts.push(`border-top:${formatBorderCss(cell.borders.top)};`);
+                  if (cell.borders.bottom) parts.push(`border-bottom:${formatBorderCss(cell.borders.bottom)};`);
+                  if (cell.borders.left) parts.push(`border-left:${formatBorderCss(cell.borders.left)};`);
+                  if (cell.borders.right) parts.push(`border-right:${formatBorderCss(cell.borders.right)};`);
+                  if (parts.length > 0) borderCss = `${borderCss}${parts.join('')}`;
+                }
+                const va = esc(cell.vAlign || 'top');
+                const innerBlocks = Array.isArray(cell.blocks) && cell.blocks.length > 0 ? cell.blocks : cell.paragraphs || [];
+                const cellInnerHtml = innerBlocks.map(renderBlock).join('');
+                return `<td${csAttr}${rsAttr} style="${borderCss}${padCss}vertical-align:${va};${wStyle}${bg}">${cellInnerHtml}</td>`;
+              })
+              .join('')}</tr>`
+        )
+        .join('');
+      const tblMargin = hasBorder ? 'margin:6px 0;' : 'margin:0;';
+      const tblLayout = colGroupHtml ? 'table-layout:fixed;' : 'table-layout:auto;';
+      return `<table data-borderless="${hasBorder ? '0' : '1'}" style="width:100%;border-collapse:collapse;${tblLayout}${tblMargin}font-size:${richModel.defaultFontSize || 11}pt;">${colGroupHtml}${rowsHtml}</table>`;
+    }
+
+    const align = esc(b.align || 'left');
+    const fs = b.fontSize ? `font-size:${b.fontSize}pt;` : '';
+    const sb = b.spaceBeforePt ?? b.spaceBefore ?? 0;
+    const sa = b.spaceAfterPt ?? b.spaceAfter ?? 4;
+    const mt = sb ? `margin-top:${Math.round(sb)}pt;` : 'margin-top:0;';
+    const mb = `margin-bottom:${Math.round(sa)}pt;`;
+    const il = b.indentLeftPt ?? b.indentLeft ?? 0;
+    const fi = b.firstLineIndentPt ?? b.firstLineIndent ?? 0;
+    const pl = il ? `padding-left:${Math.round(il)}pt;` : '';
+    const ti = fi ? `text-indent:${Math.round(fi)}pt;` : '';
+    const bg = b.shading ? `background:${esc(b.shading)};padding:3px 6px;` : '';
+    let pBdrCss = '';
+    if (b.borders) {
+      if (b.borders.bottom && b.borders.bottom.style !== 'none') {
+        pBdrCss += `border-bottom:${formatBorderCss(b.borders.bottom)};padding-bottom:3px;`;
+      }
+      if (b.borders.top && b.borders.top.style !== 'none') {
+        pBdrCss += `border-top:${formatBorderCss(b.borders.top)};padding-top:3px;`;
+      }
+      if (b.borders.left && b.borders.left.style !== 'none') {
+        pBdrCss += `border-left:${formatBorderCss(b.borders.left)};padding-left:6px;`;
+      }
+    }
+    const bullet = b.listMarker ? `<span>${esc(b.listMarker)} </span>` : '';
+    const hasFloatingImg = (b.runs || []).some((r) => r.type === 'image' && r.isFloating);
+    const floatFix = hasFloatingImg ? 'display:flow-root;' : '';
+    const inner = (b.runs || []).map(renderRun).join('') || '&nbsp;';
+    return `<div style="text-align:${align};line-height:1.45;${fs}${mt}${mb}${pl}${ti}${bg}${pBdrCss}${floatFix}overflow:visible;">${bullet}${inner}</div>`;
   };
 
   // Split blocks into explicit page sections on `pageBreakBefore` / `hasPageBreak`
@@ -1612,56 +2046,71 @@ function populateRichModelVisualSection(bodyHost, richModel, docFontStack) {
 
   const sectionsHtml = nonEmptyGroups
     .map((group) => {
-      const blocksHtml = group
-        .map((b) => {
-          if (b.type === 'table' && Array.isArray(b.rows)) {
-            const rowsHtml = b.rows
-              .map(
-                (row) =>
-                  `<tr>${row
-                    .map((cell) => {
-                      const bg = cell.shading ? `background:${esc(cell.shading)};` : '';
-                      const csAttr = cell.colSpan > 1 ? ` colspan="${cell.colSpan}"` : '';
-                      const pHtml = (cell.paragraphs || [])
-                        .map(
-                          (p) =>
-                            `<p style="margin:0 0 4px;text-align:${esc(p.align || 'left')};line-height:1.35;">${(p.runs || [])
-                              .map(renderRun)
-                              .join('')}</p>`
-                        )
-                        .join('');
-                      return `<td${csAttr} style="border:1px solid #444444;padding:6px 8px;vertical-align:top;${bg}">${pHtml}</td>`;
-                    })
-                    .join('')}</tr>`
-              )
-              .join('');
-            return `<table style="width:100%;border-collapse:collapse;margin:8px 0;font-size:${richModel.defaultFontSize || 11}pt;">${rowsHtml}</table>`;
-          }
-          const align = esc(b.align || 'left');
-          const fs = b.fontSize ? `font-size:${b.fontSize}pt;` : '';
-          const mt = b.spaceBefore ? `margin-top:${Math.round(b.spaceBefore)}pt;` : 'margin-top:0;';
-          const mb = b.spaceAfter ? `margin-bottom:${Math.round(b.spaceAfter)}pt;` : 'margin-bottom:6pt;';
-          const pl = b.indentLeft ? `padding-left:${Math.round(b.indentLeft)}pt;` : '';
-          const ti = b.firstLineIndent ? `text-indent:${Math.round(b.firstLineIndent)}pt;` : '';
-          const bullet = b.listMarker ? `<span>${esc(b.listMarker)} </span>` : '';
-          const inner = (b.runs || []).map(renderRun).join('') || '&nbsp;';
-          return `<p style="text-align:${align};line-height:1.38;${fs}${mt}${mb}${pl}${ti}">${bullet}${inner}</p>`;
-        })
-        .join('\n');
-      return `<section class="ms-docx-render" style="width:${pageW}px;min-height:${pageH}px;padding:${padTop}px ${padRight}px ${padBottom}px ${padLeft}px;box-sizing:border-box;background:#ffffff;color:#000000;font-family:${docFontStack};font-size:${richModel.defaultFontSize || 11}pt;"><article>${blocksHtml}</article></section>`;
+      const blocksHtml = group.map(renderBlock).join('\n');
+      return `<section class="ms-docx-render" style="width:${pageW}px;min-height:${pageH}px;padding:${padTop}px ${padRight}px ${padBottom}px ${padLeft}px;box-sizing:border-box;background:#ffffff;color:#111111;font-family:${docFontStack};font-size:${richModel.defaultFontSize || 11}pt;"><article>${blocksHtml}</article></section>`;
     })
     .join('\n');
 
-  bodyHost.innerHTML = `<div class="ms-docx-render-wrapper">${sectionsHtml}</div>`;
+  return `<div class="ms-docx-render-wrapper">${sectionsHtml}</div>`;
+}
+
+/**
+ * Builds an authentic visual DOM inside `bodyHost` directly from our parsed OOXML `richModel`
+ * whenever `docx-preview` cannot parse or silently drops elements (VML photos, DrawingML textboxes,
+ * nested CV layout tables). Keeps exact page dimensions, margins, tables, embedded images, shapes,
+ * and font stacks so Pass 1 & Pass 2 still render crisp HD pages.
+ */
+function populateRichModelVisualSection(bodyHost, richModel, docFontStack) {
+  if (!bodyHost || !richModel || !Array.isArray(richModel.blocks)) return;
+  bodyHost.innerHTML = buildRichModelVisualHtml(richModel, docFontStack);
+}
+
+/**
+ * Ensures all <img> nodes inside a sandbox host are safe, non-tainting data URLs before html2canvas
+ * so `canvas.toDataURL()` NEVER throws a SecurityError and triggers a plain-text fallback!
+ */
+async function ensureCanvasSafeImagesInHost(containerEl) {
+  if (!containerEl) return;
+  const imgs = Array.from(containerEl.querySelectorAll('img'));
+  await Promise.all(
+    imgs.map(async (img) => {
+      const src = String(img.getAttribute('src') || '');
+      if (!src) return;
+      if (src.startsWith('data:')) return;
+      if (src.startsWith('blob:')) {
+        try {
+          const resp = await fetch(src);
+          const blob = await resp.blob();
+          const dataUrl = await new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => resolve('');
+            reader.readAsDataURL(blob);
+          });
+          if (dataUrl.startsWith('data:')) {
+            img.src = dataUrl;
+          }
+        } catch {
+          // Leave as-is if unreadable
+        }
+        return;
+      }
+      // External cross-origin http(s) URL inside a document could taint html2canvas; mark crossOrigin anonymous
+      if (/^https?:\/\//i.test(src) && typeof window !== 'undefined' && !src.startsWith(window.location.origin)) {
+        img.crossOrigin = 'anonymous';
+      }
+    })
+  );
 }
 
 async function renderBandHtmlToCanvas(htmlStr, { widthPx = 794, scale = 2.0, html2canvas } = {}) {
   if (!htmlStr || typeof document === 'undefined' || typeof html2canvas !== 'function') return null;
   const box = document.createElement('div');
-  box.style.cssText = `position:fixed;left:-100000px;top:0;width:${widthPx}px;background:#ffffff;color:#111111;z-index:-9999;pointer-events:none;margin:0;padding:0;`;
+  box.style.cssText = `position:fixed;left:-12000px;top:0;width:${widthPx}px;background:#ffffff;color:#111111;z-index:-9999;pointer-events:none;margin:0;padding:0;`;
   box.innerHTML = htmlStr;
   document.body.appendChild(box);
   try {
+    await ensureCanvasSafeImagesInHost(box);
     const imgs = Array.from(box.querySelectorAll('img'));
     await Promise.all(
       imgs.map((img) =>
@@ -1682,7 +2131,7 @@ async function renderBandHtmlToCanvas(htmlStr, { widthPx = 794, scale = 2.0, htm
       scale,
       backgroundColor: '#ffffff',
       useCORS: true,
-      allowTaint: true,
+      allowTaint: false,
       logging: false,
       width: widthPx,
       height: hPx,
@@ -1757,11 +2206,11 @@ export async function renderDocxToFaithfulPages(
   host.setAttribute('data-docx-fidelity-sandbox', '1');
   host.style.cssText = [
     'position:fixed',
-    'left:-100000px',
+    'left:-12000px',
     'top:0',
     'width:1200px',
     'background:#ffffff',
-    'color:#000000',
+    'color:#111111',
     'color-scheme:light',
     'z-index:-9999',
     'pointer-events:none',
@@ -1778,7 +2227,7 @@ export async function renderDocxToFaithfulPages(
   document.body.appendChild(host);
 
   try {
-    onProgress({ percent: 32, label: 'Merender tata letak, logo, tabel & tipografi asli Word (.docx)...' });
+    onProgress({ percent: 32, label: 'Merender tata letak, foto, tabel & tipografi asli Word (.docx)...' });
 
     const docFontStack = mapDocFontStack(richModel?.defaultFont || 'Times New Roman');
     const docxPreviewOptions = {
@@ -1807,7 +2256,7 @@ export async function renderDocxToFaithfulPages(
     }
 
     if (!docxPreviewSucceeded && libs.JSZip) {
-      // Retry with sanitized OOXML (repairs missing <pic:spPr>/<a:xfrm> and strips custom header/footer XML that docx-preview crashes on)
+      // Retry with sanitized OOXML (repairs missing <pic:spPr>/<a:xfrm> without dropping any shapes/textboxes!)
       try {
         bodyHost.innerHTML = '';
         styleHost.innerHTML = '';
@@ -1823,7 +2272,7 @@ export async function renderDocxToFaithfulPages(
     }
 
     if (!docxPreviewSucceeded && libs.JSZip) {
-      // Second retry: also neutralize non-picture DrawingML shapes in document.xml that crash docx-preview
+      // Second retry: unwrap crashing shape wrappers while PRESERVING textbox content & <pic:pic> images
       try {
         bodyHost.innerHTML = '';
         styleHost.innerHTML = '';
@@ -1838,14 +2287,44 @@ export async function renderDocxToFaithfulPages(
       }
     }
 
+    // Fidelity Audit: If docx-preview silently dropped embedded/VML photos OR >25% of document text
+    // (common with Word/Canva CV DrawingML textboxes & VML images), switch automatically to our
+    // full-fidelity OOXML visual DOM renderer so ZERO photos, textboxes, or nested tables vanish!
+    if (docxPreviewSucceeded && richModel) {
+      const waitPreImgs = Array.from(bodyHost.querySelectorAll('img'));
+      await Promise.all(
+        waitPreImgs.map((img) =>
+          img.complete
+            ? Promise.resolve()
+            : new Promise((res) => {
+                img.onload = res;
+                img.onerror = res;
+                setTimeout(res, 1000);
+              })
+        )
+      );
+      const expectedImgs = countRichModelEmbeddedImages(richModel);
+      const validDomImgs = waitPreImgs.filter((im) => im.naturalWidth > 0 || String(im.src || '').startsWith('data:image/')).length;
+      const expectedWords = String(richModel.plainText || '').trim().split(/\s+/).filter(Boolean).length;
+      const renderedWords = String(bodyHost.textContent || '').trim().split(/\s+/).filter(Boolean).length;
+
+      const missingImages = expectedImgs > 0 && validDomImgs < expectedImgs;
+      const missingSignificantText = expectedWords >= 15 && renderedWords < expectedWords * 0.72;
+      if (missingImages || missingSignificantText) {
+        bodyHost.innerHTML = '';
+        styleHost.innerHTML = '';
+        populateRichModelVisualSection(bodyHost, richModel, docFontStack);
+      }
+    }
+
     if (!docxPreviewSucceeded && richModel) {
-      // Final visual fallback: construct high-fidelity DOM directly from parsed OOXML richModel
+      // Visual fallback: construct high-fidelity DOM directly from parsed OOXML richModel
       bodyHost.innerHTML = '';
       styleHost.innerHTML = '';
       populateRichModelVisualSection(bodyHost, richModel, docFontStack);
     }
 
-    // Inject clean paper & unclipped-table CSS + metric-compatible font stack
+    // Inject non-destructive paper CSS + metric-compatible font stack (NEVER override dark-sidebar white text or CV table heights!)
     const cleanStyle = document.createElement('style');
     cleanStyle.textContent = `
       [data-docx-fidelity-sandbox="1"] .ms-docx-render-wrapper {
@@ -1857,34 +2336,28 @@ export async function renderDocxToFaithfulPages(
       [data-docx-fidelity-sandbox="1"] section.ms-docx-render {
         box-shadow: none !important;
         margin: 0 !important;
-        background: #ffffff !important;
-        color: #000000 !important;
+        background: #ffffff;
+        color: #111111;
         overflow: visible !important;
         font-family: ${docFontStack};
       }
       [data-docx-fidelity-sandbox="1"] table {
-        margin-top: 6px;
-        margin-bottom: 6px;
+        border-collapse: collapse;
       }
-      [data-docx-fidelity-sandbox="1"] table,
-      [data-docx-fidelity-sandbox="1"] tr,
       [data-docx-fidelity-sandbox="1"] td,
       [data-docx-fidelity-sandbox="1"] th {
-        height: auto !important;
-        min-height: 0 !important;
         overflow: visible !important;
       }
-      [data-docx-fidelity-sandbox="1"] td > p:first-child,
-      [data-docx-fidelity-sandbox="1"] th > p:first-child {
-        padding-top: 2px;
-      }
-      [data-docx-fidelity-sandbox="1"] td > p:last-child,
-      [data-docx-fidelity-sandbox="1"] th > p:last-child {
-        padding-bottom: 3px;
+      [data-docx-fidelity-sandbox="1"] p,
+      [data-docx-fidelity-sandbox="1"] article div {
+        overflow: visible !important;
       }
     `;
     styleHost.appendChild(cleanStyle);
     augmentFontFamiliesInSandbox(host, richModel?.defaultFont || 'Times New Roman');
+
+    // Convert any blob:/external images to canvas-safe data URLs so html2canvas NEVER taints the canvas!
+    await ensureCanvasSafeImagesInHost(bodyHost);
 
     // Wait for all embedded images & fonts inside the rendered DOCX to finish loading
     const imgs = Array.from(bodyHost.querySelectorAll('img'));
@@ -2030,10 +2503,10 @@ ${ftrHtml}
       const targetPageH = minH >= 400 && minH <= 2200 ? Math.round(minH) : Math.round(pageW * (841.89 / 595.28));
       const actualH = Math.max(targetPageH, Math.round(sec.scrollHeight || secRect.height || targetPageH));
 
-      const padTop = Math.max(24, Math.round(parseFloat(cs.paddingTop) || 64));
-      const padBottom = Math.max(24, Math.round(parseFloat(cs.paddingBottom) || 64));
-      const padLeft = Math.max(24, Math.round(parseFloat(cs.paddingLeft) || 64));
-      const padRight = Math.max(24, Math.round(parseFloat(cs.paddingRight) || 64));
+      const padTop = Math.max(0, Math.round(parseFloat(cs.paddingTop) || 0));
+      const padBottom = Math.max(0, Math.round(parseFloat(cs.paddingBottom) || 0));
+      const padLeft = Math.max(0, Math.round(parseFloat(cs.paddingLeft) || 0));
+      const padRight = Math.max(0, Math.round(parseFloat(cs.paddingRight) || 0));
 
       const headerEl = sec.querySelector(':scope > header');
       const footerEl = sec.querySelector(':scope > footer');
@@ -2069,7 +2542,7 @@ ${ftrHtml}
         scale: safeScale,
         backgroundColor: '#ffffff',
         useCORS: true,
-        allowTaint: true,
+        allowTaint: false,
         logging: false,
         width: pageW,
         height: actualH,
@@ -2080,8 +2553,33 @@ ${ftrHtml}
       const widthPt = Math.round(((pageW * 72) / 96) * 100) / 100;
       const heightPt = Math.round(((targetPageH * 72) / 96) * 100) / 100;
 
+      // Single-page smart fit: if a section fits within targetPageH * 1.075 (e.g. 1-page CV with
+      // slight webfont metric variance), keep it as ONE crisp unsplit page instead of spilling 2 lines!
+      if (!hasCustomHf && actualH <= Math.round(targetPageH * 1.075)) {
+        pageJobs.push({
+          fullCanvas,
+          pageW,
+          targetPageH,
+          widthPt,
+          heightPt,
+          padLeft,
+          padRight,
+          startY: 0,
+          endY: actualH,
+          topMargin: 0,
+          footerH: 0,
+          fitFullPage: true,
+          includeNativeHeader: false,
+          headerBottomRel: 0,
+          includeNativeFooter: false,
+          footerTopRel: actualH,
+          sectionWords,
+        });
+        continue;
+      }
+
       const contentStartY = hasCustomHf
-        ? Math.max(8, Math.floor(articleRect.top - secRect.top))
+        ? Math.max(0, Math.floor(articleRect.top - secRect.top))
         : Math.max(headerBottomRel, Math.floor(articleRect.top - secRect.top));
       const contentEndY = hasCustomHf
         ? Math.min(actualH, Math.ceil(articleRect.bottom - secRect.top) + 4)
@@ -2137,6 +2635,7 @@ ${ftrHtml}
           endY: safeEndY,
           topMargin: hdrReserve,
           footerH: ftrReserve,
+          fitFullPage: false,
           includeNativeHeader: !hasCustomHf && (sliceIdx === 0 || !headerHasLargeLogo),
           headerBottomRel,
           includeNativeFooter: !hasCustomHf && Boolean(footerRect && footerRect.height > 2),
@@ -2171,18 +2670,45 @@ ${ftrHtml}
       pCtx.fillStyle = '#ffffff';
       pCtx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
 
-      // 1. Copy body content slice
-      const srcY = Math.max(0, Math.round(job.startY * safeScale));
-      const srcH = Math.max(1, Math.min(job.fullCanvas.height - srcY, Math.round((job.endY - job.startY) * safeScale)));
-      const dstY = Math.round(job.topMargin * safeScale);
-      const maxDstH = Math.max(1, Math.round((job.targetPageH - job.footerH) * safeScale) - dstY);
-      const drawH = Math.min(srcH, maxDstH);
-      if (drawH > 0) {
-        pCtx.drawImage(job.fullCanvas, 0, srcY, job.fullCanvas.width, drawH, 0, dstY, pageCanvas.width, drawH);
+      // 1. Copy body content slice (or crisp single-page fit for 1-page CVs)
+      let fitScale = 1;
+      let fitDxCss = 0;
+      if (job.fitFullPage) {
+        fitScale = Math.min(1, pageCanvas.height / Math.max(1, job.fullCanvas.height));
+        const dw = Math.round(job.fullCanvas.width * fitScale);
+        const dh = Math.round(job.fullCanvas.height * fitScale);
+        const dx = Math.round((pageCanvas.width - dw) / 2);
+        fitDxCss = dx / Math.max(1, safeScale);
+        pCtx.drawImage(job.fullCanvas, 0, 0, job.fullCanvas.width, job.fullCanvas.height, dx, 0, dw, dh);
+      } else {
+        const srcY = Math.max(0, Math.round(job.startY * safeScale));
+        const srcH = Math.max(1, Math.min(job.fullCanvas.height - srcY, Math.round((job.endY - job.startY) * safeScale)));
+        const dstY = Math.round(job.topMargin * safeScale);
+        const maxDstH = Math.max(1, Math.round((job.targetPageH - job.footerH) * safeScale) - dstY);
+        const drawH = Math.min(srcH, maxDstH);
+        if (drawH > 0) {
+          pCtx.drawImage(job.fullCanvas, 0, srcY, job.fullCanvas.width, drawH, 0, dstY, pageCanvas.width, drawH);
+        }
       }
 
       const spans = [];
       for (const w of job.sectionWords) {
+        if (job.fitFullPage) {
+          const mappedLeft = fitDxCss + w.left * fitScale;
+          const mappedTop = w.top * fitScale;
+          const mappedW = w.width * fitScale;
+          const mappedH = w.height * fitScale;
+          if (mappedTop >= 0 && mappedTop < job.targetPageH) {
+            spans.push({
+              text: w.text,
+              x: Math.max(0, Math.min(0.99, mappedLeft / job.pageW)),
+              y: Math.max(0, Math.min(0.99, mappedTop / job.targetPageH)),
+              w: Math.max(0.004, Math.min(1, mappedW / job.pageW)),
+              h: Math.max(0.008, Math.min(0.12, mappedH / job.targetPageH)),
+            });
+          }
+          continue;
+        }
         const midY = (w.top + w.bottom) / 2;
         let mappedTop = null;
         if (job.includeNativeHeader && midY < job.headerBottomRel) {
@@ -2383,7 +2909,7 @@ export async function renderHtmlToFaithfulPages(
   host.setAttribute('data-html-fidelity-sandbox', '1');
   host.style.cssText = [
     'position:fixed',
-    'left:-100000px',
+    'left:-12000px',
     'top:0',
     `width:${pageW}px`,
     'background:#ffffff',
@@ -2403,7 +2929,7 @@ export async function renderHtmlToFaithfulPages(
     [data-html-fidelity-sandbox="1"] * { box-sizing: border-box; max-width: 100%; }
     [data-html-fidelity-sandbox="1"] img { height: auto; max-width: 100%; }
     [data-html-fidelity-sandbox="1"] table { border-collapse: collapse; width: 100%; }
-    [data-html-fidelity-sandbox="1"] tr, [data-html-fidelity-sandbox="1"] td, [data-html-fidelity-sandbox="1"] th { height: auto !important; overflow: visible !important; }
+    [data-html-fidelity-sandbox="1"] td, [data-html-fidelity-sandbox="1"] th { overflow: visible !important; }
     ${styleBlocks.join('\n').replace(/\bbody\b/gi, '[data-html-fidelity-sandbox="1"]')}
   `;
   host.appendChild(scopedStyle);
@@ -2414,6 +2940,7 @@ export async function renderHtmlToFaithfulPages(
   document.body.appendChild(host);
 
   try {
+    await ensureCanvasSafeImagesInHost(host);
     const imgs = Array.from(host.querySelectorAll('img'));
     await Promise.all(
       imgs.map((img) =>
@@ -2448,7 +2975,7 @@ export async function renderHtmlToFaithfulPages(
       scale: safeScale,
       backgroundColor: '#ffffff',
       useCORS: true,
-      allowTaint: true,
+      allowTaint: false,
       logging: false,
       width: pageW,
       height: actualH,
@@ -2941,35 +3468,47 @@ export function buildFaithfulHtmlFromRichModel(model, title = 'Dokumen') {
     }
   }
 
-  for (const block of model?.blocks || []) {
+  const renderBlockHtml = (block) => {
+    if (!block) return '';
     if (block.type === 'table' && Array.isArray(block.rows)) {
+      const hasBorder = block.hasBorder !== false;
+      const colGroup =
+        Array.isArray(block.colWidthsPct) && block.colWidthsPct.length > 0
+          ? `<colgroup>${block.colWidthsPct.map((w) => `<col style="width:${w}%;" />`).join('')}</colgroup>`
+          : '';
+      const borderStyle = hasBorder ? 'border:1px solid #444;' : 'border:none;';
       const rowsHtml = block.rows
         .map(
           (row) =>
             `<tr>${row
+              .filter((cell) => !cell?.mergedAway)
               .map((cell) => {
                 const bg = cell.shading ? `background:${escHtml(cell.shading)};` : '';
-                const inner = (cell.paragraphs || [])
-                  .map((p) => `<p style="text-align:${escHtml(p.align || 'left')};margin:0 0 6px;">${renderRuns(p.runs || [{ type: 'text', text: p.plain }])}</p>`)
-                  .join('') || escHtml(cell.text || '');
-                return `<td style="${bg}">${inner}</td>`;
+                const cs = cell.colSpan > 1 ? ` colspan="${cell.colSpan}"` : '';
+                const rs = cell.rowSpan > 1 ? ` rowspan="${cell.rowSpan}"` : '';
+                const innerBlocks = Array.isArray(cell.blocks) && cell.blocks.length > 0 ? cell.blocks : cell.paragraphs || [];
+                const inner = innerBlocks.map(renderBlockHtml).join('') || escHtml(cell.text || '');
+                return `<td${cs}${rs} style="${borderStyle}padding:6pt 8pt;vertical-align:${escHtml(cell.vAlign || 'top')};${bg}">${inner}</td>`;
               })
               .join('')}</tr>`
         )
         .join('');
-      bodyParts.push(`<table>${rowsHtml}</table>`);
-    } else {
-      const align = escHtml(block.align || 'left');
-      const indent = block.indentLeftPt ? `margin-left:${Math.round(block.indentLeftPt)}pt;` : '';
-      const firstLine = block.firstLineIndentPt ? `text-indent:${Math.round(block.firstLineIndentPt)}pt;` : '';
-      const inner = block.runs?.length ? renderRuns(block.runs) : escHtml(block.plain || '');
-      if (block.type === 'heading') {
-        const tag = block.level === 1 ? 'h1' : block.level === 2 ? 'h2' : 'h3';
-        bodyParts.push(`<${tag} style="text-align:${align};${indent}">${inner}</${tag}>`);
-      } else {
-        bodyParts.push(`<p style="text-align:${align};${indent}${firstLine}">${inner}</p>`);
-      }
+      return `<table style="border-collapse:collapse;width:100%;${colGroup ? 'table-layout:fixed;' : ''}${hasBorder ? 'margin:10pt 0;' : 'margin:0;'}">${colGroup}${rowsHtml}</table>`;
     }
+    const align = escHtml(block.align || 'left');
+    const indent = block.indentLeftPt ? `margin-left:${Math.round(block.indentLeftPt)}pt;` : '';
+    const firstLine = block.firstLineIndentPt ? `text-indent:${Math.round(block.firstLineIndentPt)}pt;` : '';
+    const bg = block.shading ? `background:${escHtml(block.shading)};padding:3pt 6pt;` : '';
+    const inner = block.runs?.length ? renderRuns(block.runs) : escHtml(block.plain || '');
+    if (block.type === 'heading') {
+      const tag = block.level === 1 ? 'h1' : block.level === 2 ? 'h2' : 'h3';
+      return `<${tag} style="text-align:${align};${indent}${bg}">${inner}</${tag}>`;
+    }
+    return `<p style="text-align:${align};${indent}${firstLine}${bg}">${inner}</p>`;
+  };
+
+  for (const block of model?.blocks || []) {
+    bodyParts.push(renderBlockHtml(block));
   }
 
   for (const ftr of model?.footers || []) {

@@ -21,7 +21,7 @@ import {
   transcodeAudioWithWebAudioAndLame,
   transcodeWithFfmpeg,
   verifyPlayableMediaBlob,
-} from './media-engine.js?v=101';
+} from './media-engine.js?v=111';
 import {
   buildFaithfulHtmlFromRichModel,
   buildFaithfulPdfFromRenderedPages,
@@ -30,18 +30,19 @@ import {
   parseDocxRichModel,
   renderDocxToFaithfulPages,
   renderHtmlToFaithfulPages,
-} from './docx-fidelity.js?v=101';
+} from './docx-fidelity.js?v=111';
 import {
   buildAuthenticPdfHtml,
   buildMultiSheetHtml,
   buildRichDocxBuffer,
   buildRichModelFromPdfDetailed,
+  detectComplexPdfPageLayout,
   parseExcelWorkbookMultiSheet,
   parseHtmlToRichModel,
   parseMarkdownToRichModel,
   parseRtfToRichModel,
   stitchPageImagesToImageBuffer,
-} from './format-fidelity.js?v=101';
+} from './format-fidelity.js?v=111';
 
 export const CONVERTER_CATEGORIES = [
   {
@@ -3232,17 +3233,31 @@ export async function convertAnyFile(
         });
         let richPdfModel = null;
         if (detailedPages.length > 0) {
-          let previewPagesForScanned = [];
-          const hasTextSpans = detailedPages.some((pg) => Array.isArray(pg.spans) && pg.spans.length > 0);
-          if (!hasTextSpans && typeof document !== 'undefined') {
+          let previewPagesForVisual = [];
+          const needsVisualPreservation =
+            fmt === 'docx' &&
+            detailedPages.some(
+              (pg) =>
+                !Array.isArray(pg.spans) ||
+                pg.spans.length < 12 ||
+                detectComplexPdfPageLayout(pg)
+            );
+          if (needsVisualPreservation && typeof document !== 'undefined') {
             try {
-              const pRes = await renderPdfPagesToPreviewImages(rawBuffer, { scale: 1.6, maxPages: 20 });
-              previewPagesForScanned = Array.isArray(pRes) ? pRes : pRes?.pages || [];
+              onProgress({
+                phase: 'render-pdf-visual-pages',
+                percent: 64,
+                label: 'Mempertahankan tata letak visual, gambar, tabel & kolom asli halaman PDF...',
+              });
+              const pRes = await renderPdfPagesToPreviewImages(rawBuffer, { scale: 2.0, maxPages: 30 });
+              previewPagesForVisual = Array.isArray(pRes) ? pRes : pRes?.pages || [];
             } catch {
-              previewPagesForScanned = [];
+              previewPagesForVisual = [];
             }
           }
-          richPdfModel = buildRichModelFromPdfDetailed(detailedPages, previewPagesForScanned);
+          richPdfModel = buildRichModelFromPdfDetailed(detailedPages, previewPagesForVisual, {
+            preserveVisualForComplexPages: fmt === 'docx',
+          });
         }
 
         const rendered = renderStructuredContentToFormat(fmt, {
@@ -3259,11 +3274,17 @@ export async function convertAnyFile(
         outBuffer = rendered.buffer;
         outMime = rendered.mimeType;
         outExt = rendered.ext;
+        const keptVisual = Number(richPdfModel?.preservedVisualPagesCount || 0);
         engineLabel =
-          detailedPages.length > 0
+          keptVisual > 0
+            ? `PDF.js Visual Layout Preserver (${keptVisual} Hal. Asli) + ${rendered.engineLabel}`
+            : detailedPages.length > 0
             ? `PDF.js Layout-Aware Reconstructor + ${rendered.engineLabel}`
             : `PDF Stream Extractor + ${rendered.engineLabel}`;
-        summaryNote = rendered.summaryNote;
+        summaryNote =
+          keptVisual > 0
+            ? `${keptVisual} halaman PDF dengan gambar/grafis/multi-kolom dipertahankan 100% sesuai tata letak aslinya di .${outExt.toUpperCase()}.`
+            : rendered.summaryNote;
       }
     }
   }

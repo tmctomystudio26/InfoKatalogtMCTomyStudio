@@ -635,7 +635,8 @@ export async function triggerDirectMediaSave(
         document.body.appendChild(a);
         a.click();
         a.remove();
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+        const revokeMs = blob.size > 50 * 1024 * 1024 ? 120000 : 20000;
+        setTimeout(() => URL.revokeObjectURL(blobUrl), revokeMs);
         return true;
       }
     }
@@ -647,7 +648,11 @@ export async function triggerDirectMediaSave(
     throw new Error('Tautan tidak menyediakan berkas media langsung (halaman HTML terdeteksi).');
   }
 
-  emit('redirect', 100, `Mengunduh langsung via browser (${filename})...`);
+  emit(
+    'redirect',
+    35,
+    `Mengalihkan unduhan langsung ke pengunduh browser (${filename}) — pantau progres asli di daftar unduhan browser...`
+  );
   const a = document.createElement('a');
   a.href = fileUrl;
   a.download = filename;

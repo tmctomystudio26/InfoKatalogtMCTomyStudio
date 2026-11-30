@@ -14,18 +14,18 @@ import {
   parseDocxBuffer,
   parseExcelBuffer,
   extractTextFromPdfBuffer,
-} from './converter.js?v=101';
+} from './converter.js?v=111';
 import {
   extractPdfDetailedWithPdfJs,
   loadPdfLib,
   renderPdfPagesToBlobs,
   renderPdfPagesToPreviewImages,
-} from './media-engine.js?v=101';
+} from './media-engine.js?v=111';
 import {
   buildFaithfulPdfFromRenderedPages,
   parseDocxRichModel,
   renderDocxToFaithfulPages,
-} from './docx-fidelity.js?v=101';
+} from './docx-fidelity.js?v=111';
 import {
   executeModelTarget,
   getCachedModelRegistry,
@@ -570,7 +570,7 @@ export async function extractTextFromAnyFile(file, onProgress = () => {}, signal
 
     const pdfText = normalizePlainText(pdfDetail?.text || '');
     const pdfQuality = assessExtractedTextQuality(pdfText);
-    if (pdfText && pdfQuality.isReadable && countWords(pdfText) >= 12) {
+    if (pdfText && pdfQuality.isReadable && countWords(pdfText) >= 5) {
       let previewPages = [];
       if (typeof window !== 'undefined') {
         try {

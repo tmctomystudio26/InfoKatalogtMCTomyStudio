@@ -82,7 +82,7 @@
         }
         if ('serviceWorker' in navigator) {
           window.addEventListener('load', function () {
-            navigator.serviceWorker.register('./sw.js?v=109').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=111').then(function (reg) {
               reg.update();
             }).catch(function () {});
           });
@@ -395,6 +395,6 @@
     <div id="feature-cs-root" class="fcs-root"></div>
     <div id="store-access-modal-root" class="modal-overlay" hidden></div>
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
-    <script type="module" src="./js/tools-page.js?v=109"></script>
+    <script type="module" src="./js/tools-page.js?v=111"></script>
   </body>
 </html>

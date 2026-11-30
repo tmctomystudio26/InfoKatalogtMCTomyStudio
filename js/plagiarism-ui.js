@@ -27,30 +27,20 @@ import {
   loadPlagiarismHistory,
   runIntegratedPlagiarismCheck,
   savePlagiarismApiConfig,
-} from './plagiarism-engine.js?v=101';
+} from './plagiarism-engine.js?v=111';
 import {
   annotateBlockTextSegments,
   generateTurnitinHtmlReport,
   generateTurnitinJsonReport,
   generateTurnitinPdfBlobAsync,
-} from './plagiarism-report.js?v=101';
+} from './plagiarism-report.js?v=111';
 import { loadStoredByokKeys } from './manifest-ai.js?v=67';
+import { saveBlobWithProgress } from './download-manager.js?v=111';
 
-function triggerBlobDownload(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => {
-    try {
-      URL.revokeObjectURL(url);
-    } catch {
-      // Ignore
-    }
-  }, 4000);
+async function triggerBlobDownload(blob, filename, onProgress) {
+  return saveBlobWithProgress(blob, filename, {
+    onProgress: typeof onProgress === 'function' ? onProgress : undefined,
+  });
 }
 
 function formatFileSizeKb(bytes = 0) {
@@ -314,16 +304,20 @@ export function createPlagiarismController({ onToast = () => {} } = {}) {
     if (!activeReport || generatingPdf) return;
     generatingPdf = true;
     const btn = hostEl?.querySelector('#plg-dl-pdf-btn');
+    const span = btn?.querySelector('span');
     if (btn) {
       btn.disabled = true;
-      const span = btn.querySelector('span');
       if (span) span.textContent = 'Menyusun PDF Dokumen Asli...';
     }
     try {
       const blob = await generateTurnitinPdfBlobAsync(activeReport);
       const outName = buildPlagiarismDownloadFilename(activeReport.fileName, activeReport.similarityPct, 'pdf');
-      triggerBlobDownload(blob, outName);
-      onToast(`PDF Standar Report berhasil diunduh (${outName}).`);
+      const outcome = await triggerBlobDownload(blob, outName, (p) => {
+        if (span) span.textContent = p.percent >= 100 ? 'PDF Tersimpan Utuh!' : `Menyimpan PDF... ${Math.round(p.percent || 0)}%`;
+      });
+      if (!outcome?.cancelled) {
+        onToast(`PDF Standar Report berhasil disimpan utuh (${outName}).`);
+      }
     } catch {
       onToast('Gagal membuat PDF. Coba unduh versi Laporan HTML.');
     } finally {
@@ -332,22 +326,26 @@ export function createPlagiarismController({ onToast = () => {} } = {}) {
     }
   }
 
-  function handleDownloadHtml() {
+  async function handleDownloadHtml() {
     if (!activeReport) return;
     const html = generateTurnitinHtmlReport(activeReport);
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const outName = buildPlagiarismDownloadFilename(activeReport.fileName, activeReport.similarityPct, 'html');
-    triggerBlobDownload(blob, outName);
-    onToast(`Laporan HTML berhasil diunduh (${outName}).`);
+    const outcome = await triggerBlobDownload(blob, outName);
+    if (!outcome?.cancelled) {
+      onToast(`Laporan HTML berhasil disimpan (${outName}).`);
+    }
   }
 
-  function handleDownloadJson() {
+  async function handleDownloadJson() {
     if (!activeReport) return;
     const json = generateTurnitinJsonReport(activeReport);
     const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
     const outName = buildPlagiarismDownloadFilename(activeReport.fileName, activeReport.similarityPct, 'json');
-    triggerBlobDownload(blob, outName);
-    onToast(`Data audit JSON berhasil diekspor (${outName}).`);
+    const outcome = await triggerBlobDownload(blob, outName);
+    if (!outcome?.cancelled) {
+      onToast(`Data audit JSON berhasil diekspor (${outName}).`);
+    }
   }
 
   function renderSimilarityGauge(pct, riskLevel) {

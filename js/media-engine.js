@@ -1110,12 +1110,46 @@ export async function extractPdfDetailedWithPdfJs(arrayBuffer, { maxPages = 40, 
     const pageLines = groupPdfTextItemsToLines(items);
     const pageStr = pageLines.join('\n').trim();
     const spans = extractNormalizedPdfSpans(items, viewport);
+
+    // Detect embedded images / graphic sidebar shapes / colored backgrounds so PDF->DOCX never strips them
+    let imageOpCount = 0;
+    let vectorFillCount = 0;
+    try {
+      const ops = pdfjs.OPS || {};
+      const opList = typeof page.getOperatorList === 'function' ? await page.getOperatorList() : null;
+      const fnArray = opList?.fnArray || [];
+      const imgOps = new Set(
+        [
+          ops.paintImageXObject,
+          ops.paintInlineImageXObject,
+          ops.paintImageMaskXObject,
+          ops.paintJpegXObject,
+          ops.paintImageXObjectRepeat,
+        ].filter((v) => typeof v === 'number')
+      );
+      const fillOps = new Set(
+        [ops.fill, ops.eoFill, ops.fillStroke, ops.eoFillStroke, ops.shadingFill].filter(
+          (v) => typeof v === 'number'
+        )
+      );
+      for (let oi = 0; oi < fnArray.length; oi += 1) {
+        const fn = fnArray[oi];
+        if (imgOps.has(fn)) imageOpCount += 1;
+        else if (fillOps.has(fn)) vectorFillCount += 1;
+      }
+    } catch {
+      // Operator inspection optional
+    }
+
     pagesLayout.push({
       pageNumber: p,
       widthPt: viewport.width || 595,
       heightPt: viewport.height || 842,
       spans,
       text: pageStr,
+      imageOpCount,
+      vectorFillCount,
+      hasVisualGraphics: imageOpCount > 0 || vectorFillCount >= 10,
     });
     if (pageStr) {
       pagesText.push(pageStr);

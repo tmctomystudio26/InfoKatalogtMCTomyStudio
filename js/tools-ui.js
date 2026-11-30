@@ -30,6 +30,7 @@ import {
   setManualLocation,
 } from './location.js?v=78';
 import { normalizeUtilityConfig } from './store.js?v=91';
+import { saveBlobWithProgress } from './download-manager.js?v=111';
 
 // On-demand cached dynamic module loaders (v87):
 // Keeps initial tools.html boot tiny (<100KB) even on slow 2G/3G mobile networks.
@@ -51,9 +52,9 @@ let _donateMod = null;
 
 const loadGlobeMod = () => (_globeMod ? Promise.resolve(_globeMod) : import('./globe.js?v=79').then((m) => (_globeMod = m)));
 const loadSpeedtestMod = () => (_speedtestMod ? Promise.resolve(_speedtestMod) : import('./speedtest.js?v=79').then((m) => (_speedtestMod = m)));
-const loadDownloaderMod = () => (_downloaderMod ? Promise.resolve(_downloaderMod) : import('./downloader.js?v=79').then((m) => (_downloaderMod = m)));
+const loadDownloaderMod = () => (_downloaderMod ? Promise.resolve(_downloaderMod) : import('./downloader.js?v=111').then((m) => (_downloaderMod = m)));
 const loadCompressorMod = () => (_compressorMod ? Promise.resolve(_compressorMod) : import('./compressor.js?v=79').then((m) => (_compressorMod = m)));
-const loadConverterMod = () => (_converterMod ? Promise.resolve(_converterMod) : import('./converter.js?v=101').then((m) => (_converterMod = m)));
+const loadConverterMod = () => (_converterMod ? Promise.resolve(_converterMod) : import('./converter.js?v=111').then((m) => (_converterMod = m)));
 const loadSongFinderMod = () => (_songFinderMod ? Promise.resolve(_songFinderMod) : import('./song-finder.js?v=79').then((m) => (_songFinderMod = m)));
 const loadMusicMods = () =>
   _musicMods
@@ -65,7 +66,7 @@ const loadMusicMods = () =>
 const loadDracinMod = () => (_dracinMod ? Promise.resolve(_dracinMod) : import('./dracin-ui.js?v=86').then((m) => (_dracinMod = m)));
 const loadAudioEditorMod = () => (_audioEditorMod ? Promise.resolve(_audioEditorMod) : import('./audio-editor-ui.js?v=79').then((m) => (_audioEditorMod = m)));
 const loadManifestAiMod = () => (_manifestAiMod ? Promise.resolve(_manifestAiMod) : import('./manifest-ai-ui.js?v=87').then((m) => (_manifestAiMod = m)));
-const loadPlagiarismMod = () => (_plagiarismMod ? Promise.resolve(_plagiarismMod) : import('./plagiarism-ui.js?v=101').then((m) => (_plagiarismMod = m)));
+const loadPlagiarismMod = () => (_plagiarismMod ? Promise.resolve(_plagiarismMod) : import('./plagiarism-ui.js?v=111').then((m) => (_plagiarismMod = m)));
 const loadNovelMod = () => (_novelMod ? Promise.resolve(_novelMod) : import('./novel-ui.js?v=79').then((m) => (_novelMod = m)));
 const loadCallerIdMod = () => (_callerIdMod ? Promise.resolve(_callerIdMod) : import('./callerid-ui.js?v=79').then((m) => (_callerIdMod = m)));
 const loadShortlinkMod = () => (_shortlinkMod ? Promise.resolve(_shortlinkMod) : import('./shortlink-ui.js?v=90').then((m) => (_shortlinkMod = m)));
@@ -1915,17 +1916,26 @@ export function createToolsHubController({
                 </ul>
 
                 <div class="comp-result-actions">
-                  <a
-                    href="${escapeHtml(res.outputUrl)}"
-                    download="${escapeHtml(res.fileName)}"
+                  <button
+                    type="button"
+                    id="comp-download-btn"
                     class="btn btn-primary btn-sm"
                     data-testid="comp-download-btn"
                   >
                     Unduh Hasil Kompres HD (${escapeHtml(res.compressedSizeLabel)})
-                  </a>
+                  </button>
                   <button type="button" class="btn btn-ghost btn-sm" id="comp-reset-btn" data-testid="comp-reset-btn">
                     Kompres File Lain
                   </button>
+                </div>
+                <div class="dl-progress-card is-download" id="comp-dl-progress" data-testid="comp-dl-progress" role="status" aria-live="polite" hidden style="margin-top:0.75rem;">
+                  <div class="dl-progress-head">
+                    <span id="comp-dl-progress-label">Menyiapkan penyimpanan berkas...</span>
+                    <strong class="mono-num" id="comp-dl-progress-pct">0%</strong>
+                  </div>
+                  <div class="dl-progress-track">
+                    <div class="dl-progress-fill is-download" id="comp-dl-progress-fill" style="width:0%"></div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2456,17 +2466,26 @@ export function createToolsHubController({
                 </div>
 
                 <div class="comp-result-actions">
-                  <a
-                    href="${escapeHtml(res.outputUrl)}"
-                    download="${escapeHtml(res.fileName)}"
+                  <button
+                    type="button"
+                    id="conv-download-btn"
                     class="btn btn-primary btn-sm"
                     data-testid="conv-download-btn"
                   >
                     Unduh ${escapeHtml(res.fileName)} (${escapeHtml(res.outputSizeLabel)})
-                  </a>
+                  </button>
                   <button type="button" class="btn btn-ghost btn-sm" id="conv-reset-btn">
                     Konversi File Lain
                   </button>
+                </div>
+                <div class="dl-progress-card is-download" id="conv-dl-progress" data-testid="conv-dl-progress" role="status" aria-live="polite" hidden style="margin-top:0.75rem;">
+                  <div class="dl-progress-head">
+                    <span id="conv-dl-progress-label">Menyiapkan penyimpanan berkas...</span>
+                    <strong class="mono-num" id="conv-dl-progress-pct">0%</strong>
+                  </div>
+                  <div class="dl-progress-track">
+                    <div class="dl-progress-fill is-download" id="conv-dl-progress-fill" style="width:0%"></div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -5365,6 +5384,44 @@ export function createToolsHubController({
         runActiveCompression();
       });
 
+      rootEl.querySelector('#comp-download-btn')?.addEventListener('click', async () => {
+        const res = toolState.compResult;
+        if (!res?.blob) return;
+        const btn = rootEl.querySelector('#comp-download-btn');
+        const box = rootEl.querySelector('#comp-dl-progress');
+        const lbl = rootEl.querySelector('#comp-dl-progress-label');
+        const pctEl = rootEl.querySelector('#comp-dl-progress-pct');
+        const fillEl = rootEl.querySelector('#comp-dl-progress-fill');
+        const origText = btn?.textContent || '';
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = 'Memverifikasi & Menyimpan...';
+        }
+        if (box) box.hidden = false;
+        try {
+          const outcome = await saveBlobWithProgress(res.blob, res.fileName, {
+            onProgress: (p) => {
+              if (lbl) lbl.textContent = p.label || 'Menyimpan berkas...';
+              if (pctEl) pctEl.textContent = `${Math.round(p.percent || 0)}%`;
+              if (fillEl) fillEl.style.width = `${Math.max(4, Math.min(100, Math.round(p.percent || 0)))}%`;
+              if (btn && p.percent < 100) {
+                btn.textContent = `Menyimpan... ${Math.round(p.percent || 0)}%`;
+              }
+            },
+          });
+          if (!outcome?.cancelled) {
+            onToast(`Hasil kompresi tersimpan utuh (${res.compressedSizeLabel}).`);
+          }
+        } catch (err) {
+          onToast(err?.message || 'Gagal menyimpan file hasil kompresi.');
+        } finally {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = origText;
+          }
+        }
+      });
+
       rootEl.querySelector('#comp-reset-btn')?.addEventListener('click', () => {
         toolState.compFile = null;
         toolState.compInspect = null;
@@ -5461,6 +5518,44 @@ export function createToolsHubController({
 
       rootEl.querySelector('#conv-run-btn')?.addEventListener('click', () => {
         runActiveConversion();
+      });
+
+      rootEl.querySelector('#conv-download-btn')?.addEventListener('click', async () => {
+        const res = toolState.convResult;
+        if (!res?.blob) return;
+        const btn = rootEl.querySelector('#conv-download-btn');
+        const box = rootEl.querySelector('#conv-dl-progress');
+        const lbl = rootEl.querySelector('#conv-dl-progress-label');
+        const pctEl = rootEl.querySelector('#conv-dl-progress-pct');
+        const fillEl = rootEl.querySelector('#conv-dl-progress-fill');
+        const origText = btn?.textContent || '';
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = 'Memverifikasi & Menyimpan...';
+        }
+        if (box) box.hidden = false;
+        try {
+          const outcome = await saveBlobWithProgress(res.blob, res.fileName, {
+            onProgress: (p) => {
+              if (lbl) lbl.textContent = p.label || 'Menyimpan berkas...';
+              if (pctEl) pctEl.textContent = `${Math.round(p.percent || 0)}%`;
+              if (fillEl) fillEl.style.width = `${Math.max(4, Math.min(100, Math.round(p.percent || 0)))}%`;
+              if (btn && p.percent < 100) {
+                btn.textContent = `Menyimpan... ${Math.round(p.percent || 0)}%`;
+              }
+            },
+          });
+          if (!outcome?.cancelled) {
+            onToast(`Berkas ${res.fileName} (${res.outputSizeLabel}) tersimpan & terverifikasi utuh.`);
+          }
+        } catch (err) {
+          onToast(err?.message || 'Gagal menyimpan berkas hasil konversi.');
+        } finally {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = origText;
+          }
+        }
       });
 
       rootEl.querySelector('#conv-reset-btn')?.addEventListener('click', () => {

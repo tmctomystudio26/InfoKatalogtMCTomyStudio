@@ -126,14 +126,15 @@ export function buildRichDocxBuffer(richModel = {}, createZipArchiveFn) {
   const pageHeightPt = Number(richModel.pageHeightPt) || 841.89;
   const isLandscape = pageWidthPt > pageHeightPt;
   const margins = {
-    top: Math.round((richModel.margins?.top || 64) * 20),
-    right: Math.round((richModel.margins?.right || 64) * 20),
-    bottom: Math.round((richModel.margins?.bottom || 64) * 20),
-    left: Math.round((richModel.margins?.left || 64) * 20),
+    top: Math.round((richModel.margins?.top ?? 64) * 20),
+    right: Math.round((richModel.margins?.right ?? 64) * 20),
+    bottom: Math.round((richModel.margins?.bottom ?? 64) * 20),
+    left: Math.round((richModel.margins?.left ?? 64) * 20),
   };
   const defaultFont = String(richModel.defaultFont || 'Calibri').replace(/"/g, '');
   const defaultFontSizeHalfPt = Math.round((Number(richModel.defaultFontSize) || 11) * 2);
   const contentWidthPt = Math.max(200, pageWidthPt - (margins.left + margins.right) / 20);
+  const contentHeightPt = Math.max(200, pageHeightPt - (margins.top + margins.bottom) / 20);
 
   const mediaFiles = [];
   const docRels = [
@@ -165,11 +166,18 @@ export function buildRichDocxBuffer(richModel = {}, createZipArchiveFn) {
       `<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="${target}"/>`
     );
 
-    const maxW = Math.min(contentWidthPt, Number(imgInput.maxWidthPt) || contentWidthPt);
-    const maxH = Math.min(pageHeightPt - 140, Number(imgInput.maxHeightPt) || 640);
+    const isFullPage = Boolean(imgInput.fullPage);
+    const maxW = isFullPage
+      ? Math.max(120, contentWidthPt - 2)
+      : Math.min(contentWidthPt, Number(imgInput.maxWidthPt) || contentWidthPt);
+    const maxH = isFullPage
+      ? Math.max(120, contentHeightPt - 6)
+      : Math.min(pageHeightPt - 140, Number(imgInput.maxHeightPt) || 640);
     const naturalWPt = Number(imgInput.widthPt) || (probed.width * 72) / 96;
     const naturalHPt = Number(imgInput.heightPt) || (probed.height * 72) / 96;
-    const ratio = Math.min(1, maxW / Math.max(1, naturalWPt), maxH / Math.max(1, naturalHPt));
+    const ratio = isFullPage
+      ? Math.min(maxW / Math.max(1, naturalWPt), maxH / Math.max(1, naturalHPt))
+      : Math.min(1, maxW / Math.max(1, naturalWPt), maxH / Math.max(1, naturalHPt));
     const drawWPt = Math.max(24, naturalWPt * ratio);
     const drawHPt = Math.max(24, naturalHPt * ratio);
     const cx = Math.round(drawWPt * 12700);
@@ -315,7 +323,8 @@ export function buildRichDocxBuffer(richModel = {}, createZipArchiveFn) {
       const imgRun = registerImage(block);
       if (imgRun) {
         const align = block.align === 'right' ? 'right' : block.align === 'left' ? 'left' : 'center';
-        const pPr = `<w:pPr>${block.pageBreakBefore ? '<w:pageBreakBefore/>' : ''}<w:jc w:val="${align}"/><w:spacing w:before="80" w:after="100"/></w:pPr>`;
+        const spXml = block.fullPage ? '<w:spacing w:before="0" w:after="0"/>' : '<w:spacing w:before="80" w:after="100"/>';
+        const pPr = `<w:pPr>${block.pageBreakBefore ? '<w:pageBreakBefore/>' : ''}<w:jc w:val="${align}"/>${spXml}</w:pPr>`;
         bodyParts.push(`<w:p>${pPr}${imgRun}</w:p>`);
       }
     } else if (block.type === 'table') {
@@ -1084,10 +1093,59 @@ export function parseHtmlToRichModel(htmlText = '', title = 'Dokumen HTML') {
 }
 
 /**
- * Reconstructs clean paragraphs, headings, alignments, page breaks, & scanned-page visuals
- * from `extractPdfDetailedWithPdfJs` + `renderPdfPagesToPreviewImages` for high-fidelity `PDF -> DOCX`!
+ * Detects whether a PDF page contains embedded graphics/photos, colored sidebar vector shapes,
+ * OR a multi-column / tabular visual layout (like a 2-column CV, brochure, or invoice) that
+ * would be scrambled or stripped if naively flattened into linear plain-text paragraphs!
  */
-export function buildRichModelFromPdfDetailed(pdfDetailedPages = [], renderedPagePreviews = []) {
+export function detectComplexPdfPageLayout(pageLayout = {}) {
+  if (!pageLayout || typeof pageLayout !== 'object') return false;
+  if (pageLayout.hasVisualGraphics || Number(pageLayout.imageOpCount || 0) > 0) return true;
+  const spans = Array.isArray(pageLayout.spans) ? pageLayout.spans : [];
+  if (spans.length < 4) return false;
+
+  // Group spans by horizontal band and check for multi-column / wide interior column gutters
+  const sorted = [...spans].sort((a, b) => (Math.abs(a.y - b.y) > 0.008 ? a.y - b.y : a.x - b.x));
+  const rows = [];
+  for (const sp of sorted) {
+    if (!String(sp.text || '').trim()) continue;
+    const prev = rows[rows.length - 1];
+    if (prev && Math.abs(sp.y - prev.y) < 0.011) {
+      prev.spans.push(sp);
+    } else {
+      rows.push({ y: sp.y, spans: [sp] });
+    }
+  }
+
+  let multiColumnRows = 0;
+  for (const row of rows) {
+    if (row.spans.length < 2) continue;
+    const ordered = [...row.spans].sort((a, b) => a.x - b.x);
+    for (let i = 1; i < ordered.length; i += 1) {
+      const prevEnd = (ordered[i - 1].x || 0) + (ordered[i - 1].w || 0);
+      const curStart = ordered[i].x || 0;
+      const gap = curStart - prevEnd;
+      // Wide horizontal gap (> 7.5% of page width) inside the central region indicates 2 columns or a table
+      if (gap >= 0.075 && prevEnd < 0.65 && curStart > 0.28) {
+        multiColumnRows += 1;
+        break;
+      }
+    }
+  }
+
+  return multiColumnRows >= 3 || (rows.length >= 6 && multiColumnRows / rows.length >= 0.35);
+}
+
+/**
+ * Reconstructs clean paragraphs, headings, alignments, page breaks, & faithful visual pages
+ * from `extractPdfDetailedWithPdfJs` + `renderPdfPagesToPreviewImages` for high-fidelity `PDF -> DOCX`!
+ * For graphic, photo, 2-column CV, or scanned pages, embeds the exact high-DPI page visual edge-to-edge
+ * instead of mashing columns together or stripping images & tables.
+ */
+export function buildRichModelFromPdfDetailed(
+  pdfDetailedPages = [],
+  renderedPagePreviews = [],
+  { preserveVisualForComplexPages = true } = {}
+) {
   const detailList = Array.isArray(pdfDetailedPages) ? pdfDetailedPages : pdfDetailedPages?.pagesLayout || [];
   const previewList = Array.isArray(renderedPagePreviews) ? renderedPagePreviews : renderedPagePreviews?.pages || [];
   const blocks = [];
@@ -1098,6 +1156,11 @@ export function buildRichModelFromPdfDetailed(pdfDetailedPages = [], renderedPag
       previewByPage.set(pv.pageNumber, pv);
     }
   }
+
+  let preservedVisualPagesCount = 0;
+  const firstPage = detailList[0] || previewList[0] || {};
+  const pageWidthPt = Number(firstPage.widthPt) || 595.28;
+  const pageHeightPt = Number(firstPage.heightPt) || 841.89;
 
   for (let pIdx = 0; pIdx < detailList.length; pIdx += 1) {
     const pg = detailList[pIdx];
@@ -1127,14 +1190,22 @@ export function buildRichModelFromPdfDetailed(pdfDetailedPages = [], renderedPag
 
     const pageWordCount = spans.length;
     const preview = previewByPage.get(pageNum);
+    const isComplexVisualPage = preserveVisualForComplexPages && detectComplexPdfPageLayout(pg);
 
-    if (pageWordCount < 12 && preview?.imageDataUrl) {
+    if ((pageWordCount < 12 || isComplexVisualPage) && preview?.imageDataUrl) {
+      preservedVisualPagesCount += 1;
       blocks.push({
         type: 'image',
         src: preview.imageDataUrl,
         align: 'center',
+        fullPage: true,
+        widthPt: Number(preview.widthPt || pg.widthPt) || pageWidthPt,
+        heightPt: Number(preview.heightPt || pg.heightPt) || pageHeightPt,
         pageBreakBefore: pIdx > 0,
       });
+      if (pg.text) {
+        paragraphs.push({ text: pg.text, isHeading: false, level: 0, align: 'left' });
+      }
       continue;
     }
 
@@ -1213,7 +1284,16 @@ export function buildRichModelFromPdfDetailed(pdfDetailedPages = [], renderedPag
     flushPdfPara();
   }
 
-  return { blocks, paragraphs, tables: [] };
+  const allPagesVisual = detailList.length > 0 && preservedVisualPagesCount === detailList.length;
+  return {
+    pageWidthPt,
+    pageHeightPt,
+    margins: allPagesVisual ? { top: 0, right: 0, bottom: 0, left: 0 } : { top: 56, right: 56, bottom: 56, left: 56 },
+    preservedVisualPagesCount,
+    blocks,
+    paragraphs,
+    tables: [],
+  };
 }
 
 /**

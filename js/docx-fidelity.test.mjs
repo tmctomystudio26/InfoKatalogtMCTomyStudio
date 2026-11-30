@@ -13,23 +13,33 @@ import {
   buildFaithfulHtmlFromRichModel,
   buildFaithfulPureJsPdfFromRichModel,
   buildHeaderFooterBandHtml,
+  buildRichModelVisualHtml,
   computeSafePageSlices,
+  countRichModelEmbeddedImages,
   findWhiteGutterInRowScores,
   mapDocFontStack,
   normalizeTypographyForPdf,
   parseDocxRichModel,
   resolveDynamicPageTokens,
+  sanitizeDocxXmlForPreview,
 } from './docx-fidelity.js';
 import {
   buildAuthenticPdfHtml,
   buildMultiSheetHtml,
   buildRichDocxBuffer,
   buildRichModelFromPdfDetailed,
+  detectComplexPdfPageLayout,
   parseExcelWorkbookMultiSheet,
   parseHtmlToRichModel,
   parseMarkdownToRichModel,
   parseRtfToRichModel,
 } from './format-fidelity.js';
+import {
+  computeAdaptiveChunkSize,
+  formatTransferBytes,
+  saveBlobWithProgress,
+  verifyHeaderMagicForExt,
+} from './download-manager.js';
 import { extractTextFromAnyFile } from './plagiarism-engine.js';
 import { buildTurnitinPdfBytes } from './plagiarism-report.js';
 
@@ -580,4 +590,288 @@ test('v101: Universal multi-format conversions preserve real content without reb
   );
   assert.equal(authPdfHtml.includes('data:image/jpeg;base64,AA==') && authPdfHtml.includes('JUDUL'), true);
 });
+
+test('v111: 2-column CV DOCX preserves borderless navy sidebar, circular profile photo, DrawingML textbox, nested skills table, colspan/rowspan & exact widths', async () => {
+  const pngBytes = Uint8Array.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00,
+    0x12, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0x60, 0xc0, 0x0f, 0x00,
+    0x00, 0x01, 0x00, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+  ]);
+
+  const docRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdPhoto" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/photo.png"/>
+</Relationships>`;
+
+  const cvDocXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+  xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  <w:body>
+    <w:tbl>
+      <w:tblPr>
+        <w:tblBorders>
+          <w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/>
+          <w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/>
+        </w:tblBorders>
+      </w:tblPr>
+      <w:tblGrid>
+        <w:gridCol w:w="3600"/>
+        <w:gridCol w:w="7800"/>
+      </w:tblGrid>
+      <w:tr>
+        <w:tc>
+          <w:tcPr>
+            <w:tcW w:w="3600" w:type="dxa"/>
+            <w:shd w:val="clear" w:fill="1E3A5F"/>
+          </w:tcPr>
+          <w:p>
+            <w:pPr><w:jc w:val="center"/></w:pPr>
+            <w:r>
+              <w:drawing>
+                <wp:inline>
+                  <wp:extent cx="914400" cy="914400"/>
+                  <a:graphic><a:graphicData><pic:pic>
+                    <pic:blipFill><a:blip r:embed="rIdPhoto"/></pic:blipFill>
+                    <pic:spPr><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom></pic:spPr>
+                  </pic:pic></a:graphicData></a:graphic>
+                </wp:inline>
+              </w:drawing>
+            </w:r>
+          </w:p>
+          <w:p><w:r><w:rPr><w:b/><w:color w:val="FFFFFF"/><w:sz w:val="28"/></w:rPr><w:t>RINA KUSUMA</w:t></w:r></w:p>
+          <w:p><w:r><w:rPr><w:color w:val="E2E8F0"/></w:rPr><w:t>Senior Product Designer</w:t></w:r></w:p>
+        </w:tc>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="7800" w:type="dxa"/></w:tcPr>
+          <w:p>
+            <w:pPr><w:pBdr><w:bottom w:val="single" w:sz="12" w:color="1E3A5F"/></w:pBdr></w:pPr>
+            <w:r><w:rPr><w:b/><w:color w:val="1E3A5F"/><w:sz w:val="26"/></w:rPr><w:t>RINGKASAN PROFIL</w:t></w:r>
+          </w:p>
+          <w:p>
+            <w:r>
+              <w:drawing>
+                <wps:wsp>
+                  <wps:spPr><a:solidFill><a:srgbClr val="F8FAFC"/></a:solidFill></wps:spPr>
+                  <wps:txbx>
+                    <w:txbxContent>
+                      <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>KOTAK TEKS PRESTASI: Juara 1 Desain UI Nasional 2025</w:t></w:r></w:p>
+                    </w:txbxContent>
+                  </wps:txbx>
+                </wps:wsp>
+              </w:drawing>
+            </w:r>
+          </w:p>
+          <w:tbl>
+            <w:tblPr>
+              <w:tblBorders>
+                <w:top w:val="single" w:sz="4" w:color="CBD5E1"/>
+                <w:bottom w:val="single" w:sz="4" w:color="CBD5E1"/>
+                <w:insideH w:val="single" w:sz="4" w:color="CBD5E1"/>
+              </w:tblBorders>
+            </w:tblPr>
+            <w:tr>
+              <w:tc><w:tcPr><w:gridSpan w:val="2"/><w:shd w:val="clear" w:fill="EEF2FF"/></w:tcPr><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>KEAHLIAN UTAMA</w:t></w:r></w:p></w:tc>
+            </w:tr>
+            <w:tr>
+              <w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Design</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>Figma &amp; Design Systems</w:t></w:r></w:p></w:tc>
+            </w:tr>
+            <w:tr>
+              <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p><w:r><w:t></w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>Prototyping &amp; UX Research</w:t></w:r></w:p></w:tc>
+            </w:tr>
+          </w:tbl>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0"/>
+    </w:sectPr>
+  </w:body>
+</w:document>`;
+
+  const cvBuf = createZipArchive([
+    { name: 'word/_rels/document.xml.rels', data: docRelsXml },
+    { name: 'word/document.xml', data: cvDocXml },
+    { name: 'word/media/photo.png', data: pngBytes },
+  ]);
+
+  const model = await parseDocxRichModel(cvBuf, extractZipEntries);
+  assert.equal(model.margins.left, 0, 'Full-bleed CV margin 0 must be respected');
+  assert.equal(countRichModelEmbeddedImages(model), 1, 'Embedded profile photo inside CV table cell must be counted');
+
+  const outerTbl = model.blocks.find((b) => b.type === 'table');
+  assert.ok(outerTbl, 'Outer 2-column CV layout table must exist');
+  assert.equal(outerTbl.hasBorder, false, 'Outer CV layout table must remain borderless');
+  assert.ok(Array.isArray(outerTbl.colWidthsPct) && outerTbl.colWidthsPct.length === 2);
+  assert.ok(outerTbl.colWidthsPct[0] > 28 && outerTbl.colWidthsPct[0] < 36, `Left sidebar width pct expected ~31.6%, got ${outerTbl.colWidthsPct[0]}`);
+
+  const rightCell = outerTbl.rows[0][1];
+  const nestedTbl = rightCell.blocks.find((b) => b.type === 'table');
+  assert.ok(nestedTbl, 'Nested skills table inside right CV cell must be preserved');
+  assert.equal(nestedTbl.hasBorder, true, 'Nested bordered skills table must keep borders');
+  assert.equal(nestedTbl.rows[0][0].colSpan, 2, 'gridSpan=2 must map to colSpan=2');
+  assert.equal(nestedTbl.rows[1][0].rowSpan, 2, 'vMerge restart+continue must map to rowSpan=2');
+  assert.equal(nestedTbl.rows[2][0].mergedAway, true, 'vMerge continuation cell must be marked mergedAway');
+
+  assert.equal(model.plainText.includes('KOTAK TEKS PRESTASI: Juara 1 Desain UI Nasional 2025'), true, 'DrawingML textbox text inside CV cell must be preserved');
+  assert.equal(model.plainText.includes('Figma & Design Systems'), true, 'Nested table text must be preserved');
+
+  const visualHtml = buildRichModelVisualHtml(model, 'Arial, sans-serif');
+  assert.equal(visualHtml.includes('#1E3A5F'), true, 'Visual HTML must preserve navy sidebar shading');
+  assert.equal(visualHtml.includes('border:none'), true, 'Visual HTML must keep outer CV table borderless');
+  assert.equal(visualHtml.includes('border-radius:50%'), true, 'Ellipse profile photo must render circular');
+  assert.equal(visualHtml.includes('colspan="2"'), true, 'Visual HTML must render colspan="2"');
+  assert.equal(visualHtml.includes('rowspan="2"'), true, 'Visual HTML must render rowspan="2"');
+  assert.equal(visualHtml.includes('KOTAK TEKS PRESTASI'), true, 'Visual HTML must render textbox content');
+
+  // Verify sanitizeDocxXmlForPreview NEVER drops textbox content even when neutralizeShapes=true
+  const sanitizedRes = sanitizeDocxXmlForPreview(cvDocXml, { neutralizeShapes: true });
+  const sanitizedXml = typeof sanitizedRes === 'string' ? sanitizedRes : sanitizedRes.xml;
+  assert.equal(sanitizedXml.includes('KOTAK TEKS PRESTASI'), true, 'neutralizeShapes must unwrap textbox text instead of deleting it');
+  assert.equal(sanitizedXml.includes('rIdPhoto'), true, 'neutralizeShapes must never delete <pic:pic> images');
+});
+
+test('v111: PDF -> DOCX detects 2-column & graphic CV PDFs and preserves full visual layout edge-to-edge', async () => {
+  const twoColCvPage = {
+    pageNumber: 1,
+    widthPt: 595.28,
+    heightPt: 841.89,
+    imageOpCount: 1,
+    hasVisualGraphics: true,
+    text: 'RINA KUSUMA Senior Product Designer',
+    spans: [
+      { text: 'KONTAK', x: 0.05, y: 0.15, w: 0.12, h: 0.015 },
+      { text: 'PENGALAMAN', x: 0.4, y: 0.15, w: 0.2, h: 0.015 },
+      { text: 'Jakarta', x: 0.05, y: 0.2, w: 0.1, h: 0.014 },
+      { text: 'Lead', x: 0.4, y: 0.2, w: 0.08, h: 0.014 },
+      { text: 'Skills', x: 0.05, y: 0.25, w: 0.1, h: 0.014 },
+      { text: 'Designer', x: 0.4, y: 0.25, w: 0.14, h: 0.014 },
+    ],
+  };
+  assert.equal(detectComplexPdfPageLayout(twoColCvPage), true, 'Graphic 2-column CV PDF must be detected as complex visual layout');
+
+  // Also test pure multi-column detection even without imageOpCount
+  const pureTwoCol = { ...twoColCvPage, imageOpCount: 0, hasVisualGraphics: false };
+  assert.equal(detectComplexPdfPageLayout(pureTwoCol), true, '2-column text layout with central gutter must be detected');
+
+  const simpleProsePage = {
+    pageNumber: 1,
+    widthPt: 595.28,
+    heightPt: 841.89,
+    imageOpCount: 0,
+    hasVisualGraphics: false,
+    spans: [
+      { text: 'Paragraf', x: 0.1, y: 0.12, w: 0.12, h: 0.014 },
+      { text: 'tunggal', x: 0.23, y: 0.12, w: 0.1, h: 0.014 },
+      { text: 'sederhana', x: 0.34, y: 0.12, w: 0.14, h: 0.014 },
+      { text: 'yang', x: 0.49, y: 0.12, w: 0.06, h: 0.014 },
+    ],
+  };
+  assert.equal(detectComplexPdfPageLayout(simpleProsePage), false, 'Simple single-column prose PDF should remain editable text');
+
+  const tinyPngDataUrl =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR42mP4z8AAAgAFAAENCi20AAAAAElFTkSuQmCC';
+  const model = buildRichModelFromPdfDetailed([twoColCvPage], [
+    { pageNumber: 1, widthPt: 595.28, heightPt: 841.89, imageDataUrl: tinyPngDataUrl },
+  ]);
+  assert.equal(model.preservedVisualPagesCount, 1);
+  assert.equal(model.margins.left, 0, 'Full-page visual PDF->DOCX must use 0 margins');
+  assert.equal(model.blocks[0].type, 'image');
+  assert.equal(model.blocks[0].fullPage, true);
+
+  const docxBuf = buildRichDocxBuffer(model, createZipArchive);
+  const entries = await extractZipEntries(docxBuf);
+  assert.equal([...entries.keys()].some((k) => k.startsWith('word/media/image1.')), true, 'Visual PDF->DOCX must embed page image');
+  const docXmlStr = new TextDecoder().decode(entries.get('word/document.xml'));
+  assert.equal(docXmlStr.includes('w:left="0"'), true, 'Generated DOCX must preserve 0 left margin for edge-to-edge visual page');
+});
+
+test('v111: download-manager verifies magic bytes, streams chunks via File System Access API & fallback, and handles cancel/empty safely', async () => {
+  assert.equal(computeAdaptiveChunkSize(512 * 1024), 64 * 1024);
+  assert.equal(computeAdaptiveChunkSize(200 * 1024 * 1024), 2 * 1024 * 1024);
+  assert.equal(computeAdaptiveChunkSize(300 * 1024 * 1024), 4 * 1024 * 1024);
+  assert.equal(formatTransferBytes(2.5 * 1024 * 1024), '2.50 MB');
+
+  assert.equal(verifyHeaderMagicForExt(new Uint8Array([0x25, 0x50, 0x44, 0x46]), 'report.pdf').valid, true);
+  assert.equal(verifyHeaderMagicForExt(new Uint8Array([0x00, 0x00, 0x00, 0x00]), 'report.pdf').valid, false);
+  assert.equal(verifyHeaderMagicForExt(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), 'cv.docx').valid, true);
+
+  // Reject empty blob
+  await assert.rejects(() => saveBlobWithProgress(new Blob([]), 'empty.pdf'), /kosong/i);
+
+  // Test File System Access API chunked stream writer
+  const pdfPayload = new Uint8Array(200 * 1024);
+  pdfPayload.set([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34], 0);
+  const writtenChunks = [];
+  let closed = false;
+  const progressEvents = [];
+  const origPicker = globalThis.showSaveFilePicker;
+  const origWindow = globalThis.window;
+  try {
+    globalThis.window = {
+      showSaveFilePicker: async () => ({
+        createWritable: async () => ({
+          write: async (chunk) => {
+            writtenChunks.push(chunk.byteLength);
+          },
+          close: async () => {
+            closed = true;
+          },
+          abort: async () => {},
+        }),
+      }),
+    };
+    const res = await saveBlobWithProgress(new Blob([pdfPayload], { type: 'application/pdf' }), 'cv-asli.pdf', {
+      onProgress: (p) => progressEvents.push(p),
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.mode, 'filesystem-stream');
+    assert.equal(res.writtenBytes, pdfPayload.byteLength);
+    assert.equal(closed, true);
+    assert.ok(writtenChunks.length >= 3, `Expected multi-chunk stream write, got ${writtenChunks.length} chunks`);
+    assert.equal(progressEvents[progressEvents.length - 1].percent, 100);
+
+    // Test user Cancel (AbortError)
+    globalThis.window = {
+      showSaveFilePicker: async () => {
+        const err = new Error('User cancelled');
+        err.name = 'AbortError';
+        throw err;
+      },
+    };
+    const cancelRes = await saveBlobWithProgress(new Blob([pdfPayload], { type: 'application/pdf' }), 'cv-asli.pdf');
+    assert.equal(cancelRes.cancelled, true);
+
+    // Test verified-blob-stream fallback (browsers without showSaveFilePicker)
+    globalThis.window = {};
+    let dispatchedBlobSize = 0;
+    const fbProgress = [];
+    const fbRes = await saveBlobWithProgress(new Blob([pdfPayload], { type: 'application/pdf' }), 'cv-asli.pdf', {
+      delayFn: async () => {},
+      triggerAnchorDownload: async (b) => {
+        dispatchedBlobSize = b.size;
+      },
+      onProgress: (p) => fbProgress.push(p),
+    });
+    assert.equal(fbRes.ok, true);
+    assert.equal(fbRes.mode, 'verified-blob-stream');
+    assert.equal(fbRes.writtenBytes, pdfPayload.byteLength);
+    assert.equal(dispatchedBlobSize, pdfPayload.byteLength);
+    assert.equal(fbProgress[fbProgress.length - 1].percent, 100);
+  } finally {
+    if (origWindow === undefined) delete globalThis.window;
+    else globalThis.window = origWindow;
+    if (origPicker !== undefined) globalThis.showSaveFilePicker = origPicker;
+  }
+});
+
 

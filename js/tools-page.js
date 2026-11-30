@@ -1,4 +1,4 @@
-import { createToolsHubController } from './tools-ui.js?v=109';
+import { createToolsHubController } from './tools-ui.js?v=111';
 import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=85';
 import {
   inferBannerUtilityId,
