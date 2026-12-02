@@ -1038,6 +1038,12 @@
           "name": "ChatGPT Plus 1 Bulan",
           "price": 91000,
           "outOfStock": false
+        },
+        {
+          "id": "chatgpt-8erc",
+          "name": "ChatGPT Go 3 Bulan",
+          "price": 89000,
+          "outOfStock": false
         }
       ]
     },
