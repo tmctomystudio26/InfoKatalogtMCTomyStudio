@@ -52,6 +52,8 @@
       "enabled": true,
       "promptTitle": "Akses Khusus Store",
       "promptDescription": "Masukkan kunci akses khusus dari Admin untuk berpindah dari Manifestudio ke halaman Store.",
+      "contactPromptTitle": "Akses Kontak Resmi",
+      "contactPromptDescription": "Masukkan kunci akses untuk membuka tautan kontak resmi.",
       "utilitiesOrigin": "https://manifestudio.my.id",
       "storeBrandName": "Manifestore",
       "utilitiesBrandName": "Manifestudio"
@@ -69,6 +71,10 @@
       "icon": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6a/Youtube_Music_icon.svg/3840px-Youtube_Music_icon.svg.png?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=thumbnail",
       "title": "YT Music Hub — YT Music Gratis Tanpa Iklan",
       "subtitle": "Didukung YT Music API & API open-source."
+    },
+    "featureAssistant": {
+      "enabled": true,
+      "welcomeMessage": ""
     },
     "items": [
       {
@@ -1013,6 +1019,24 @@
           "id": "gemini-ai-v1",
           "name": "Gemini Plus 6 Bulan",
           "price": 25000,
+          "outOfStock": false
+        }
+      ]
+    },
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT",
+      "category": "pendidikan",
+      "logo": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRtz9CtrogmXsW4r4Jid9tPl0d8MKd-LYsGzkhUEElCdA&s=10",
+      "isBestSeller": false,
+      "outOfStock": false,
+      "tag": "Tersedia",
+      "summary": "",
+      "variants": [
+        {
+          "id": "chatgpt-v1",
+          "name": "ChatGPT Plus 1 Bulan",
+          "price": 91000,
           "outOfStock": false
         }
       ]
