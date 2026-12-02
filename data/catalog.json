@@ -544,6 +544,15 @@
       "usageMode": "once",
       "maxUses": 1,
       "label": "Potongan Rp3.000 (min. Rp15.000)"
+    },
+    {
+      "code": "DESEMBERBAGI",
+      "type": "fixed",
+      "value": 10000,
+      "minSubtotal": 50000,
+      "usageMode": "once",
+      "maxUses": 1,
+      "label": "Potongan Rp10.000 (min. Rp50.000)"
     }
   ],
   "products": [
