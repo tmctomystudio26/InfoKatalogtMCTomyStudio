@@ -4,7 +4,7 @@ import {
   PAY_LATER_SURCHARGE_RATE,
   getDefaultCatalogSnapshot,
   loadCatalogData,
-} from './data.js?v=80';
+} from './data.js?v=112';
 import {
   PENDING_ORDER_STORAGE_KEY,
   addToCart,
@@ -23,14 +23,14 @@ import {
   syncPaymentOptionsWithBrand,
   updateCartQty,
   validateOrderForm,
-} from './store.js?v=91';
-import { initPwaManager } from './pwa.js?v=91';
+} from './store.js?v=112';
+import { initPwaManager } from './pwa.js?v=112';
 import {
   computeBannerHydrationWindow,
   initPerformanceClass,
   resolveBannerTransition,
   scheduleIdleTask,
-} from './perf-guard.js?v=80';
+} from './perf-guard.js?v=112';
 import {
   applyDomainPwaMeta,
   buildStoreUrl,
@@ -38,7 +38,7 @@ import {
   buildUtilitiesUrl,
   resolveDisplayBrand,
   resolveSiteContext,
-} from './domain-router.js?v=83';
+} from './domain-router.js?v=112';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 const CART_STORAGE_KEY = 'manifestudio_cart_v1';
@@ -482,6 +482,7 @@ function renderBanners() {
         (b, idx) => `
         <button
           type="button"
+          role="tab"
           class="banner-dot ${idx === state.activeBannerSlide ? 'is-active' : ''}"
           data-slide-dot="${idx}"
           aria-label="Slide ${idx + 1}: ${escapeHtml(b.heading)}"
@@ -1828,7 +1829,7 @@ async function bootstrap() {
     // Ignore
   }
   const bootMusicLazy = () => {
-    import('./music.js?v=109')
+    import('./music.js?v=112')
       .then((m) => m.initMusicPlayer?.())
       .catch(() => {});
   };

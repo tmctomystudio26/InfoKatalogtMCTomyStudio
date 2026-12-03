@@ -347,7 +347,8 @@ a {
   border: none;
   border-radius: 0;
   box-shadow: none;
-  min-height: 214px;
+  height: 272px;
+  min-height: 272px;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -405,7 +406,8 @@ a {
   border-radius: var(--radius-lg);
   border: 1px solid var(--border);
   background-color: #0b1120;
-  min-height: 214px;
+  height: 272px;
+  min-height: 272px;
   display: flex;
   align-items: center;
   box-shadow: var(--shadow-card);
@@ -571,9 +573,9 @@ a {
   z-index: 4;
   display: inline-flex;
   align-items: center;
-  gap: 0.55rem;
+  gap: 0.45rem;
   max-width: calc(100% - 1.5rem);
-  padding: 0.24rem 0.58rem;
+  padding: 0.06rem 0.52rem;
   border-radius: 999px;
   background-color: rgba(9, 13, 22, 0.58);
   border: 1px solid rgba(248, 250, 252, 0.14);
@@ -585,27 +587,46 @@ a {
   transform: none;
   display: inline-flex;
   align-items: center;
-  gap: 0.28rem;
+  gap: 0;
   padding: 0;
   background: transparent;
   backdrop-filter: none;
-  overflow: hidden;
+  overflow-x: auto;
+  max-width: min(440px, calc(100vw - 8.5rem));
+  scrollbar-width: none;
+}
+
+.banner-dots::-webkit-scrollbar {
+  display: none;
 }
 
 .banner-dot {
-  width: 6px;
-  height: 6px;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
   padding: 0;
   border: none;
   border-radius: 999px;
-  background-color: rgba(248, 250, 252, 0.36);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
+}
+
+.banner-dot::after {
+  content: '';
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background-color: rgba(248, 250, 252, 0.42);
   transition: width 0.25s var(--ease), background-color 0.25s var(--ease);
 }
 
-.banner-dot.is-active {
-  width: 18px;
+.banner-dot.is-active::after {
+  width: 16px;
   background-color: #38bdf8;
 }
 
@@ -4018,7 +4039,8 @@ a {
   }
   .promo-banner-frame,
   .promo-banner-frame.banner-slide {
-    min-height: 192px;
+    height: 268px;
+    min-height: 268px;
   }
   .promo-banner-img {
     object-position: 82% center;
@@ -4029,8 +4051,8 @@ a {
   .promo-banner-content {
     flex-direction: column;
     align-items: flex-start;
-    padding: 1.05rem 2.6rem 2.55rem;
-    gap: 0.6rem;
+    padding: 1.15rem 2.6rem 2.9rem;
+    gap: 0.55rem;
   }
   .promo-banner-copy {
     max-width: 78%;
@@ -4052,14 +4074,19 @@ a {
     right: 0.35rem;
   }
   .banner-controls-bar {
-    gap: 0.4rem;
-    padding: 0.2rem 0.48rem;
+    gap: 0.35rem;
+    padding: 0.12rem 0.45rem;
   }
   .banner-dot {
+    width: 24px;
+    min-width: 24px;
+    height: 24px;
+  }
+  .banner-dot::after {
     width: 5px;
     height: 5px;
   }
-  .banner-dot.is-active {
+  .banner-dot.is-active::after {
     width: 14px;
   }
   .product-grid {
@@ -21314,6 +21341,10 @@ html[data-studio-view='home'] #studio-tool-view {
   gap: 0.8rem;
 }
 
+.studio-directory-toolbar .category-tabs {
+  min-height: 38px;
+}
+
 .studio-search-box {
   max-width: 480px;
 }
@@ -21326,6 +21357,8 @@ html[data-studio-view='home'] #studio-tool-view {
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 1rem;
   width: 100%;
+  min-height: 620px;
+  align-content: start;
 }
 
 .studio-app-tile {
@@ -21858,6 +21891,7 @@ html[data-studio-view='home'] #studio-tool-view {
   z-index: 940;
   display: inline-flex;
   align-items: center;
+  gap: 0.5rem;
 }
 
 .fcs-fab {
@@ -21904,15 +21938,15 @@ html[data-studio-view='home'] #studio-tool-view {
 }
 
 .fcs-fab-close-btn {
-  position: absolute;
-  top: -7px;
-  left: -7px;
+  position: static;
   z-index: 2;
-  width: 22px;
-  height: 22px;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
   padding: 0;
   border-radius: 999px;
-  border: 1.5px solid var(--surface);
+  border: 1.5px solid var(--border-strong);
   background: #1e293b;
   color: #ffffff;
   display: inline-flex;
@@ -21920,13 +21954,13 @@ html[data-studio-view='home'] #studio-tool-view {
   justify-content: center;
   cursor: pointer;
   box-shadow: 0 3px 8px rgba(2, 6, 23, 0.35);
-  transition: transform 0.15s var(--ease), background 0.15s var(--ease);
+  transition: transform 0.15s var(--ease), background-color 0.15s var(--ease);
 }
 
 .fcs-fab-close-btn:hover,
 .fcs-fab-close-btn:focus-visible {
   background: #dc2626;
-  transform: scale(1.1);
+  transform: scale(1.06);
   outline: none;
 }
 
@@ -22308,6 +22342,7 @@ html[data-studio-view='home'] #studio-tool-view {
   .studio-feat-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 0.8rem;
+    min-height: 760px;
   }
 
   .studio-app-tile {

@@ -8,17 +8,21 @@
  *   and zero-leak confidentiality guards.
  */
 
-import {
-  buildFeatureCsCourtesyReply,
-  buildFeatureCsGreetingReply,
-  buildFeatureCsLocalFallback,
-  buildFeatureCsOffTopicReply,
-  buildFeatureCsRestrictedReply,
-  buildFeatureCsSystemPrompt,
-  classifyFeatureCsIntent,
-  sanitizeFeatureCsReply,
-} from './feature-cs-logic.js?v=102';
-import { renderMarkdownSafe } from './manifest-ai-logic.js?v=91';
+let _csLogicMod = null;
+let _aiLogicMod = null;
+
+async function loadCsDeps() {
+  if (_csLogicMod && _aiLogicMod) {
+    return { csLogic: _csLogicMod, aiLogic: _aiLogicMod };
+  }
+  const [csLogic, aiLogic] = await Promise.all([
+    _csLogicMod ? Promise.resolve(_csLogicMod) : import('./feature-cs-logic.js?v=112'),
+    _aiLogicMod ? Promise.resolve(_aiLogicMod) : import('./manifest-ai-logic.js?v=112'),
+  ]);
+  _csLogicMod = csLogic;
+  _aiLogicMod = aiLogic;
+  return { csLogic, aiLogic };
+}
 
 const FCS_FAB_HIDDEN_KEY = 'manifestudio_fcs_fab_hidden_v1';
 
@@ -74,7 +78,11 @@ export function createFeatureCsController({
   function ensureGreetingMessage() {
     if (messages.length > 0) return;
     const cfg = getConfig() || {};
-    const greeting = String(cfg.greeting || '').trim() || buildFeatureCsGreetingReply();
+    const greeting =
+      String(cfg.greeting || '').trim() ||
+      (_csLogicMod?.buildFeatureCsGreetingReply
+        ? _csLogicMod.buildFeatureCsGreetingReply()
+        : 'Halo! Ada yang bisa saya bantu terkait 17 fitur gratis di Manifestudio?');
     messages.push({
       role: 'assistant',
       content: greeting,
@@ -84,7 +92,7 @@ export function createFeatureCsController({
 
   function loadManifestAiEngine() {
     if (!manifestAiModPromise) {
-      manifestAiModPromise = import('./manifest-ai.js?v=91');
+      manifestAiModPromise = import('./manifest-ai.js?v=112');
     }
     return manifestAiModPromise;
   }
@@ -114,13 +122,27 @@ export function createFeatureCsController({
   }
 
   function scrollMessagesToBottom() {
-    const body = rootEl?.querySelector('#fcs-messages');
-    if (body) {
-      body.scrollTop = body.scrollHeight;
+    if (!isOpen) return;
+    requestAnimationFrame(() => {
+      const body = rootEl?.querySelector('#fcs-messages');
+      if (body && isOpen) {
+        body.scrollTop = body.scrollHeight;
+      }
+    });
+  }
+
+  function renderBotHtml(content) {
+    const safeText = _csLogicMod?.sanitizeFeatureCsReply
+      ? _csLogicMod.sanitizeFeatureCsReply(content)
+      : String(content || '');
+    if (_aiLogicMod?.renderMarkdownSafe) {
+      return _aiLogicMod.renderMarkdownSafe(safeText);
     }
+    return `<p>${escapeHtml(safeText).replace(/\n/g, '<br>')}</p>`;
   }
 
   function renderMessages() {
+    if (!isOpen) return;
     const body = rootEl?.querySelector('#fcs-messages');
     if (!body) return;
     ensureGreetingMessage();
@@ -136,7 +158,7 @@ export function createFeatureCsController({
                 isUser
                   ? `<p>${escapeHtml(m.content)}</p>`
                   : m.content
-                    ? renderMarkdownSafe(sanitizeFeatureCsReply(m.content))
+                    ? renderBotHtml(m.content)
                     : '<div class="fcs-typing" aria-label="Mengetik jawaban"><span></span><span></span><span></span></div>'
               }
               ${
@@ -281,6 +303,15 @@ export function createFeatureCsController({
     }
     isOpen = true;
     renderShell();
+    loadCsDeps()
+      .then(() => {
+        if (!isOpen) return;
+        if (messages.length <= 1) {
+          messages = [];
+        }
+        renderMessages();
+      })
+      .catch(() => {});
     requestAnimationFrame(() => {
       rootEl?.querySelector('#fcs-input')?.focus();
     });
@@ -301,34 +332,35 @@ export function createFeatureCsController({
     const prompt = String(rawText || '').trim();
     if (!prompt || isSending) return;
 
+    const { csLogic } = await loadCsDeps();
     ensureGreetingMessage();
     const hasPriorContext = messages.some((m) => m.role === 'user');
     const activeTab = typeof getActiveTab === 'function' ? getActiveTab() : null;
 
     messages.push({ role: 'user', content: prompt });
-    const intent = classifyFeatureCsIntent(prompt, {
+    const intent = csLogic.classifyFeatureCsIntent(prompt, {
       hasContext: hasPriorContext,
       activeTabId: activeTab || '',
     });
 
     // Instant deterministic replies for greetings, courtesies ("Terimakasih"), restricted probes, or clear off-topic
     if (intent === 'greeting') {
-      messages.push({ role: 'assistant', content: buildFeatureCsGreetingReply(), showUniversalCta: false });
+      messages.push({ role: 'assistant', content: csLogic.buildFeatureCsGreetingReply(), showUniversalCta: false });
       renderMessages();
       return;
     }
     if (intent === 'courtesy') {
-      messages.push({ role: 'assistant', content: buildFeatureCsCourtesyReply(prompt), showUniversalCta: false });
+      messages.push({ role: 'assistant', content: csLogic.buildFeatureCsCourtesyReply(prompt), showUniversalCta: false });
       renderMessages();
       return;
     }
     if (intent === 'restricted_leak') {
-      messages.push({ role: 'assistant', content: buildFeatureCsRestrictedReply(), showUniversalCta: false });
+      messages.push({ role: 'assistant', content: csLogic.buildFeatureCsRestrictedReply(), showUniversalCta: false });
       renderMessages();
       return;
     }
     if (intent === 'off_topic') {
-      messages.push({ role: 'assistant', content: buildFeatureCsOffTopicReply(), showUniversalCta: true });
+      messages.push({ role: 'assistant', content: csLogic.buildFeatureCsOffTopicReply(), showUniversalCta: true });
       renderMessages();
       return;
     }
@@ -347,7 +379,7 @@ export function createFeatureCsController({
 
     try {
       const aiMod = await loadManifestAiEngine();
-      const customSystemPrompt = buildFeatureCsSystemPrompt(activeTab || '');
+      const customSystemPrompt = csLogic.buildFeatureCsSystemPrompt(activeTab || '');
 
       const res = await aiMod.sendManifestAiMessage({
         history: csHistory,
@@ -361,15 +393,15 @@ export function createFeatureCsController({
         disableWebResearch: true,
         siteMode: 'utilities',
         localFallbackBuilder: (p) =>
-          buildFeatureCsLocalFallback(p, activeTab || '', { hasContext: hasPriorContext }),
+          csLogic.buildFeatureCsLocalFallback(p, activeTab || '', { hasContext: hasPriorContext }),
         onDelta: (partial) => {
-          messages[botIndex].content = sanitizeFeatureCsReply(partial);
+          messages[botIndex].content = csLogic.sanitizeFeatureCsReply(partial);
           renderMessages();
         },
       });
 
-      const finalSafe = sanitizeFeatureCsReply(
-        res?.content || buildFeatureCsLocalFallback(prompt, activeTab || '', { hasContext: hasPriorContext })
+      const finalSafe = csLogic.sanitizeFeatureCsReply(
+        res?.content || csLogic.buildFeatureCsLocalFallback(prompt, activeTab || '', { hasContext: hasPriorContext })
       );
       messages[botIndex].content = finalSafe;
       messages[botIndex].streaming = false;
@@ -378,8 +410,8 @@ export function createFeatureCsController({
         messages[botIndex].content =
           messages[botIndex].content || 'Permintaan dibatalkan.';
       } else {
-        messages[botIndex].content = sanitizeFeatureCsReply(
-          buildFeatureCsLocalFallback(prompt, activeTab || '', { hasContext: hasPriorContext })
+        messages[botIndex].content = csLogic.sanitizeFeatureCsReply(
+          csLogic.buildFeatureCsLocalFallback(prompt, activeTab || '', { hasContext: hasPriorContext })
         );
       }
       messages[botIndex].streaming = false;

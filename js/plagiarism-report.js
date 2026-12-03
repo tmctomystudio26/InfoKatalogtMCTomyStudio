@@ -17,9 +17,9 @@
  * 4. Structured JSON Audit Report (`generateTurnitinJsonReport`)
  */
 
-import { escapePlagHtml, mapAnnotatedSentencesToPageHighlights } from './plagiarism-logic.js?v=69';
-import { loadPdfLib } from './media-engine.js?v=111';
-import { normalizeTypographyForPdf } from './docx-fidelity.js?v=111';
+import { escapePlagHtml, mapAnnotatedSentencesToPageHighlights } from './plagiarism-logic.js?v=112';
+import { loadPdfLib } from './media-engine.js?v=112';
+import { normalizeTypographyForPdf } from './docx-fidelity.js?v=112';
 
 function sanitizePdfText(str = '') {
   return normalizeTypographyForPdf(String(str || ''))

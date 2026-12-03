@@ -222,7 +222,7 @@ export function buildStudioHeroBanners(
     sub: 'Akses Manifest AI, Drama Pendek, YT Music, Downloader, Shortlink Bypass, Kompresor HD, Cek Plagiarisme, hingga Cek Nomor dalam satu tempat yang cepat dan rapi.',
     ctaLabel: `Jelajahi ${enabledCount} Fitur →`,
     href: '#fitur',
-    image: './assets/banners/banner-manifestai.jpg',
+    image: './assets/banners/banner-manifestai.webp',
     scrim: 'violet',
     isFlagship: true,
   };

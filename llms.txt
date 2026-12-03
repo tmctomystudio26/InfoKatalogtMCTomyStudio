@@ -1,0 +1,31 @@
+# Manifestudio
+
+> Platform web ringan berisi 17 fitur utilitas digital, AI, dan hiburan gratis tanpa login, tanpa iklan, dan menjaga privasi (pemrosesan file berjalan lokal di browser).
+
+## Halaman Utama
+- [Beranda Manifestudio](https://manifestudio.my.id/): Direktori lengkap 17 alat digital, hiburan, dan AI gratis tanpa login.
+
+## AI & Dokumen
+- [Manifest AI](https://manifestudio.my.id/?tab=manifestai): Asisten chat AI multi-model gratis dengan streaming cepat dan riset web real-time.
+- [Cek Plagiarisme](https://manifestudio.my.id/?tab=plagiarism): Pemindai kemiripan dokumen PDF, DOCX, dan gambar scan dengan tampilan halaman asli & laporan PDF.
+- [Baca Novel Terpadu](https://manifestudio.my.id/?tab=novel): Pembaca novel lintas sumber dengan 122+ tema halaman dan mode audiobook.
+
+## Hiburan & Media
+- [YT Music](https://manifestudio.my.id/?tab=music): Pemutar musik bebas iklan dengan pembaruan daftar lagu harian dan audio latar belakang.
+- [Drama Pendek](https://manifestudio.my.id/?tab=dracin): Pemutar drama pendek vertikal HD dengan subtitle Indonesia.
+- [Audio Editor](https://manifestudio.my.id/?tab=audioeditor): Editor audio lokal dengan 10-band EQ, pemisah vokal karaoke, dan ekspor MP3/WAV/FLAC.
+- [Cari Judul Lagu](https://manifestudio.my.id/?tab=songfinder): Deteksi judul lagu dan sumber video dari potongan audio atau video.
+
+## Downloader & File
+- [Social Media Downloader](https://manifestudio.my.id/?tab=downloader): Unduh video MP4, audio MP3, foto, dan story tanpa watermark.
+- [Shortlink Bypass](https://manifestudio.my.id/?tab=shortlink): Lewati tautan shortlink penuh iklan dan periksa keamanan tautan.
+- [Kompresor HD](https://manifestudio.my.id/?tab=compressor): Perkecil ukuran foto dan video secara lokal tanpa menurunkan ketajaman.
+- [Konversi File](https://manifestudio.my.id/?tab=converter): Konversi DOCX, PDF, Excel, foto, video, dan audio langsung di browser.
+
+## Harian & Keamanan
+- [Jadwal Sholat](https://manifestudio.my.id/?tab=prayer): Jadwal waktu sholat dan imsakiyah presisi lokasi seluruh Indonesia.
+- [Prakiraan Cuaca](https://manifestudio.my.id/?tab=weather): Pantau cuaca aktual dan prakiraan 7 hari.
+- [Jam Dunia & Globe 3D](https://manifestudio.my.id/?tab=worldclock): Konversi WIB/WITA/WIT dan waktu internasional interaktif.
+- [Speedtest Internet](https://manifestudio.my.id/?tab=speedtest): Uji kecepatan unduh, unggah, ping, dan jitter melalui Cloudflare Speed Edge.
+- [Cek Nomor & Caller ID](https://manifestudio.my.id/?tab=callerid): Identifikasi operator, wilayah, dan pengecekan anti-spam berbasis hash lokal.
+- [Please Donate](https://manifestudio.my.id/?tab=donate): Halaman dukungan komunitas Manifestudio dan papan donatur.

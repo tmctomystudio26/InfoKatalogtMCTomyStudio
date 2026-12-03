@@ -12,7 +12,7 @@ import {
   evaluateConnectionQuality,
   parseDeviceTelemetry,
   speedToGaugeRatio,
-} from './tools-logic.js';
+} from './tools-logic.js?v=112';
 
 const CF_DOWN_URL = 'https://speed.cloudflare.com/__down';
 const CF_UP_URL = 'https://speed.cloudflare.com/__up';

@@ -19,15 +19,15 @@ import {
   formatReadsCompact,
   formatRelativeUpdate,
   paginateChapterParagraphs,
-} from './novel-logic.js?v=72';
-import { shouldUseNativeDomFullscreen } from './perf-guard.js?v=79';
+} from './novel-logic.js?v=112';
+import { shouldUseNativeDomFullscreen } from './perf-guard.js?v=112';
 import {
   READER_FONTS,
   THEME_CATEGORIES,
   TOTAL_BUILTIN_THEMES,
   buildCustomUploadedTheme,
   buildIllustrationSvgUri,
-} from './novel-themes.js?v=72';
+} from './novel-themes.js?v=112';
 import {
   clearNovelHistory,
   deleteCustomNovelTheme,
@@ -51,9 +51,9 @@ import {
   saveReaderPrefs,
   searchUnifiedNovels,
   toggleNovelBookmark,
-} from './novel-engine.js?v=72';
-import { MANIFEST_AI_VOICE_CATALOG } from './manifest-ai-logic.js?v=72';
-import { createManifestAiVoicePlayer } from './manifest-ai-voice.js?v=72';
+} from './novel-engine.js?v=112';
+import { MANIFEST_AI_VOICE_CATALOG } from './manifest-ai-logic.js?v=112';
+import { createManifestAiVoicePlayer } from './manifest-ai-voice.js?v=112';
 
 const AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 

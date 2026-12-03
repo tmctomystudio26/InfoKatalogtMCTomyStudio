@@ -37,7 +37,7 @@ import {
   shouldPreserveFullscreenOnEpisodeChange,
   toggleFavoriteDramaId,
   upsertWatchHistory,
-} from './dracin-logic.js?v=86';
+} from './dracin-logic.js?v=112';
 import {
   clearDracinFeedCaches,
   fetchAiDramaInsights,
@@ -50,17 +50,17 @@ import {
   prefetchEpisodePlayback,
   resolveEpisodePlayback,
   resolveSansekaiEpisodePlayback,
-} from './dracin.js?v=79';
+} from './dracin.js?v=112';
 import {
   attachClearKeyEme,
   fetchAndDecryptCencMp4,
-} from './dracin-cenc.js?v=79';
+} from './dracin-cenc.js?v=112';
 import {
   computeProgressiveRenderLimit,
   detectLowEndDevice,
   shouldEnableDualVideoPreload,
   shouldUseNativeDomFullscreen,
-} from './perf-guard.js?v=79';
+} from './perf-guard.js?v=112';
 
 const HISTORY_STORAGE_KEY = 'manifestudio_dracin_history_v1';
 const FAVORITES_STORAGE_KEY = 'manifestudio_dracin_favorites_v1';

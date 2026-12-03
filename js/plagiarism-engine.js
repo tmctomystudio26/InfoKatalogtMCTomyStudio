@@ -14,26 +14,26 @@ import {
   parseDocxBuffer,
   parseExcelBuffer,
   extractTextFromPdfBuffer,
-} from './converter.js?v=111';
+} from './converter.js?v=112';
 import {
   extractPdfDetailedWithPdfJs,
   loadPdfLib,
   renderPdfPagesToBlobs,
   renderPdfPagesToPreviewImages,
-} from './media-engine.js?v=111';
+} from './media-engine.js?v=112';
 import {
   buildFaithfulPdfFromRenderedPages,
   parseDocxRichModel,
   renderDocxToFaithfulPages,
-} from './docx-fidelity.js?v=111';
+} from './docx-fidelity.js?v=112';
 import {
   executeModelTarget,
   getCachedModelRegistry,
   loadStoredByokKeys,
   loadStoredLimitMap,
   syncLiveModelRegistry,
-} from './manifest-ai.js?v=67';
-import { planEnsembleExecution } from './manifest-ai-logic.js?v=67';
+} from './manifest-ai.js?v=112';
+import { planEnsembleExecution } from './manifest-ai-logic.js?v=112';
 import {
   PLAGIARISM_STORAGE_KEYS,
   assessExtractedTextQuality,
@@ -49,7 +49,7 @@ import {
   segmentDocumentSentences,
   stripHtmlOrXmlToPlainText,
   stripRtfToPlainText,
-} from './plagiarism-logic.js?v=69';
+} from './plagiarism-logic.js?v=112';
 
 const API_TIMEOUT_MS = 9000;
 const AI_AUDIT_TIMEOUT_MS = 18000;

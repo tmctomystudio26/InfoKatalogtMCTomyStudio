@@ -4,7 +4,7 @@
  * Zero DOM dependencies so all business logic can be unit tested directly.
  */
 
-import { normalizeStoreAccessConfig } from './domain-router.js';
+import { normalizeStoreAccessConfig } from './domain-router.js?v=112';
 
 export function formatRupiah(amount) {
   const safeAmount = Number.isFinite(amount) ? Math.max(0, Math.round(amount)) : 0;

@@ -58,16 +58,26 @@ export function initPwaManager(options = {}) {
 
   if (!root) return;
 
-  // Register Service Worker with relative path for Cloudflare Pages / GitHub Pages safety
-  if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
+  // Register Service Worker once with consistent version (guarded against duplicate <head> registration)
+  if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
+    window.__manifestudioSwRegistered = true;
+    const registerSw = () => {
       navigator.serviceWorker
-        .register('./sw.js?v=95')
-        .then((reg) => reg.update())
+        .register('./sw.js?v=112')
+        .then((reg) => {
+          if (reg && typeof reg.update === 'function') {
+            return reg.update().catch(() => {});
+          }
+        })
         .catch(() => {
           // Silent fallback if SW registration is blocked in private mode
         });
-    });
+    };
+    if (document.readyState === 'complete') {
+      registerSw();
+    } else {
+      window.addEventListener('load', registerSw, { once: true });
+    }
   }
 
   // Online / Offline indicator

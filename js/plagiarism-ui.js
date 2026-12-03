@@ -20,22 +20,22 @@ import {
   escapePlagHtml,
   mapAnnotatedSentencesToPageHighlights,
   segmentDocumentSentences,
-} from './plagiarism-logic.js?v=69';
+} from './plagiarism-logic.js?v=112';
 import {
   clearPlagiarismHistory,
   loadPlagiarismApiConfig,
   loadPlagiarismHistory,
   runIntegratedPlagiarismCheck,
   savePlagiarismApiConfig,
-} from './plagiarism-engine.js?v=111';
+} from './plagiarism-engine.js?v=112';
 import {
   annotateBlockTextSegments,
   generateTurnitinHtmlReport,
   generateTurnitinJsonReport,
   generateTurnitinPdfBlobAsync,
-} from './plagiarism-report.js?v=111';
-import { loadStoredByokKeys } from './manifest-ai.js?v=67';
-import { saveBlobWithProgress } from './download-manager.js?v=111';
+} from './plagiarism-report.js?v=112';
+import { loadStoredByokKeys } from './manifest-ai.js?v=112';
+import { saveBlobWithProgress } from './download-manager.js?v=112';
 
 async function triggerBlobDownload(blob, filename, onProgress) {
   return saveBlobWithProgress(blob, filename, {

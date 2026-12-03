@@ -6,7 +6,7 @@
  * Zero DOM dependencies so all core rules are deterministically unit-testable.
  */
 
-import { VERIFIED_NUNODRAMA_CATALOG } from './dracin-verified-seed.js';
+import { VERIFIED_NUNODRAMA_CATALOG } from './dracin-verified-seed.js?v=112';
 
 export const DRACIN_PLATFORMS = [
   { id: 'all', name: 'Semua Platform', short: 'Semua', accent: '#e11d48', region: 'Global' },

@@ -21,25 +21,26 @@
       rel="stylesheet"
     />
 
-    <link rel="stylesheet" href="./css/tokens.css?v=91" />
-    <link rel="stylesheet" href="./css/styles.css?v=91" />
+    <link rel="stylesheet" href="./css/tokens.min.css?v=112" />
+    <link rel="stylesheet" href="./css/styles.min.css?v=112" />
     <script>
       (function () {
-        var CURRENT_CACHE = 'manifestudio-cache-v91';
+        var CURRENT_CACHE = 'manifestudio-cache-v112';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
               keys.forEach(function (k) {
                 if (k !== CURRENT_CACHE && k !== 'manifestudio-ffmpeg-core-v1') caches.delete(k);
               });
-            });
-          }
-          if ('serviceWorker' in navigator) {
-            navigator.serviceWorker.register('./sw.js?v=91').then(function (reg) {
-              reg.update();
             }).catch(function () {});
           }
-        });
+          if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
+            window.__manifestudioSwRegistered = true;
+            navigator.serviceWorker.register('./sw.js?v=112').then(function (reg) {
+              if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
+            }).catch(function () {});
+          }
+        }, { once: true });
       })();
     </script>
   </head>
@@ -159,6 +160,6 @@
 
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/order.js?v=83"></script>
+    <script type="module" src="./js/order.js?v=112"></script>
   </body>
 </html>

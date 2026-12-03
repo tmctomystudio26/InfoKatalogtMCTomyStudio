@@ -7,7 +7,7 @@
  * 4. Curated Default (Jakarta, Indonesia) + Manual Sub-district / City Search
  */
 
-import { formatDetailedLocationLabel, parseIndonesianAddressHierarchy } from './tools-logic.js';
+import { formatDetailedLocationLabel, parseIndonesianAddressHierarchy } from './tools-logic.js?v=112';
 
 export const LOCATION_HISTORY_STORAGE_KEY = 'manifestudio_last_location_v1';
 

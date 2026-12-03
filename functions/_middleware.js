@@ -129,6 +129,10 @@ export async function onRequest(context) {
     lowerPath.startsWith('/css/') ||
     lowerPath.startsWith('/js/') ||
     lowerPath.startsWith('/data/') ||
+    lowerPath.startsWith('/.well-known/') ||
+    lowerPath === '/robots.txt' ||
+    lowerPath === '/sitemap.xml' ||
+    lowerPath === '/llms.txt' ||
     lowerPath === '/sw.js' ||
     lowerPath === '/admin.html' ||
     lowerPath === '/admin'

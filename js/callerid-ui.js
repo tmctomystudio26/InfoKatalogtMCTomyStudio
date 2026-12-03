@@ -20,8 +20,8 @@ import {
   toggleBlockedNumber,
   upsertCheckHistory,
   upsertCommunityTag,
-} from './phone-logic.js?v=75';
-import { runCollaborativePhoneLookup } from './phone-engine.js?v=75';
+} from './phone-logic.js?v=112';
+import { runCollaborativePhoneLookup } from './phone-engine.js?v=112';
 
 const VAULT_STORAGE_KEY = 'manifestudio_callerid_vault_v1';
 

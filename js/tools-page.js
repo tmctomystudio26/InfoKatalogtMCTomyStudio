@@ -1,17 +1,16 @@
-import { createToolsHubController } from './tools-ui.js?v=111';
-import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=85';
+import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=112';
 import {
   inferBannerUtilityId,
   normalizeBanners,
   normalizeBrandConfig,
   normalizeUtilityConfig,
-} from './store.js?v=102';
+} from './store.js?v=112';
 import {
   computeBannerHydrationWindow,
   initPerformanceClass,
   resolveBannerTransition,
-} from './perf-guard.js?v=85';
-import { initPwaManager } from './pwa.js?v=98';
+} from './perf-guard.js?v=112';
+import { initPwaManager } from './pwa.js?v=112';
 import {
   DOMAIN_CONFIG,
   STORE_VAULT_API,
@@ -19,7 +18,7 @@ import {
   normalizeStoreAccessConfig,
   resolveDisplayBrand,
   resolveSiteContext,
-} from './domain-router.js?v=99';
+} from './domain-router.js?v=112';
 import {
   STUDIO_CATEGORIES,
   STUDIO_FAQ_ITEMS,
@@ -31,8 +30,16 @@ import {
   filterStudioFeatures,
   groupStudioFeaturesByCategory,
   parseStudioRoute,
-} from './studio-home.js?v=102';
-import { createFeatureCsController } from './feature-cs-ui.js?v=102';
+} from './studio-home.js?v=112';
+import { createFeatureCsController } from './feature-cs-ui.js?v=112';
+
+let _toolsUiModPromise = null;
+function loadToolsUiModule() {
+  if (!_toolsUiModPromise) {
+    _toolsUiModPromise = import('./tools-ui.js?v=112');
+  }
+  return _toolsUiModPromise;
+}
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 const VALID_TABS = new Set([
@@ -213,10 +220,12 @@ function applyTheme() {
   toolsHub?.redrawTheme();
 }
 
-function ensureToolsHubInstance() {
+async function ensureToolsHubInstance() {
   if (toolsHub) return toolsHub;
   const root = document.getElementById('tools-hub-root');
   if (!root) return null;
+  const { createToolsHubController } = await loadToolsUiModule();
+  if (toolsHub) return toolsHub;
   toolsHub = createToolsHubController({
     rootEl: root,
     utilitiesConfig: activeUtilities,
@@ -406,12 +415,12 @@ function enterHomeView({ pushState = true, scrollTarget = null } = {}) {
     requestAnimationFrame(() => {
       document.getElementById(scrollTarget)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
-  } else {
+  } else if (pushState || window.scrollY > 0) {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
 }
 
-function enterToolView(tabId, { pushState = true } = {}) {
+async function enterToolView(tabId, { pushState = true } = {}) {
   const safeTab = resolveEnabledTab(tabId);
   const homeView = document.getElementById('studio-home-view');
   const toolView = document.getElementById('studio-tool-view');
@@ -423,9 +432,6 @@ function enterToolView(tabId, { pushState = true } = {}) {
   if (homeView) homeView.hidden = true;
   if (toolView) toolView.hidden = false;
 
-  const hub = ensureToolsHubInstance();
-  hub?.setUtilitiesConfig?.(activeUtilities);
-  hub?.mount(safeTab);
   syncActiveTabChrome(safeTab);
   renderToolSwitcherOptions(safeTab);
   syncHeaderNavState('fitur');
@@ -435,7 +441,14 @@ function enterToolView(tabId, { pushState = true } = {}) {
     window.history.pushState({ view: 'tool', tab: safeTab }, '', nextUrl);
   }
 
-  window.scrollTo({ top: 0, behavior: 'auto' });
+  if (pushState || window.scrollY > 0) {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  const hub = await ensureToolsHubInstance();
+  if (currentViewMode !== 'tool' || currentTab !== safeTab) return;
+  hub?.setUtilitiesConfig?.(activeUtilities);
+  hub?.mount(safeTab);
 }
 
 function activateUtilityAndScroll(tabId) {
@@ -551,6 +564,7 @@ function renderStudioBanners() {
         (b, idx) => `
         <button
           type="button"
+          role="tab"
           class="banner-dot ${idx === activeBannerSlide ? 'is-active' : ''}"
           data-slide-dot="${idx}"
           aria-label="Slide ${idx + 1}: ${escapeHtml(b.heading)}"
@@ -1388,7 +1402,7 @@ function bindStudioSectionEvents() {
       const targetTab = openToolEl.getAttribute('data-studio-open-tool');
       if (targetTab) {
         if (targetTab === 'music') {
-          import('./music.js?v=109')
+          import('./music.js?v=112')
             .then((m) => m.initMusicPlayer?.()?.restoreFab?.())
             .catch(() => {});
         }
@@ -1542,9 +1556,15 @@ async function bootstrap() {
     applyTheme();
   });
 
-  // Keep floating YT Music icon available on Manifestudio (hidden only if user explicitly closed it inside popover)
+  // Defer floating YT Music widget until first user interaction or when opening YT Music tab
+  let musicWidgetBooted = false;
   const bootMusicWidget = () => {
-    import('./music.js?v=109')
+    if (musicWidgetBooted) return;
+    musicWidgetBooted = true;
+    ['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach((evt) => {
+      window.removeEventListener(evt, bootMusicWidget);
+    });
+    import('./music.js?v=112')
       .then((m) => {
         const ctrl = m.initMusicPlayer?.();
         if (currentTab === 'music') {
@@ -1553,10 +1573,12 @@ async function bootstrap() {
       })
       .catch(() => {});
   };
-  if (typeof requestIdleCallback === 'function') {
-    requestIdleCallback(bootMusicWidget, { timeout: 600 });
+  if (currentTab === 'music') {
+    bootMusicWidget();
   } else {
-    setTimeout(bootMusicWidget, 80);
+    ['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach((evt) => {
+      window.addEventListener(evt, bootMusicWidget, { once: true, passive: true });
+    });
   }
 
   try {

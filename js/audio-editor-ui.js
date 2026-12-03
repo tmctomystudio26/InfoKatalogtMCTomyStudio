@@ -35,7 +35,7 @@ import {
   redoEditorHistory,
   undoEditorHistory,
   volumePctToGain,
-} from './audio-editor-logic.js?v=60';
+} from './audio-editor-logic.js?v=112';
 import {
   consultMultiAiAudioEngineer,
   createDemoStudioAudio,
@@ -45,8 +45,8 @@ import {
   getAudioContext,
   lookupOfficialAudioMetadata,
   renderProcessedAudio,
-} from './audio-editor-engine.js?v=60';
-import { formatBytes } from './tools-logic.js?v=60';
+} from './audio-editor-engine.js?v=112';
+import { formatBytes } from './tools-logic.js?v=112';
 
 const DOCK_TOOLS = [
   {

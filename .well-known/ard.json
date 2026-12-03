@@ -1,0 +1,51 @@
+{
+  "version": "1.0",
+  "name": "Manifestudio",
+  "description": "Platform 17 utilitas digital, AI, dan hiburan gratis tanpa login.",
+  "url": "https://manifestudio.my.id",
+  "documentation": "https://manifestudio.my.id/llms.txt",
+  "resources": [
+    {
+      "name": "Beranda Manifestudio",
+      "url": "https://manifestudio.my.id/",
+      "type": "webpage",
+      "description": "Direktori utama 17 utilitas digital, AI, dan hiburan gratis tanpa login."
+    },
+    {
+      "name": "Manifest AI",
+      "url": "https://manifestudio.my.id/?tab=manifestai",
+      "type": "tool",
+      "description": "Asisten chat AI multi-model gratis dengan streaming cepat dan riset web."
+    },
+    {
+      "name": "Cek Plagiarisme",
+      "url": "https://manifestudio.my.id/?tab=plagiarism",
+      "type": "tool",
+      "description": "Pemindai kemiripan dokumen PDF dan DOCX lokal dengan laporan PDF."
+    },
+    {
+      "name": "Konversi File",
+      "url": "https://manifestudio.my.id/?tab=converter",
+      "type": "tool",
+      "description": "Konversi DOCX, PDF, Excel, foto, video, dan audio langsung di browser."
+    },
+    {
+      "name": "YT Music",
+      "url": "https://manifestudio.my.id/?tab=music",
+      "type": "tool",
+      "description": "Pemutar musik gratis bebas iklan dengan daftar lagu harian."
+    },
+    {
+      "name": "Shortlink Bypass",
+      "url": "https://manifestudio.my.id/?tab=shortlink",
+      "type": "tool",
+      "description": "Pembuka tautan shortlink anti-iklan dan pemeriksa keamanan tautan."
+    },
+    {
+      "name": "Speedtest Internet",
+      "url": "https://manifestudio.my.id/?tab=speedtest",
+      "type": "tool",
+      "description": "Uji kecepatan unduh, unggah, ping, dan jitter via Cloudflare Speed Edge."
+    }
+  ]
+}

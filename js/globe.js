@@ -4,13 +4,13 @@
  * smooth spin-to-location animation, day/night terminator, and Indonesia-to-target arc.
  */
 
-import { WORLD_LANDMASSES } from './globe-data.js';
+import { WORLD_LANDMASSES } from './globe-data.js?v=112';
 import {
   WORLD_LOCATIONS,
   findNearestLocationOnGlobe,
   normalizeLongitude,
   projectOrthographic,
-} from './tools-logic.js';
+} from './tools-logic.js?v=112';
 
 export function createInteractiveGlobe(canvas, {
   initialTargetId = 'jp',

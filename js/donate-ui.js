@@ -23,7 +23,7 @@ import {
   getDonorInitials,
   getWibMonthKey,
   normalizeLeaderboardPayload,
-} from './donate-logic.js?v=104';
+} from './donate-logic.js?v=112';
 
 export function createDonateController({ onToast = () => {} } = {}) {
   let mountEl = null;
