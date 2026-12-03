@@ -10,7 +10,7 @@
  * - Exposes a single shared controller (`getMusicController`) synced with Menu Utilitas (`tools.html?tab=music`).
  */
 
-import { shouldAllowAutoMusicTrigger } from './perf-guard.js?v=112';
+import { shouldAllowAutoMusicTrigger } from './perf-guard.js?v=113';
 import {
   MIN_FULL_TRACK_SECONDS,
   MUSIC_LIBRARY_STORAGE_KEY,
@@ -67,7 +67,7 @@ import {
   shouldStopSilentHoldAndPauseNotification,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=112';
+} from './music-logic.js?v=113';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';

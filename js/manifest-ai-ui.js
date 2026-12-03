@@ -24,7 +24,7 @@ import {
   renderMarkdownSafe,
   upsertByokKey,
   upsertChatThread,
-} from './manifest-ai-logic.js?v=112';
+} from './manifest-ai-logic.js?v=113';
 import {
   getCachedModelRegistry,
   isPuterAiReady,
@@ -39,8 +39,8 @@ import {
   signInPuterSdk,
   syncLiveModelRegistry,
   testByokKeyConnection,
-} from './manifest-ai.js?v=112';
-import { createManifestAiVoicePlayer } from './manifest-ai-voice.js?v=112';
+} from './manifest-ai.js?v=113';
+import { createManifestAiVoicePlayer } from './manifest-ai-voice.js?v=113';
 
 const STARTER_PROMPTS = Object.freeze([
   {

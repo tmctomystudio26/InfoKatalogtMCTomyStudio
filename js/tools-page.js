@@ -1,16 +1,16 @@
-import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=112';
+import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=113';
 import {
   inferBannerUtilityId,
   normalizeBanners,
   normalizeBrandConfig,
   normalizeUtilityConfig,
-} from './store.js?v=112';
+} from './store.js?v=113';
 import {
   computeBannerHydrationWindow,
   initPerformanceClass,
   resolveBannerTransition,
-} from './perf-guard.js?v=112';
-import { initPwaManager } from './pwa.js?v=112';
+} from './perf-guard.js?v=113';
+import { initPwaManager } from './pwa.js?v=113';
 import {
   DOMAIN_CONFIG,
   STORE_VAULT_API,
@@ -18,7 +18,7 @@ import {
   normalizeStoreAccessConfig,
   resolveDisplayBrand,
   resolveSiteContext,
-} from './domain-router.js?v=112';
+} from './domain-router.js?v=113';
 import {
   STUDIO_CATEGORIES,
   STUDIO_FAQ_ITEMS,
@@ -30,13 +30,13 @@ import {
   filterStudioFeatures,
   groupStudioFeaturesByCategory,
   parseStudioRoute,
-} from './studio-home.js?v=112';
-import { createFeatureCsController } from './feature-cs-ui.js?v=112';
+} from './studio-home.js?v=113';
+import { createFeatureCsController } from './feature-cs-ui.js?v=113';
 
 let _toolsUiModPromise = null;
 function loadToolsUiModule() {
   if (!_toolsUiModPromise) {
-    _toolsUiModPromise = import('./tools-ui.js?v=112');
+    _toolsUiModPromise = import('./tools-ui.js?v=113');
   }
   return _toolsUiModPromise;
 }
@@ -415,7 +415,7 @@ function enterHomeView({ pushState = true, scrollTarget = null } = {}) {
     requestAnimationFrame(() => {
       document.getElementById(scrollTarget)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
-  } else if (pushState || window.scrollY > 0) {
+  } else if (pushState) {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
 }
@@ -441,7 +441,7 @@ async function enterToolView(tabId, { pushState = true } = {}) {
     window.history.pushState({ view: 'tool', tab: safeTab }, '', nextUrl);
   }
 
-  if (pushState || window.scrollY > 0) {
+  if (pushState) {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
 
@@ -483,60 +483,87 @@ function renderStudioBanners() {
 
   const hydrateWindow = new Set(computeBannerHydrationWindow(activeBannerSlide, slides.length, 1));
 
-  track.innerHTML = slides
-    .map((b, idx) => {
-      const scrimClass =
-        b.scrim && b.scrim !== 'default' ? `scrim-${escapeHtml(b.scrim)}` : '';
-      const hasImage = Boolean(String(b.image || '').trim());
-      const frameExtraClass = !hasImage ? 'banner-slide-gradient' : '';
-      const btnClass = idx === 0 ? 'btn btn-primary btn-sm' : 'btn btn-outline-light btn-sm';
-      const HeadingTag = idx === 0 ? 'h1' : 'h2';
-      const isActive = idx === activeBannerSlide;
-      const shouldHydrate = hydrateWindow.has(idx);
+  const buildSlideHtml = (b, idx) => {
+    const scrimClass =
+      b.scrim && b.scrim !== 'default' ? `scrim-${escapeHtml(b.scrim)}` : '';
+    const hasImage = Boolean(String(b.image || '').trim());
+    const frameExtraClass = !hasImage ? 'banner-slide-gradient' : '';
+    const btnClass = idx === 0 ? 'btn btn-primary btn-sm' : 'btn btn-outline-light btn-sm';
+    const HeadingTag = idx === 0 ? 'h1' : 'h2';
+    const isActive = idx === activeBannerSlide;
+    const shouldHydrate = hydrateWindow.has(idx);
 
-      return `
-        <article
-          class="promo-banner-frame banner-slide ${frameExtraClass} ${isActive ? 'is-active' : ''}"
-          data-slide-index="${idx}"
-          data-banner-id="${escapeHtml(b.id)}"
-          data-banner-href="${escapeHtml(b.href || '#fitur')}"
-          ${b.utilityId ? `data-banner-tool="${escapeHtml(b.utilityId)}"` : ''}
-          aria-hidden="${!isActive}"
-        >
-          ${
-            hasImage
-              ? `<img
-                  ${shouldHydrate ? `src="${escapeHtml(b.image)}"` : ''}
-                  data-banner-src="${escapeHtml(b.image)}"
-                  alt="${escapeHtml(b.heading)}"
-                  class="promo-banner-img"
-                  width="1200"
-                  height="670"
-                  decoding="async"
-                  data-fallback-banner="./assets/banners/banner-manifestai.jpg"
-                  ${idx === 0 ? 'fetchpriority="high"' : 'loading="lazy"'}
-                />`
-              : ''
-          }
-          <div class="promo-banner-scrim ${scrimClass}" aria-hidden="true"></div>
-          <div class="promo-banner-content">
-            <div class="promo-banner-copy">
-              <span class="promo-kicker">${escapeHtml(b.kicker)}</span>
-              <${HeadingTag} class="promo-heading">${escapeHtml(b.heading)}</${HeadingTag}>
-              ${b.sub ? `<p class="promo-sub">${escapeHtml(b.sub)}</p>` : ''}
-            </div>
-            <div class="promo-banner-cta">
-              ${
-                b.utilityId
-                  ? `<button type="button" class="${btnClass}" data-banner-cta-tool="${escapeHtml(b.utilityId)}">${escapeHtml(b.ctaLabel || 'Buka Fitur →')}</button>`
-                  : `<a href="${escapeHtml(b.href || '#fitur')}" class="${btnClass}">${escapeHtml(b.ctaLabel || 'Jelajahi Fitur →')}</a>`
-              }
-            </div>
+    return `
+      <article
+        class="promo-banner-frame banner-slide ${frameExtraClass} ${isActive ? 'is-active' : ''}"
+        data-slide-index="${idx}"
+        data-banner-id="${escapeHtml(b.id)}"
+        data-banner-href="${escapeHtml(b.href || '#fitur')}"
+        ${b.utilityId ? `data-banner-tool="${escapeHtml(b.utilityId)}"` : ''}
+        aria-hidden="${!isActive}"
+      >
+        ${
+          hasImage
+            ? `<img
+                ${shouldHydrate ? `src="${escapeHtml(b.image)}"` : ''}
+                data-banner-src="${escapeHtml(b.image)}"
+                alt="${escapeHtml(b.heading)}"
+                class="promo-banner-img"
+                width="960"
+                height="536"
+                decoding="async"
+                data-fallback-banner="./assets/banners/banner-manifestai.jpg"
+                ${idx === 0 ? 'fetchpriority="high"' : 'loading="lazy"'}
+              />`
+            : ''
+        }
+        <div class="promo-banner-scrim ${scrimClass}" aria-hidden="true"></div>
+        <div class="promo-banner-content">
+          <div class="promo-banner-copy">
+            <span class="promo-kicker">${escapeHtml(b.kicker)}</span>
+            <${HeadingTag} class="promo-heading">${escapeHtml(b.heading)}</${HeadingTag}>
+            ${b.sub ? `<p class="promo-sub">${escapeHtml(b.sub)}</p>` : ''}
           </div>
-        </article>
-      `;
-    })
-    .join('');
+          <div class="promo-banner-cta">
+            ${
+              b.utilityId
+                ? `<button type="button" class="${btnClass}" data-banner-cta-tool="${escapeHtml(b.utilityId)}">${escapeHtml(b.ctaLabel || 'Buka Fitur →')}</button>`
+                : `<a href="${escapeHtml(b.href || '#fitur')}" class="${btnClass}">${escapeHtml(b.ctaLabel || 'Jelajahi Fitur →')}</a>`
+            }
+          </div>
+        </div>
+      </article>
+    `;
+  };
+
+  // Preserve SSR Slide 0 DOM node & its preloaded LCP <img> in-place so Chrome never resets LCP
+  const existingSlide0 = track.querySelector('.banner-slide[data-slide-index="0"]');
+  const firstSlide = slides[0];
+  const existingImg0 = existingSlide0?.querySelector('img.promo-banner-img');
+  const canReuseSlide0 =
+    Boolean(existingSlide0 && firstSlide && existingImg0) &&
+    !firstSlide.utilityId &&
+    String(existingImg0.getAttribute('src') || '') === String(firstSlide.image || '');
+
+  if (canReuseSlide0) {
+    const isActive0 = activeBannerSlide === 0;
+    existingSlide0.classList.toggle('is-active', isActive0);
+    existingSlide0.setAttribute('aria-hidden', String(!isActive0));
+    existingSlide0.setAttribute('data-banner-id', String(firstSlide.id || ''));
+    existingSlide0.setAttribute('data-banner-href', String(firstSlide.href || '#fitur'));
+    const kickerEl = existingSlide0.querySelector('.promo-kicker');
+    if (kickerEl && kickerEl.textContent !== firstSlide.kicker) kickerEl.textContent = firstSlide.kicker;
+    const headingEl = existingSlide0.querySelector('.promo-heading');
+    if (headingEl && headingEl.textContent !== firstSlide.heading) headingEl.textContent = firstSlide.heading;
+    const subEl = existingSlide0.querySelector('.promo-sub');
+    if (subEl && firstSlide.sub && subEl.textContent !== firstSlide.sub) subEl.textContent = firstSlide.sub;
+    track.querySelectorAll('.banner-slide:not([data-slide-index="0"])').forEach((el) => el.remove());
+    if (slides.length > 1) {
+      track.insertAdjacentHTML('beforeend', slides.slice(1).map((b, i) => buildSlideHtml(b, i + 1)).join(''));
+    }
+  } else {
+    track.innerHTML = slides.map((b, idx) => buildSlideHtml(b, idx)).join('');
+  }
 
   track.querySelectorAll('[data-banner-cta-tool]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
@@ -1402,7 +1429,7 @@ function bindStudioSectionEvents() {
       const targetTab = openToolEl.getAttribute('data-studio-open-tool');
       if (targetTab) {
         if (targetTab === 'music') {
-          import('./music.js?v=112')
+          import('./music.js?v=113')
             .then((m) => m.initMusicPlayer?.()?.restoreFab?.())
             .catch(() => {});
         }
@@ -1564,7 +1591,7 @@ async function bootstrap() {
     ['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach((evt) => {
       window.removeEventListener(evt, bootMusicWidget);
     });
-    import('./music.js?v=112')
+    import('./music.js?v=113')
       .then((m) => {
         const ctrl = m.initMusicPlayer?.();
         if (currentTab === 'music') {

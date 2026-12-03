@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('SEO & Agentic Discovery files exist and are valid (robots.txt, sitemap.xml, llms.txt, ard.json)', () => {
+test('SEO & Agentic Discovery files exist and conform to ARD v0.91+ schema', () => {
   const robots = fs.readFileSync(path.join(root, 'robots.txt'), 'utf8');
   assert.match(robots, /User-agent:\s*\*/);
   assert.match(robots, /Allow:\s*\//);
@@ -19,14 +19,13 @@ test('SEO & Agentic Discovery files exist and are valid (robots.txt, sitemap.xml
 
   const ardRaw = fs.readFileSync(path.join(root, '.well-known', 'ard.json'), 'utf8');
   const ard = JSON.parse(ardRaw);
-  assert.equal(ard.name, 'Manifestudio');
-  assert.ok(Array.isArray(ard.resources) && ard.resources.length >= 5);
+  assert.ok(Array.isArray(ard.entries), 'ARD v0.91+ requires a root entries array');
 
   const sitemap = fs.readFileSync(path.join(root, 'sitemap.xml'), 'utf8');
   assert.match(sitemap, /<urlset[\s\S]*https:\/\/manifestudio\.my\.id\//);
 });
 
-test('Cloudflare Pages _headers and _middleware preserve discovery files and security headers', () => {
+test('Cloudflare Pages _headers and _middleware preserve discovery files, immutable cache, canonical rewrite, and security headers', () => {
   const headers = fs.readFileSync(path.join(root, '_headers'), 'utf8');
   assert.match(headers, /Strict-Transport-Security:/);
   assert.match(headers, /Cross-Origin-Opener-Policy:/);
@@ -35,23 +34,58 @@ test('Cloudflare Pages _headers and _middleware preserve discovery files and sec
   assert.match(headers, /\/robots\.txt/);
   assert.match(headers, /\/llms\.txt/);
   assert.match(headers, /\/\.well-known\/ard\.json/);
+  assert.match(headers, /\/css\/\*\.css[\s\S]*max-age=31536000,\s*immutable/);
+  assert.match(headers, /\/js\/\*\.js[\s\S]*max-age=31536000,\s*immutable/);
+  assert.match(headers, /\/assets\/\*[\s\S]*max-age=31536000,\s*immutable/);
 
   const middleware = fs.readFileSync(path.join(root, 'functions', '_middleware.js'), 'utf8');
   assert.ok(middleware.includes("lowerPath === '/robots.txt'"));
   assert.ok(middleware.includes("lowerPath === '/llms.txt'"));
   assert.ok(middleware.includes("lowerPath.startsWith('/.well-known/')"));
+  assert.ok(middleware.includes('withCanonicalForRequest'), 'middleware must rewrite canonical per route/host');
 });
 
-test('tools.html has non-blocking CSS/fonts, ARIA role="tab" dots, WCAG AA light accent, and single guarded SW v112', () => {
-  const html = fs.readFileSync(path.join(root, 'tools.html'), 'utf8');
-  assert.match(html, /rel="ard"\s+href="\/\.well-known\/ard\.json"/);
-  assert.match(html, /rel="preload"\s+href="\.\/css\/styles\.min\.css\?v=112"\s+as="style"/);
-  assert.match(html, /role="tab"\s+class="banner-dot is-active"/);
-  assert.match(html, /--accent:#0e7490/);
-  assert.match(html, /__manifestudioSwRegistered/);
-  assert.match(html, /sw\.js\?v=112/);
+test('tools.html & index.html have non-blocking CSS/fonts, responsive WebP LCP preloads, ARIA dots, WCAG AA contrast, and SW v113', () => {
+  for (const file of ['tools.html', 'index.html']) {
+    const html = fs.readFileSync(path.join(root, file), 'utf8');
+    assert.match(html, /rel="ard"\s+href="\/\.well-known\/ard\.json"/, `${file} must link ard.json`);
+    assert.match(html, /rel="preload"\s+href="\.\/css\/styles\.min\.css\?v=113"\s+as="style"/, `${file} must load styles.min.css?v=113 async`);
+    assert.match(html, /imagesrcset="/, `${file} must preload responsive WebP hero banner`);
+    assert.match(html, /brand-mwj42bno-72\.webp/, `${file} must use 72x72 WebP brand logo`);
+    assert.match(html, /role="tab"\s+class="banner-dot is-active"/, `${file} must have role="tab" banner dots`);
+    assert.match(html, /--accent:#0e7490/, `${file} must enforce WCAG AA light accent`);
+    assert.match(html, /__manifestudioSwRegistered/, `${file} must guard single SW registration`);
+    assert.match(html, /sw\.js\?v=113/, `${file} must register sw.js?v=113`);
+  }
 
   const pwa = fs.readFileSync(path.join(root, 'js', 'pwa.js'), 'utf8');
   assert.ok(!pwa.includes('sw.js?v=95'), 'pwa.js must not register stale sw.js?v=95');
   assert.ok(pwa.includes('__manifestudioSwRegistered'));
+});
+
+test('Catalog product logos are local optimized WebP/SVG assets and restock tiles avoid whole-card opacity dimming', () => {
+  const catalog = JSON.parse(fs.readFileSync(path.join(root, 'data', 'catalog.json'), 'utf8'));
+  assert.equal(catalog.brand.logo, './assets/logos/uploads/brand-mwj42bno-72.webp');
+  for (const product of catalog.products || []) {
+    assert.ok(
+      !String(product.logo || '').startsWith('http'),
+      `Product ${product.id} logo should be locally optimized, got ${product.logo}`
+    );
+    const localPath = path.join(root, String(product.logo).replace(/^\.\//, ''));
+    assert.ok(fs.existsSync(localPath), `Missing local logo asset: ${localPath}`);
+  }
+
+  const css = fs.readFileSync(path.join(root, 'css', 'styles.css'), 'utf8');
+  const restockBlock = css.match(/\.product-tile\.is-restock\s*\{[^}]+\}/)?.[0] || '';
+  assert.ok(!restockBlock.includes('opacity:'), '.product-tile.is-restock must not dim text with whole-card opacity');
+});
+
+test('Slide 0 LCP DOM preservation and deferred music loading are enforced in tools-page.js and app.js', () => {
+  const toolsJs = fs.readFileSync(path.join(root, 'js', 'tools-page.js'), 'utf8');
+  assert.ok(toolsJs.includes('canReuseSlide0'), 'tools-page.js must preserve Slide 0 LCP DOM node');
+  assert.ok(!toolsJs.includes('window.scrollY > 0'), 'tools-page.js must avoid synchronous window.scrollY forced reflow');
+
+  const appJs = fs.readFileSync(path.join(root, 'js', 'app.js'), 'utf8');
+  assert.ok(appJs.includes('canReuseSlide0'), 'app.js must preserve Slide 0 LCP DOM node');
+  assert.ok(!appJs.includes('scheduleIdleTask(bootMusicLazy'), 'app.js must defer music.js until first interaction');
 });

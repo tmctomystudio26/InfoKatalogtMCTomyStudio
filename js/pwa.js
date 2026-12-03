@@ -63,7 +63,7 @@ export function initPwaManager(options = {}) {
     window.__manifestudioSwRegistered = true;
     const registerSw = () => {
       navigator.serviceWorker
-        .register('./sw.js?v=112')
+        .register('./sw.js?v=113')
         .then((reg) => {
           if (reg && typeof reg.update === 'function') {
             return reg.update().catch(() => {});

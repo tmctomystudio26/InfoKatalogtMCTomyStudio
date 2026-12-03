@@ -19,7 +19,7 @@ import {
   parseAiSecurityReply,
   runLocalInstantBypass,
   stripTrackingParams,
-} from './shortlink-logic.js?v=112';
+} from './shortlink-logic.js?v=113';
 
 const EDGE_BYPASS_ENDPOINT = '/api/shortlink-bypass';
 const EDGE_TIMEOUT_MS = 24000;
@@ -28,7 +28,7 @@ const AI_AUDIT_TIMEOUT_MS = 11000;
 let _manifestAiMod = null;
 function loadManifestAiMod() {
   if (_manifestAiMod) return Promise.resolve(_manifestAiMod);
-  return import('./manifest-ai.js?v=112').then((m) => {
+  return import('./manifest-ai.js?v=113').then((m) => {
     _manifestAiMod = m;
     return m;
   });

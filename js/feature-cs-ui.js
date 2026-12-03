@@ -16,8 +16,8 @@ async function loadCsDeps() {
     return { csLogic: _csLogicMod, aiLogic: _aiLogicMod };
   }
   const [csLogic, aiLogic] = await Promise.all([
-    _csLogicMod ? Promise.resolve(_csLogicMod) : import('./feature-cs-logic.js?v=112'),
-    _aiLogicMod ? Promise.resolve(_aiLogicMod) : import('./manifest-ai-logic.js?v=112'),
+    _csLogicMod ? Promise.resolve(_csLogicMod) : import('./feature-cs-logic.js?v=113'),
+    _aiLogicMod ? Promise.resolve(_aiLogicMod) : import('./manifest-ai-logic.js?v=113'),
   ]);
   _csLogicMod = csLogic;
   _aiLogicMod = aiLogic;
@@ -92,7 +92,7 @@ export function createFeatureCsController({
 
   function loadManifestAiEngine() {
     if (!manifestAiModPromise) {
-      manifestAiModPromise = import('./manifest-ai.js?v=112');
+      manifestAiModPromise = import('./manifest-ai.js?v=113');
     }
     return manifestAiModPromise;
   }

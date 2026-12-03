@@ -15,7 +15,7 @@ import {
   computeSha256Hex,
   findOfficialDirectoryMatch,
   parsePhoneNumberInput,
-} from './phone-logic.js?v=112';
+} from './phone-logic.js?v=113';
 
 const ENGINE_TIMEOUT_MS = 5000;
 const CALLSHIELD_BASE = 'https://raw.githubusercontent.com/SysAdminDoc/CallShield/master/data';

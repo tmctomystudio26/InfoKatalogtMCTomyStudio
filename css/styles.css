@@ -755,9 +755,9 @@ a {
 }
 
 [data-theme='light'] .utilities-callout-sub-tag {
-  color: #0284c7;
-  background: rgba(14, 165, 233, 0.1);
-  border-color: rgba(14, 165, 233, 0.24);
+  color: #0e7490;
+  background: rgba(14, 116, 144, 0.1);
+  border-color: rgba(14, 116, 144, 0.26);
 }
 
 .utilities-callout-desc {
@@ -951,6 +951,8 @@ a {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 0.95rem;
+  min-height: 920px;
+  align-content: start;
 }
 
 .product-tile {
@@ -975,7 +977,13 @@ a {
 }
 
 .product-tile.is-restock {
-  opacity: 0.72;
+  border-style: dashed;
+  border-color: var(--border-strong);
+}
+
+.product-tile.is-restock .tile-logo {
+  opacity: 0.65;
+  filter: grayscale(0.35);
 }
 
 .tile-stage {
@@ -1022,12 +1030,12 @@ a {
 .tile-price {
   font-size: 0.8rem;
   font-weight: 700;
-  color: var(--primary-hover);
+  color: #60a5fa;
   padding-top: 0.2rem;
 }
 
 [data-theme='light'] .tile-price {
-  color: var(--primary);
+  color: #1d4ed8;
 }
 
 .tile-kicker {
@@ -1041,7 +1049,11 @@ a {
 }
 
 .tile-kicker.is-warn {
-  color: var(--warning);
+  color: #fbbf24;
+}
+
+[data-theme='light'] .tile-kicker.is-warn {
+  color: #92400e;
 }
 
 .empty-state {

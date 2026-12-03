@@ -10,7 +10,7 @@
  * - Archives: ZIP -> PDF, JSON, CSV, XLSX, HTML, TXT
  */
 
-import { formatBytes } from './tools-logic.js?v=112';
+import { formatBytes } from './tools-logic.js?v=113';
 import {
   captureRealVideoFrameInBrowser,
   extractPdfDetailedWithPdfJs,
@@ -21,7 +21,7 @@ import {
   transcodeAudioWithWebAudioAndLame,
   transcodeWithFfmpeg,
   verifyPlayableMediaBlob,
-} from './media-engine.js?v=112';
+} from './media-engine.js?v=113';
 import {
   buildFaithfulHtmlFromRichModel,
   buildFaithfulPdfFromRenderedPages,
@@ -30,7 +30,7 @@ import {
   parseDocxRichModel,
   renderDocxToFaithfulPages,
   renderHtmlToFaithfulPages,
-} from './docx-fidelity.js?v=112';
+} from './docx-fidelity.js?v=113';
 import {
   buildAuthenticPdfHtml,
   buildMultiSheetHtml,
@@ -42,7 +42,7 @@ import {
   parseMarkdownToRichModel,
   parseRtfToRichModel,
   stitchPageImagesToImageBuffer,
-} from './format-fidelity.js?v=112';
+} from './format-fidelity.js?v=113';
 
 export const CONVERTER_CATEGORIES = [
   {

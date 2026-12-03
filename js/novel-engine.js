@@ -25,14 +25,14 @@ import {
   sanitizeChapterToParagraphs,
   scoreNovelExcerptMatch,
   stripHtmlToPlain,
-} from './novel-logic.js?v=112';
+} from './novel-logic.js?v=113';
 import {
   BUILTIN_NOVEL_THEMES,
   compileThemeFromPrompt,
   fetchOpenApiPaletteTheme,
-} from './novel-themes.js?v=112';
-import { extractTextFromAnyFile } from './plagiarism-engine.js?v=112';
-import { sendManifestAiMessage } from './manifest-ai.js?v=112';
+} from './novel-themes.js?v=113';
+import { extractTextFromAnyFile } from './plagiarism-engine.js?v=113';
+import { sendManifestAiMessage } from './manifest-ai.js?v=113';
 
 export const NOVEL_STORAGE_KEYS = Object.freeze({
   HISTORY: 'manifestudio_novel_history_v1',

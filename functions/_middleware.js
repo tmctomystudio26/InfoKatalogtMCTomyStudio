@@ -87,6 +87,28 @@ function sanitizeCatalogForUtilitiesHost(rawCatalog) {
   };
 }
 
+function withCanonicalForRequest(response, canonicalHref) {
+  if (!response || !canonicalHref || typeof HTMLRewriter !== 'function') {
+    return response;
+  }
+  const ct = String(response.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('text/html')) {
+    return response;
+  }
+  return new HTMLRewriter()
+    .on('link[rel="canonical"]', {
+      element(el) {
+        el.setAttribute('href', canonicalHref);
+      },
+    })
+    .on('meta[property="og:url"]', {
+      element(el) {
+        el.setAttribute('content', canonicalHref);
+      },
+    })
+    .transform(response);
+}
+
 export async function onRequest(context) {
   const { request, env, next } = context;
 
@@ -148,7 +170,12 @@ export async function onRequest(context) {
   if (UTILITIES_HOSTS.has(host)) {
     if (lowerPath === '/' || lowerPath === '/index.html') {
       const targetUrl = new URL(`/tools.html${url.search}`, url.origin);
-      return env.ASSETS.fetch(new Request(targetUrl.toString(), request));
+      const res = await env.ASSETS.fetch(new Request(targetUrl.toString(), request));
+      return withCanonicalForRequest(res, `${UTILITIES_ORIGIN}/`);
+    }
+    if (lowerPath === '/tools' || lowerPath === '/tools.html') {
+      const res = await next();
+      return withCanonicalForRequest(res, `${UTILITIES_ORIGIN}${url.pathname === '/tools.html' ? '/tools.html' : '/tools'}`);
     }
     if (lowerPath === '/manifest.webmanifest') {
       const targetUrl = new URL('/manifest-utilities.webmanifest', url.origin);
@@ -161,6 +188,10 @@ export async function onRequest(context) {
   }
 
   if (STORE_HOSTS.has(host)) {
+    if (lowerPath === '/' || lowerPath === '/index.html') {
+      const res = await next();
+      return withCanonicalForRequest(res, `${url.origin}/`);
+    }
     if (lowerPath === '/manifest.webmanifest') {
       const targetUrl = new URL('/manifest-store.webmanifest', url.origin);
       return env.ASSETS.fetch(new Request(targetUrl.toString(), request));

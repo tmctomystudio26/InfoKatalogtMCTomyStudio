@@ -4,7 +4,7 @@
  * Zero DOM dependencies so all business logic can be unit tested directly.
  */
 
-import { normalizeStoreAccessConfig } from './domain-router.js?v=112';
+import { normalizeStoreAccessConfig } from './domain-router.js?v=113';
 
 export function formatRupiah(amount) {
   const safeAmount = Number.isFinite(amount) ? Math.max(0, Math.round(amount)) : 0;
@@ -541,7 +541,7 @@ export const DEFAULT_BANNERS = [
     sub: 'Netflix, Canva Pro, Spotify & 15+ layanan. Diskon otomatis mulai Rp50rb, voucher, & Bayar Nanti.',
     ctaLabel: 'Lihat Katalog →',
     href: '#katalog',
-    image: './assets/banners/banner-katalog.jpg',
+    image: './assets/banners/banner-katalog.webp',
     scrim: 'default',
     enabled: true,
   },
@@ -685,7 +685,7 @@ export const DEFAULT_BANNERS = [
     sub: 'Ngobrol dengan ensemble AI modern, memori konsisten, failover otomatis, & dukung API Key pribadi.',
     ctaLabel: 'Chat Manifest AI →',
     href: './tools.html?tab=manifestai',
-    image: './assets/banners/banner-manifestai.jpg',
+    image: './assets/banners/banner-manifestai.webp',
     scrim: 'world',
     enabled: true,
   },

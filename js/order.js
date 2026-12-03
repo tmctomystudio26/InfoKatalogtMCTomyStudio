@@ -1,13 +1,13 @@
-import { PENDING_ORDER_STORAGE_KEY, formatRupiah, normalizeBrandConfig } from './store.js?v=112';
-import { loadCatalogData } from './data.js?v=112';
-import { generateReceiptImage } from './receipt.js?v=112';
-import { initPerformanceClass, scheduleIdleTask } from './perf-guard.js?v=112';
+import { PENDING_ORDER_STORAGE_KEY, formatRupiah, normalizeBrandConfig } from './store.js?v=113';
+import { loadCatalogData } from './data.js?v=113';
+import { generateReceiptImage } from './receipt.js?v=113';
+import { initPerformanceClass, scheduleIdleTask } from './perf-guard.js?v=113';
 import {
   applyDomainPwaMeta,
   buildStoreUrl,
   resolveDisplayBrand,
   resolveSiteContext,
-} from './domain-router.js?v=112';
+} from './domain-router.js?v=113';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 
@@ -353,7 +353,7 @@ async function initOrderPage() {
 
   initPerformanceClass();
   scheduleIdleTask(() => {
-    import('./music.js?v=112').then(({ initMusicPlayer }) => initMusicPlayer()).catch(() => {});
+    import('./music.js?v=113').then(({ initMusicPlayer }) => initMusicPlayer()).catch(() => {});
   }, 1800);
 }
 

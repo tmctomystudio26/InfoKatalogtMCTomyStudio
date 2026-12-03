@@ -30,8 +30,8 @@ import {
   processSamplesStemSeparation,
   processSamplesVoiceFx,
   volumePctToGain,
-} from './audio-editor-logic.js?v=112';
-import { transcodeWithFfmpeg } from './media-engine.js?v=112';
+} from './audio-editor-logic.js?v=113';
+import { transcodeWithFfmpeg } from './media-engine.js?v=113';
 
 let sharedAudioCtx = null;
 let lameLoaded = false;

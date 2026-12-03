@@ -3,12 +3,12 @@ import {
   DEFAULT_UTILITY_CONFIG,
   normalizeBanners,
   normalizeUtilityConfig,
-} from './store.js?v=112';
+} from './store.js?v=113';
 
 export const BRAND = {
   name: 'Manifestudio',
   tagline: 'by Tomy',
-  logo: './assets/icons/brand-icon.svg',
+  logo: './assets/logos/uploads/brand-mwj42bno-72.webp',
   footerText: 'Dikelola oleh Manifestudio by Tomy © 2026',
   whatsappNumber: '6285122936027',
   tiktokUrl: 'https://www.tiktok.com/@tmctomystudio',

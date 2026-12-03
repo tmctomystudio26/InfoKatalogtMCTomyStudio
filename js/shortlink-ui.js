@@ -16,8 +16,8 @@ import {
   normalizeAndValidateUrl,
   parseBatchUrls,
   upsertShortlinkHistory,
-} from './shortlink-logic.js?v=112';
-import { executeCollaborativeBypass } from './shortlink.js?v=112';
+} from './shortlink-logic.js?v=113';
+import { executeCollaborativeBypass } from './shortlink.js?v=113';
 
 const QUICK_SAMPLES = [
   {

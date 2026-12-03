@@ -2,7 +2,7 @@ import {
   CATALOG_PREVIEW_STORAGE_KEY,
   getDefaultCatalogSnapshot,
   loadCatalogData,
-} from './data.js?v=112';
+} from './data.js?v=113';
 import {
   DEFAULT_UTILITY_CONFIG,
   MAX_HISTORY_LOGS,
@@ -42,19 +42,19 @@ import {
   upsertProductInCatalog,
   upsertSocialInCatalog,
   upsertUtilityItemInCatalog,
-} from './store.js?v=112';
+} from './store.js?v=113';
 import {
   decryptVault,
   encryptVault,
   verifyGitHubTokenAccess,
-} from './vault.js?v=112';
+} from './vault.js?v=113';
 import {
   DOMAIN_CONFIG,
   STORE_VAULT_API,
   generateRandomStoreAccessKey,
   normalizeOriginUrl,
   normalizeStoreAccessConfig,
-} from './domain-router.js?v=112';
+} from './domain-router.js?v=113';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 const ADMIN_VAULT_STORAGE_KEY = 'manifestudio_admin_vault_v1';

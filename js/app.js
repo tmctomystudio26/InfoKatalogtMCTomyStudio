@@ -4,7 +4,7 @@ import {
   PAY_LATER_SURCHARGE_RATE,
   getDefaultCatalogSnapshot,
   loadCatalogData,
-} from './data.js?v=112';
+} from './data.js?v=113';
 import {
   PENDING_ORDER_STORAGE_KEY,
   addToCart,
@@ -23,14 +23,13 @@ import {
   syncPaymentOptionsWithBrand,
   updateCartQty,
   validateOrderForm,
-} from './store.js?v=112';
-import { initPwaManager } from './pwa.js?v=112';
+} from './store.js?v=113';
+import { initPwaManager } from './pwa.js?v=113';
 import {
   computeBannerHydrationWindow,
   initPerformanceClass,
   resolveBannerTransition,
-  scheduleIdleTask,
-} from './perf-guard.js?v=112';
+} from './perf-guard.js?v=113';
 import {
   applyDomainPwaMeta,
   buildStoreUrl,
@@ -38,7 +37,7 @@ import {
   buildUtilitiesUrl,
   resolveDisplayBrand,
   resolveSiteContext,
-} from './domain-router.js?v=112';
+} from './domain-router.js?v=113';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 const CART_STORAGE_KEY = 'manifestudio_cart_v1';
@@ -399,62 +398,94 @@ function renderBanners() {
 
   const hydrateWindow = new Set(computeBannerHydrationWindow(state.activeBannerSlide, banners.length, 1));
 
-  track.innerHTML = banners
-    .map((b, idx) => {
-      const scrimClass =
-        b.scrim && b.scrim !== 'default' ? `scrim-${escapeHtml(b.scrim)}` : '';
-      const hasImage = Boolean(String(b.image || '').trim());
-      const frameExtraClass = !hasImage
-        ? b.scrim === 'downloader'
-          ? 'banner-slide-downloader'
-          : 'banner-slide-gradient'
-        : '';
-      const isCatalogAnchor = b.href === '#katalog';
-      const btnClass = idx === 0 && isCatalogAnchor ? 'btn btn-primary btn-sm' : 'btn btn-outline-light btn-sm';
-      const HeadingTag = idx === 0 ? 'h1' : 'h2';
-      const isActive = idx === state.activeBannerSlide;
-      const shouldHydrate = hydrateWindow.has(idx);
+  const buildSlideHtml = (b, idx) => {
+    const scrimClass =
+      b.scrim && b.scrim !== 'default' ? `scrim-${escapeHtml(b.scrim)}` : '';
+    const hasImage = Boolean(String(b.image || '').trim());
+    const frameExtraClass = !hasImage
+      ? b.scrim === 'downloader'
+        ? 'banner-slide-downloader'
+        : 'banner-slide-gradient'
+      : '';
+    const isCatalogAnchor = b.href === '#katalog';
+    const btnClass = idx === 0 && isCatalogAnchor ? 'btn btn-primary btn-sm' : 'btn btn-outline-light btn-sm';
+    const HeadingTag = idx === 0 ? 'h1' : 'h2';
+    const isActive = idx === state.activeBannerSlide;
+    const shouldHydrate = hydrateWindow.has(idx);
 
-      return `
-        <article
-          class="promo-banner-frame banner-slide ${frameExtraClass} ${isActive ? 'is-active' : ''}"
-          data-slide-index="${idx}"
-          data-banner-id="${escapeHtml(b.id)}"
-          data-banner-href="${escapeHtml(b.href || '#katalog')}"
-          aria-hidden="${!isActive}"
-        >
-          ${
-            hasImage
-              ? `<img
-                  ${shouldHydrate ? `src="${escapeHtml(b.image)}"` : ''}
-                  data-banner-src="${escapeHtml(b.image)}"
-                  alt="${escapeHtml(b.heading)}"
-                  class="promo-banner-img"
-                  width="1200"
-                  height="670"
-                  decoding="async"
-                  data-fallback-banner="./assets/banners/banner-katalog.jpg"
-                  ${idx === 0 ? 'fetchpriority="high"' : 'loading="lazy"'}
-                />`
-              : ''
-          }
-          <div class="promo-banner-scrim ${scrimClass}" aria-hidden="true"></div>
-          <div class="promo-banner-content">
-            <div class="promo-banner-copy">
-              <span class="promo-kicker">${escapeHtml(b.kicker)}</span>
-              <${HeadingTag} class="promo-heading">${escapeHtml(b.heading)}</${HeadingTag}>
-              ${b.sub ? `<p class="promo-sub">${escapeHtml(b.sub)}</p>` : ''}
-            </div>
-            <div class="promo-banner-cta">
-              <a href="${escapeHtml(b.href || '#katalog')}" class="${btnClass}">
-                ${escapeHtml(b.ctaLabel || 'Selengkapnya')}
-              </a>
-            </div>
+    return `
+      <article
+        class="promo-banner-frame banner-slide ${frameExtraClass} ${isActive ? 'is-active' : ''}"
+        data-slide-index="${idx}"
+        data-banner-id="${escapeHtml(b.id)}"
+        data-banner-href="${escapeHtml(b.href || '#katalog')}"
+        aria-hidden="${!isActive}"
+      >
+        ${
+          hasImage
+            ? `<img
+                ${shouldHydrate ? `src="${escapeHtml(b.image)}"` : ''}
+                data-banner-src="${escapeHtml(b.image)}"
+                alt="${escapeHtml(b.heading)}"
+                class="promo-banner-img"
+                width="960"
+                height="536"
+                decoding="async"
+                data-fallback-banner="./assets/banners/banner-katalog.jpg"
+                ${idx === 0 ? 'fetchpriority="high"' : 'loading="lazy"'}
+              />`
+            : ''
+        }
+        <div class="promo-banner-scrim ${scrimClass}" aria-hidden="true"></div>
+        <div class="promo-banner-content">
+          <div class="promo-banner-copy">
+            <span class="promo-kicker">${escapeHtml(b.kicker)}</span>
+            <${HeadingTag} class="promo-heading">${escapeHtml(b.heading)}</${HeadingTag}>
+            ${b.sub ? `<p class="promo-sub">${escapeHtml(b.sub)}</p>` : ''}
           </div>
-        </article>
-      `;
-    })
-    .join('');
+          <div class="promo-banner-cta">
+            <a href="${escapeHtml(b.href || '#katalog')}" class="${btnClass}">
+              ${escapeHtml(b.ctaLabel || 'Selengkapnya')}
+            </a>
+          </div>
+        </div>
+      </article>
+    `;
+  };
+
+  // Preserve SSR Slide 0 DOM node & preloaded LCP <img> so Chrome never resets LCP
+  const existingSlide0 = track.querySelector('.banner-slide[data-slide-index="0"]');
+  const firstBanner = banners[0];
+  const existingImg0 = existingSlide0?.querySelector('img.promo-banner-img');
+  const canReuseSlide0 =
+    Boolean(existingSlide0 && firstBanner && existingImg0) &&
+    String(existingImg0.getAttribute('src') || '') === String(firstBanner.image || '');
+
+  if (canReuseSlide0) {
+    const isActive0 = state.activeBannerSlide === 0;
+    existingSlide0.classList.toggle('is-active', isActive0);
+    existingSlide0.setAttribute('aria-hidden', String(!isActive0));
+    existingSlide0.setAttribute('data-banner-id', String(firstBanner.id || ''));
+    existingSlide0.setAttribute('data-banner-href', String(firstBanner.href || '#katalog'));
+    const kickerEl = existingSlide0.querySelector('.promo-kicker');
+    if (kickerEl && kickerEl.textContent !== firstBanner.kicker) kickerEl.textContent = firstBanner.kicker;
+    const headingEl = existingSlide0.querySelector('.promo-heading');
+    if (headingEl && headingEl.textContent !== firstBanner.heading) headingEl.textContent = firstBanner.heading;
+    const subEl = existingSlide0.querySelector('.promo-sub');
+    if (subEl && firstBanner.sub && subEl.textContent !== firstBanner.sub) subEl.textContent = firstBanner.sub;
+    const ctaLink = existingSlide0.querySelector('.promo-banner-cta a');
+    if (ctaLink) {
+      ctaLink.setAttribute('href', firstBanner.href || '#katalog');
+      const nextLabel = firstBanner.ctaLabel || 'Selengkapnya';
+      if (ctaLink.textContent.trim() !== nextLabel) ctaLink.textContent = nextLabel;
+    }
+    track.querySelectorAll('.banner-slide:not([data-slide-index="0"])').forEach((el) => el.remove());
+    if (banners.length > 1) {
+      track.insertAdjacentHTML('beforeend', banners.slice(1).map((b, i) => buildSlideHtml(b, i + 1)).join(''));
+    }
+  } else {
+    track.innerHTML = banners.map((b, idx) => buildSlideHtml(b, idx)).join('');
+  }
 
   track.querySelectorAll('a[href="#custom-request"]').forEach((link) => {
     link.addEventListener('click', (e) => {
@@ -1625,7 +1656,9 @@ function renderBrandAndFooter() {
   }
   const logoEl = document.getElementById('header-brand-logo');
   if (logoEl && brand.logo) {
-    logoEl.src = brand.logo;
+    if (logoEl.getAttribute('src') !== brand.logo) {
+      logoEl.src = brand.logo;
+    }
     logoEl.alt = `Logo ${display.name}`;
   }
   const nameEl = document.getElementById('header-brand-name');
@@ -1817,7 +1850,7 @@ async function bootstrap() {
     appDesc: `Akses katalog ${initialDisplay.name} & checkout instan lebih cepat dari layar utama.`,
   });
 
-  // Defer floating YT Music bundle until browser is idle (or immediately if music was playing across pages)
+  // Defer floating YT Music bundle until first user interaction (or immediately if music was playing across pages)
   let wasMusicPlaying = false;
   try {
     const raw = sessionStorage.getItem('manifestudio_music_session_v1');
@@ -1828,15 +1861,26 @@ async function bootstrap() {
   } catch {
     // Ignore
   }
+  let musicBooted = false;
   const bootMusicLazy = () => {
-    import('./music.js?v=112')
+    if (musicBooted) return;
+    musicBooted = true;
+    import('./music.js?v=113')
       .then((m) => m.initMusicPlayer?.())
       .catch(() => {});
   };
   if (wasMusicPlaying) {
     bootMusicLazy();
   } else {
-    scheduleIdleTask(bootMusicLazy, 1800);
+    const onFirstInteract = () => {
+      ['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach((evt) =>
+        window.removeEventListener(evt, onFirstInteract, { capture: true })
+      );
+      bootMusicLazy();
+    };
+    ['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach((evt) =>
+      window.addEventListener(evt, onFirstInteract, { capture: true, passive: true, once: true })
+    );
   }
 
   document.getElementById('exit-preview-btn')?.addEventListener('click', async () => {

@@ -5,7 +5,7 @@
  * optimized for instant sharing via WhatsApp.
  */
 
-import { formatRupiah } from './store.js?v=112';
+import { formatRupiah } from './store.js?v=113';
 
 function wrapLines(ctx, text, maxWidth) {
   const words = String(text || '').split(/\s+/).filter(Boolean);

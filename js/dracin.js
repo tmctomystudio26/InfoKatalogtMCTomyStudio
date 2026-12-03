@@ -50,7 +50,7 @@ import {
   scoreCrossPlatformDramaMatch,
   unwrapHlsJsonPayload,
   unwrapNunoSubtitleUrl,
-} from './dracin-logic.js?v=112';
+} from './dracin-logic.js?v=113';
 
 const API_TIMEOUT_MS = 8500;
 const EPISODE_TIMEOUT_MS = 9000;
