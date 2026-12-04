@@ -1057,6 +1057,42 @@
       ]
     },
     {
+      "id": "meitu",
+      "name": "Meitu",
+      "category": "creative",
+      "logo": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSatigvvrJHA2D-1v6cqRROp_e84AqyDO4LGxXsBdwaGQ&s=10",
+      "isBestSeller": false,
+      "outOfStock": false,
+      "tag": "Tersedia",
+      "summary": "",
+      "variants": [
+        {
+          "id": "meitu-v1",
+          "name": "VIP 7 Hari",
+          "price": 8000,
+          "outOfStock": false
+        },
+        {
+          "id": "meitu-e9op",
+          "name": "VIP 14 Hari",
+          "price": 10000,
+          "outOfStock": false
+        },
+        {
+          "id": "meitu-ereq",
+          "name": "VIP+  7 Hari",
+          "price": 10000,
+          "outOfStock": false
+        },
+        {
+          "id": "meitu-fgep",
+          "name": "VIP+  14 Hari",
+          "price": 15000,
+          "outOfStock": false
+        }
+      ]
+    },
+    {
       "id": "request-custom",
       "name": "Request dan Custom Produk",
       "category": "custom",
