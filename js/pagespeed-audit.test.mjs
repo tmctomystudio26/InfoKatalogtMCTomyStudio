@@ -45,17 +45,17 @@ test('Cloudflare Pages _headers and _middleware preserve discovery files, immuta
   assert.ok(middleware.includes('withCanonicalForRequest'), 'middleware must rewrite canonical per route/host');
 });
 
-test('tools.html & index.html have non-blocking CSS/fonts, responsive WebP LCP preloads, ARIA dots, WCAG AA contrast, single-row category tabs, and SW v115', () => {
+test('tools.html & index.html have non-blocking CSS/fonts, responsive WebP LCP preloads, ARIA dots, WCAG AA contrast, single-row category tabs, and SW v116', () => {
   for (const file of ['tools.html', 'index.html']) {
     const html = fs.readFileSync(path.join(root, file), 'utf8');
     assert.match(html, /rel="ard"\s+href="\/\.well-known\/ard\.json"/, `${file} must link ard.json`);
-    assert.match(html, /rel="preload"\s+href="\.\/css\/styles\.min\.css\?v=115"\s+as="style"/, `${file} must load styles.min.css?v=115 async`);
+    assert.match(html, /rel="preload"\s+href="\.\/css\/styles\.min\.css\?v=116"\s+as="style"/, `${file} must load styles.min.css?v=116 async`);
     assert.match(html, /imagesrcset="/, `${file} must preload responsive WebP hero banner`);
     assert.match(html, /brand-mwj42bno-72\.webp/, `${file} must use 72x72 WebP brand logo`);
     assert.match(html, /role="tab"\s+class="banner-dot is-active"/, `${file} must have role="tab" banner dots`);
     assert.match(html, /--accent:#0e7490/, `${file} must enforce WCAG AA light accent`);
     assert.match(html, /__manifestudioSwRegistered/, `${file} must guard single SW registration`);
-    assert.match(html, /sw\.js\?v=115/, `${file} must register sw.js?v=115`);
+    assert.match(html, /sw\.js\?v=116/, `${file} must register sw.js?v=116`);
     assert.match(html, /\.category-tabs\{[^}]*flex-wrap:nowrap/, `${file} critical CSS must keep category-tabs on a single scrollable row`);
   }
 
@@ -67,12 +67,13 @@ test('tools.html & index.html have non-blocking CSS/fonts, responsive WebP LCP p
   assert.ok(pwa.includes('__manifestudioSwRegistered'));
 });
 
-test('Manifestore legal policy page (kebijakan.html) and footer links cover Terms, Delivery, Refund, Privacy, and Official Identity', () => {
+test('Manifestore legal policy page (kebijakan.html) has zero redirect loop, complete policies, and protects private home address', async () => {
   const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-  assert.match(indexHtml, /href="\.\/kebijakan\.html#syarat-ketentuan"/);
-  assert.match(indexHtml, /href="\.\/kebijakan\.html#kebijakan-privasi"/);
-  assert.match(indexHtml, /href="\.\/kebijakan\.html#kebijakan-refund"/);
-  assert.match(indexHtml, /href="\.\/kebijakan\.html#kontak-resmi"/);
+  assert.match(indexHtml, /href="\.\/kebijakan#syarat-ketentuan"/);
+  assert.match(indexHtml, /href="\.\/kebijakan#kebijakan-privasi"/);
+  assert.match(indexHtml, /href="\.\/kebijakan#kebijakan-refund"/);
+  assert.match(indexHtml, /href="\.\/kebijakan#kontak-resmi"/);
+  assert.ok(!/RT 001|Singaraja|Dayeuhluhur|53266/i.test(indexHtml), 'index.html must not expose private home address');
 
   const policyHtml = fs.readFileSync(path.join(root, 'kebijakan.html'), 'utf8');
   assert.match(policyHtml, /id="syarat-ketentuan"/);
@@ -80,10 +81,35 @@ test('Manifestore legal policy page (kebijakan.html) and footer links cover Term
   assert.match(policyHtml, /id="kebijakan-refund"/);
   assert.match(policyHtml, /id="kebijakan-privasi"/);
   assert.match(policyHtml, /id="kontak-resmi"/);
-  assert.match(policyHtml, /rel="canonical"\s+href="https:\/\/manifestore\.my\.id\/kebijakan\.html"/);
+  assert.match(policyHtml, /rel="canonical"\s+href="https:\/\/manifestore\.my\.id\/kebijakan"/);
+  assert.ok(!/RT 001|Singaraja|Dayeuhluhur|53266|Tomi Nur Diyana/i.test(policyHtml), 'kebijakan.html must not expose private home address or KTP full name');
 
-  const middleware = fs.readFileSync(path.join(root, 'functions', '_middleware.js'), 'utf8');
-  assert.ok(middleware.includes("lowerPath === '/kebijakan' || lowerPath === '/kebijakan.html'"));
+  const { onRequest } = await import(new URL('../functions/_middleware.js', import.meta.url));
+  let assetsFetchCalled = false;
+  const res = await onRequest({
+    request: new Request('https://manifestore.my.id/kebijakan'),
+    env: {
+      ASSETS: {
+        fetch() {
+          assetsFetchCalled = true;
+          return new Response(null, { status: 308, headers: { Location: '/kebijakan' } });
+        },
+      },
+    },
+    next: async () => new Response('<html><head><link rel="canonical" href="https://manifestore.my.id/kebijakan"></head></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    }),
+  });
+  assert.equal(res.status, 200, '/kebijakan on manifestore.my.id must return 200 without redirect loop');
+  assert.equal(assetsFetchCalled, false, '/kebijakan must use next() and never call env.ASSETS.fetch(/kebijakan.html)');
+
+  const utilRedirect = await onRequest({
+    request: new Request('https://manifestudio.my.id/kebijakan'),
+    env: { ASSETS: { fetch: async () => new Response('', { status: 404 }) } },
+    next: async () => new Response('', { status: 200 }),
+  });
+  assert.equal(utilRedirect.status, 302, '/kebijakan on manifestudio.my.id must redirect back to utilities root');
 });
 
 test('Catalog product logos are local optimized WebP/SVG assets and restock tiles avoid whole-card opacity dimming', () => {

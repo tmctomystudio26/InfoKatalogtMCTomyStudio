@@ -193,9 +193,8 @@ export async function onRequest(context) {
       return withCanonicalForRequest(res, `${url.origin}/`);
     }
     if (lowerPath === '/kebijakan' || lowerPath === '/kebijakan.html') {
-      const targetUrl = new URL('/kebijakan.html', url.origin);
-      const res = await env.ASSETS.fetch(new Request(targetUrl.toString(), request));
-      return withCanonicalForRequest(res, `${url.origin}/kebijakan.html`);
+      const res = await next();
+      return withCanonicalForRequest(res, `${url.origin}/kebijakan`);
     }
     if (lowerPath === '/manifest.webmanifest') {
       const targetUrl = new URL('/manifest-store.webmanifest', url.origin);

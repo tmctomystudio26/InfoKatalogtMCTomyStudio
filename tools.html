@@ -108,11 +108,11 @@
     </style>
     <link
       rel="preload"
-      href="./css/styles.min.css?v=115"
+      href="./css/styles.min.css?v=116"
       as="style"
       onload="this.onload=null;this.rel='stylesheet'"
     />
-    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=115" /></noscript>
+    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=116" /></noscript>
 
     <script type="application/ld+json">
       {
@@ -140,7 +140,7 @@
           var hasTab = Boolean((qs.get('tab') || qs.get('tool') || '').trim());
           document.documentElement.setAttribute('data-studio-view', hasTab ? 'tool' : 'home');
         } catch (e) {}
-        var CURRENT_CACHE = 'manifestudio-cache-v115';
+        var CURRENT_CACHE = 'manifestudio-cache-v116';
         if ('caches' in window) {
           caches.keys().then(function (keys) {
             keys.forEach(function (k) {
@@ -151,7 +151,7 @@
         if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
           window.__manifestudioSwRegistered = true;
           window.addEventListener('load', function () {
-            navigator.serviceWorker.register('./sw.js?v=115').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=116').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }, { once: true });
