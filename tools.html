@@ -99,8 +99,8 @@
       .banner-controls-bar{position:absolute;left:50%;bottom:.62rem;transform:translateX(-50%);z-index:4;display:inline-flex;align-items:center;gap:.45rem;max-width:calc(100% - 1.5rem);padding:.06rem .52rem;border-radius:999px;background-color:rgba(9,13,22,.58);border:1px solid rgba(248,250,252,.14)}
       .banner-dots{display:inline-flex;align-items:center;gap:0;overflow-x:auto;max-width:min(440px,calc(100vw - 8.5rem));scrollbar-width:none}.banner-dot{width:24px;min-width:24px;height:24px;padding:0;border:none;border-radius:999px;background:transparent;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0}.banner-dot::after{content:'';display:block;width:6px;height:6px;border-radius:999px;background-color:rgba(248,250,252,.42)}.banner-dot.is-active::after{width:16px;background-color:#38bdf8}.banner-slide-counter{font-size:.69rem;font-weight:700;color:rgba(248,250,252,.88);white-space:nowrap;padding-left:.36rem;border-left:1px solid rgba(248,250,252,.2)}
       .studio-section{padding-top:2rem;padding-bottom:1.25rem;display:grid;gap:1.15rem}.studio-directory-section{padding-top:1.35rem}.section-title{margin:0;font-family:var(--font-display);font-size:clamp(1.25rem,2.4vw,1.65rem);font-weight:800;letter-spacing:-.02em;line-height:1.2}
-      .studio-directory-toolbar{display:grid;gap:.8rem}.studio-search-box{max-width:480px;position:relative;display:flex;align-items:center}.search-icon{position:absolute;left:.85rem;color:var(--ink-muted);pointer-events:none}.search-input{width:100%;height:42px;padding:0 2.4rem 0 2.5rem;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--surface);color:var(--ink);font-size:.9rem}
-      .category-tabs{display:flex;flex-wrap:wrap;gap:.5rem;min-height:42px;padding-bottom:.25rem}.cat-tab{display:inline-flex;align-items:center;justify-content:center;height:38px;padding:0 1rem;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--surface);color:var(--ink-secondary);font-size:.85rem;font-weight:600;white-space:nowrap;flex-shrink:0;cursor:pointer}.cat-tab.is-active{background:var(--primary);border-color:var(--primary);color:var(--primary-ink)}
+      .studio-directory-toolbar{display:grid;gap:.68rem;min-width:0}.studio-directory-toolbar>*{min-width:0}.studio-search-box{max-width:480px;position:relative;display:flex;align-items:center}.search-icon{position:absolute;left:.85rem;color:var(--ink-muted);pointer-events:none}.search-input{width:100%;height:42px;padding:0 2.4rem 0 2.5rem;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--surface);color:var(--ink);font-size:.9rem}
+      .category-tabs{display:flex;flex-wrap:nowrap;align-items:center;gap:.45rem;overflow-x:auto;overflow-y:hidden;max-width:100%;min-width:0;min-height:38px;padding-bottom:.15rem;scrollbar-width:none;-webkit-overflow-scrolling:touch}.category-tabs::-webkit-scrollbar{display:none}.cat-tab{display:inline-flex;align-items:center;justify-content:center;height:36px;padding:0 .88rem;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--surface);color:var(--ink-secondary);font-size:.83rem;font-weight:600;white-space:nowrap;flex-shrink:0;cursor:pointer}.cat-tab.is-active{background:var(--primary);border-color:var(--primary);color:var(--primary-ink)}
       .studio-feat-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1rem;width:100%;min-height:620px;align-content:start}
       .studio-section-eyebrow{display:block;font-size:.78rem;font-weight:600;color:var(--accent);margin-bottom:.2rem}
       @media(max-width:767px){.studio-feat-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:.8rem;min-height:760px}}
@@ -108,11 +108,11 @@
     </style>
     <link
       rel="preload"
-      href="./css/styles.min.css?v=113"
+      href="./css/styles.min.css?v=114"
       as="style"
       onload="this.onload=null;this.rel='stylesheet'"
     />
-    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=113" /></noscript>
+    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=114" /></noscript>
 
     <script type="application/ld+json">
       {
@@ -140,7 +140,7 @@
           var hasTab = Boolean((qs.get('tab') || qs.get('tool') || '').trim());
           document.documentElement.setAttribute('data-studio-view', hasTab ? 'tool' : 'home');
         } catch (e) {}
-        var CURRENT_CACHE = 'manifestudio-cache-v113';
+        var CURRENT_CACHE = 'manifestudio-cache-v114';
         if ('caches' in window) {
           caches.keys().then(function (keys) {
             keys.forEach(function (k) {
@@ -151,7 +151,7 @@
         if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
           window.__manifestudioSwRegistered = true;
           window.addEventListener('load', function () {
-            navigator.serviceWorker.register('./sw.js?v=113').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=114').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }, { once: true });
@@ -472,6 +472,6 @@
     <div id="feature-cs-root" class="fcs-root"></div>
     <div id="store-access-modal-root" class="modal-overlay" hidden></div>
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
-    <script type="module" src="./js/tools-page.js?v=113"></script>
+    <script type="module" src="./js/tools-page.js?v=112"></script>
   </body>
 </html>

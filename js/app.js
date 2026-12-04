@@ -1794,7 +1794,7 @@ function renderBrandAndFooter() {
     }
     const titleStrong = calloutCard.querySelector('.utilities-callout-title, .utilities-callout-title-row strong');
     const resolvedTitle = isStoreSplit
-      ? `${brand.storeAccess?.utilitiesBrandName || 'Manifestudio'} — Utilitas Gratis`
+      ? `${brand.storeAccess?.utilitiesBrandName || 'Manifestudio'}`
       : utilitiesCfg.callout.title || 'Menu Utilitas';
     if (titleStrong) {
       titleStrong.textContent = resolvedTitle;
@@ -1806,7 +1806,7 @@ function renderBrandAndFooter() {
     }
     const subP = calloutCard.querySelector('.utilities-callout-desc, .utilities-callout-copy p');
     const calloutDesc = isStoreSplit
-      ? 'Jadwal Sholat, Drama Pendek, YT Music, Downloader, AI & lainnya — bebas akses tanpa login.'
+      ? 'AI, Drama, Musik, Downloader & alat harian gratis'
       : String(utilitiesCfg.callout.description || '').trim();
     if (subP) {
       if (calloutDesc) {

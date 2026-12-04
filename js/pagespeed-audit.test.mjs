@@ -45,18 +45,22 @@ test('Cloudflare Pages _headers and _middleware preserve discovery files, immuta
   assert.ok(middleware.includes('withCanonicalForRequest'), 'middleware must rewrite canonical per route/host');
 });
 
-test('tools.html & index.html have non-blocking CSS/fonts, responsive WebP LCP preloads, ARIA dots, WCAG AA contrast, and SW v113', () => {
+test('tools.html & index.html have non-blocking CSS/fonts, responsive WebP LCP preloads, ARIA dots, WCAG AA contrast, single-row category tabs, and SW v114', () => {
   for (const file of ['tools.html', 'index.html']) {
     const html = fs.readFileSync(path.join(root, file), 'utf8');
     assert.match(html, /rel="ard"\s+href="\/\.well-known\/ard\.json"/, `${file} must link ard.json`);
-    assert.match(html, /rel="preload"\s+href="\.\/css\/styles\.min\.css\?v=113"\s+as="style"/, `${file} must load styles.min.css?v=113 async`);
+    assert.match(html, /rel="preload"\s+href="\.\/css\/styles\.min\.css\?v=114"\s+as="style"/, `${file} must load styles.min.css?v=114 async`);
     assert.match(html, /imagesrcset="/, `${file} must preload responsive WebP hero banner`);
     assert.match(html, /brand-mwj42bno-72\.webp/, `${file} must use 72x72 WebP brand logo`);
     assert.match(html, /role="tab"\s+class="banner-dot is-active"/, `${file} must have role="tab" banner dots`);
     assert.match(html, /--accent:#0e7490/, `${file} must enforce WCAG AA light accent`);
     assert.match(html, /__manifestudioSwRegistered/, `${file} must guard single SW registration`);
-    assert.match(html, /sw\.js\?v=113/, `${file} must register sw.js?v=113`);
+    assert.match(html, /sw\.js\?v=114/, `${file} must register sw.js?v=114`);
+    assert.match(html, /\.category-tabs\{[^}]*flex-wrap:nowrap/, `${file} critical CSS must keep category-tabs on a single scrollable row`);
   }
+
+  const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  assert.match(indexHtml, /\.utilities-callout-desc\{[^}]*white-space:nowrap/, 'index.html callout description must stay compact single-line');
 
   const pwa = fs.readFileSync(path.join(root, 'js', 'pwa.js'), 'utf8');
   assert.ok(!pwa.includes('sw.js?v=95'), 'pwa.js must not register stale sw.js?v=95');
