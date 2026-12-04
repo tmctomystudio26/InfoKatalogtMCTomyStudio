@@ -181,7 +181,7 @@ export async function onRequest(context) {
       const targetUrl = new URL('/manifest-utilities.webmanifest', url.origin);
       return env.ASSETS.fetch(new Request(targetUrl.toString(), request));
     }
-    if (lowerPath === '/order.html' || lowerPath === '/order') {
+    if (lowerPath === '/order.html' || lowerPath === '/order' || lowerPath === '/kebijakan.html' || lowerPath === '/kebijakan') {
       return Response.redirect(`${UTILITIES_ORIGIN}/`, 302);
     }
     return next();
@@ -191,6 +191,11 @@ export async function onRequest(context) {
     if (lowerPath === '/' || lowerPath === '/index.html') {
       const res = await next();
       return withCanonicalForRequest(res, `${url.origin}/`);
+    }
+    if (lowerPath === '/kebijakan' || lowerPath === '/kebijakan.html') {
+      const targetUrl = new URL('/kebijakan.html', url.origin);
+      const res = await env.ASSETS.fetch(new Request(targetUrl.toString(), request));
+      return withCanonicalForRequest(res, `${url.origin}/kebijakan.html`);
     }
     if (lowerPath === '/manifest.webmanifest') {
       const targetUrl = new URL('/manifest-store.webmanifest', url.origin);

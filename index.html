@@ -136,11 +136,11 @@
     </style>
     <link
       rel="preload"
-      href="./css/styles.min.css?v=114"
+      href="./css/styles.min.css?v=115"
       as="style"
       onload="this.onload=null;this.rel='stylesheet'"
     />
-    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=114" /></noscript>
+    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=115" /></noscript>
 
     <script>
       (function () {
@@ -152,7 +152,7 @@
             document.documentElement.setAttribute('data-theme', 'light');
           }
         } catch (e) {}
-        var CURRENT_CACHE = 'manifestudio-cache-v114';
+        var CURRENT_CACHE = 'manifestudio-cache-v115';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -163,7 +163,7 @@
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=114').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=115').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }
@@ -436,6 +436,19 @@
           </button>
         </div>
       </div>
+
+      <div class="container footer-legal-bar">
+        <nav class="footer-legal-links" aria-label="Informasi legal dan kebijakan Manifestore">
+          <a href="./kebijakan.html#syarat-ketentuan" class="footer-legal-link">Syarat &amp; Ketentuan</a>
+          <a href="./kebijakan.html#kebijakan-privasi" class="footer-legal-link">Kebijakan Privasi</a>
+          <a href="./kebijakan.html#kebijakan-refund" class="footer-legal-link">Kebijakan Garansi &amp; Refund</a>
+          <a href="./kebijakan.html#pengiriman-digital" class="footer-legal-link">Pengiriman Digital</a>
+          <a href="./kebijakan.html#kontak-resmi" class="footer-legal-link">Kontak &amp; Identitas Usaha</a>
+        </nav>
+        <p class="footer-merchant-meta">
+          Manifestore · RT 001 RW 008, Dusun Singaraja, Desa Datar, Dayeuhluhur, Cilacap, Jawa Tengah 53266 · Layanan CS: 08.00–22.00 WIB
+        </p>
+      </div>
     </footer>
 
     <!-- Mobile Sticky Cart Bar -->
@@ -454,6 +467,6 @@
     <div id="cart-drawer-root" class="drawer-root" hidden></div>
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/app.js?v=114"></script>
+    <script type="module" src="./js/app.js?v=115"></script>
   </body>
 </html>

@@ -45,17 +45,17 @@ test('Cloudflare Pages _headers and _middleware preserve discovery files, immuta
   assert.ok(middleware.includes('withCanonicalForRequest'), 'middleware must rewrite canonical per route/host');
 });
 
-test('tools.html & index.html have non-blocking CSS/fonts, responsive WebP LCP preloads, ARIA dots, WCAG AA contrast, single-row category tabs, and SW v114', () => {
+test('tools.html & index.html have non-blocking CSS/fonts, responsive WebP LCP preloads, ARIA dots, WCAG AA contrast, single-row category tabs, and SW v115', () => {
   for (const file of ['tools.html', 'index.html']) {
     const html = fs.readFileSync(path.join(root, file), 'utf8');
     assert.match(html, /rel="ard"\s+href="\/\.well-known\/ard\.json"/, `${file} must link ard.json`);
-    assert.match(html, /rel="preload"\s+href="\.\/css\/styles\.min\.css\?v=114"\s+as="style"/, `${file} must load styles.min.css?v=114 async`);
+    assert.match(html, /rel="preload"\s+href="\.\/css\/styles\.min\.css\?v=115"\s+as="style"/, `${file} must load styles.min.css?v=115 async`);
     assert.match(html, /imagesrcset="/, `${file} must preload responsive WebP hero banner`);
     assert.match(html, /brand-mwj42bno-72\.webp/, `${file} must use 72x72 WebP brand logo`);
     assert.match(html, /role="tab"\s+class="banner-dot is-active"/, `${file} must have role="tab" banner dots`);
     assert.match(html, /--accent:#0e7490/, `${file} must enforce WCAG AA light accent`);
     assert.match(html, /__manifestudioSwRegistered/, `${file} must guard single SW registration`);
-    assert.match(html, /sw\.js\?v=114/, `${file} must register sw.js?v=114`);
+    assert.match(html, /sw\.js\?v=115/, `${file} must register sw.js?v=115`);
     assert.match(html, /\.category-tabs\{[^}]*flex-wrap:nowrap/, `${file} critical CSS must keep category-tabs on a single scrollable row`);
   }
 
@@ -65,6 +65,25 @@ test('tools.html & index.html have non-blocking CSS/fonts, responsive WebP LCP p
   const pwa = fs.readFileSync(path.join(root, 'js', 'pwa.js'), 'utf8');
   assert.ok(!pwa.includes('sw.js?v=95'), 'pwa.js must not register stale sw.js?v=95');
   assert.ok(pwa.includes('__manifestudioSwRegistered'));
+});
+
+test('Manifestore legal policy page (kebijakan.html) and footer links cover Terms, Delivery, Refund, Privacy, and Official Identity', () => {
+  const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  assert.match(indexHtml, /href="\.\/kebijakan\.html#syarat-ketentuan"/);
+  assert.match(indexHtml, /href="\.\/kebijakan\.html#kebijakan-privasi"/);
+  assert.match(indexHtml, /href="\.\/kebijakan\.html#kebijakan-refund"/);
+  assert.match(indexHtml, /href="\.\/kebijakan\.html#kontak-resmi"/);
+
+  const policyHtml = fs.readFileSync(path.join(root, 'kebijakan.html'), 'utf8');
+  assert.match(policyHtml, /id="syarat-ketentuan"/);
+  assert.match(policyHtml, /id="pengiriman-digital"/);
+  assert.match(policyHtml, /id="kebijakan-refund"/);
+  assert.match(policyHtml, /id="kebijakan-privasi"/);
+  assert.match(policyHtml, /id="kontak-resmi"/);
+  assert.match(policyHtml, /rel="canonical"\s+href="https:\/\/manifestore\.my\.id\/kebijakan\.html"/);
+
+  const middleware = fs.readFileSync(path.join(root, 'functions', '_middleware.js'), 'utf8');
+  assert.ok(middleware.includes("lowerPath === '/kebijakan' || lowerPath === '/kebijakan.html'"));
 });
 
 test('Catalog product logos are local optimized WebP/SVG assets and restock tiles avoid whole-card opacity dimming', () => {
