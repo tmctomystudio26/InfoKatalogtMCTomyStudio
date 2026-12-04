@@ -531,10 +531,10 @@
       "code": "RESELLER",
       "type": "fixed",
       "value": 2000,
-      "minSubtotal": 11000,
+      "minSubtotal": 12000,
       "usageMode": "unlimited",
       "maxUses": 0,
-      "label": "Potongan Rp2.000 (min. Rp11.000)"
+      "label": "Potongan Rp2.000 (min. Rp12.000)"
     }
   ],
   "products": [
