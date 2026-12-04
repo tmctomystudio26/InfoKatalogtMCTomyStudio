@@ -528,31 +528,13 @@
   ],
   "vouchers": [
     {
-      "code": "RESELLERNOVEMBER",
+      "code": "RESELLER",
       "type": "fixed",
       "value": 2000,
-      "minSubtotal": 12000,
+      "minSubtotal": 11000,
       "usageMode": "unlimited",
       "maxUses": 0,
-      "label": "Potongan Rp2.000 (min. Rp12.000)"
-    },
-    {
-      "code": "TOMYLOVEBILLA",
-      "type": "fixed",
-      "value": 3000,
-      "minSubtotal": 15000,
-      "usageMode": "once",
-      "maxUses": 1,
-      "label": "Potongan Rp3.000 (min. Rp15.000)"
-    },
-    {
-      "code": "DESEMBERBAGI",
-      "type": "fixed",
-      "value": 10000,
-      "minSubtotal": 50000,
-      "usageMode": "once",
-      "maxUses": 1,
-      "label": "Potongan Rp10.000 (min. Rp50.000)"
+      "label": "Potongan Rp2.000 (min. Rp11.000)"
     }
   ],
   "products": [
