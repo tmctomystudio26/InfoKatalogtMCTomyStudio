@@ -291,7 +291,7 @@ export function buildSubmitButtonSpinnerMarkup(label = 'Mengirim ke WhatsApp Adm
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
-  return `<span class="btn-spinner" aria-hidden="true"></span><span>${safeLabel}</span>`;
+  return `<svg class="btn-spinner" width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle class="btn-spinner-track" cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.8"/><circle class="btn-spinner-arc" cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/></svg><span>${safeLabel}</span>`;
 }
 
 export async function submitStorefrontOrder(payload) {

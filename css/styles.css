@@ -25413,30 +25413,52 @@ body.has-sticky-proof-bar .music-widget-root:not(.is-custom-pos) {
   }
 }
 
-/* Button Inline Spinner Ring (v122) */
-.btn.is-loading {
+/* Button Inline Spinner Ring (v123) */
+@keyframes manifestArcDash {
+  0% {
+    stroke-dasharray: 8 56.5;
+    stroke-dashoffset: 0;
+  }
+  50% {
+    stroke-dasharray: 38 56.5;
+    stroke-dashoffset: -15;
+  }
+  100% {
+    stroke-dasharray: 8 56.5;
+    stroke-dashoffset: -56.5;
+  }
+}
+
+.btn.is-loading,
+.btn.is-loading:disabled {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.55rem;
+  gap: 0.6rem;
   cursor: wait;
+  opacity: 0.94;
 }
 
 .btn-spinner {
-  width: 17px;
-  height: 17px;
-  border-radius: 50%;
-  border: 2.3px solid rgba(255, 255, 255, 0.32);
-  border-top-color: currentColor;
+  width: 19px;
+  height: 19px;
   flex-shrink: 0;
   display: inline-block;
-  animation: spinIcon 0.72s linear infinite;
+  transform-origin: 50% 50%;
+  animation: manifestSpin 0.85s linear infinite !important;
 }
 
-.btn-secondary .btn-spinner {
-  border-color: rgba(148, 163, 184, 0.32);
-  border-top-color: currentColor;
+.btn-spinner-track {
+  opacity: 0.24;
 }
+
+.btn-spinner-arc {
+  stroke-dasharray: 34 56.5;
+  stroke-dashoffset: 0;
+  transform-origin: 50% 50%;
+  animation: manifestArcDash 1.25s ease-in-out infinite !important;
+}
+
 
 
 
