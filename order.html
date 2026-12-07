@@ -24,11 +24,11 @@
       rel="stylesheet"
     />
 
-    <link rel="stylesheet" href="./css/tokens.min.css?v=120" />
-    <link rel="stylesheet" href="./css/styles.min.css?v=120" />
+    <link rel="stylesheet" href="./css/tokens.min.css?v=121" />
+    <link rel="stylesheet" href="./css/styles.min.css?v=121" />
     <script>
       (function () {
-        var CURRENT_CACHE = 'manifestudio-cache-v120';
+        var CURRENT_CACHE = 'manifestudio-cache-v121';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -39,7 +39,7 @@
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=120').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=121').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }
@@ -127,6 +127,10 @@
               </p>
             </div>
           </div>
+
+          <!-- Real-Time Delivery Progress Bar & Step Checklist -->
+          <div id="delivery-progress-card" class="delivery-progress-box" hidden></div>
+
           <p class="delivery-customer-note" id="delivery-customer-note" hidden></p>
 
           <!-- ONLY shown when bot delivery to Admin explicitly FAILED -->
@@ -403,6 +407,15 @@
             >
               Kirim Bukti &amp; Konfirmasi ke Admin
             </button>
+
+            <!-- Inline Real-Time Delivery Progress right below the submit button -->
+            <div
+              id="inline-delivery-progress"
+              class="delivery-progress-box"
+              role="status"
+              aria-live="polite"
+              hidden
+            ></div>
           </div>
         </section>
 
@@ -470,6 +483,6 @@
 
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/order.js?v=120"></script>
+    <script type="module" src="./js/order.js?v=121"></script>
   </body>
 </html>

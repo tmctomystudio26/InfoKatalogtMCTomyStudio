@@ -81,16 +81,340 @@ export async function createPaymentSession({ method, orderCode, amount, provider
   }, 18000);
 }
 
-export async function submitStorefrontOrder(payload) {
-  const base = resolvePaymentApiBase();
-  return fetchJsonWithTimeout(`${base}/api/storefront/orders/submit`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
+export function createInitialDeliverySteps({ isPayLater = false, customerPhone = '' } = {}) {
+  const cleanPhone = String(customerPhone || '').replace(/[^\d]/g, '');
+  const phoneLabel = cleanPhone ? ` (+${cleanPhone})` : '';
+  if (isPayLater) {
+    return [
+      {
+        id: 'upload',
+        label: 'Mengunggah Data Pesanan & Struk ke Server Bot',
+        status: 'active',
+        detail: 'Menyiapkan pengiriman data pesanan Bayar Nanti...',
+      },
+      {
+        id: 'admin_primary',
+        label: 'Mengirim Pesanan & Gambar Struk ke WhatsApp Admin',
+        status: 'pending',
+        detail: 'Menunggu proses unggah ke server selesai...',
+      },
+      {
+        id: 'customer_copy',
+        label: `Mengirim Salinan Struk ke WhatsApp Kamu${phoneLabel}`,
+        status: 'pending',
+        detail: 'Menunggu konfirmasi terkirim ke WhatsApp Admin...',
+      },
+    ];
+  }
+
+  return [
+    {
+      id: 'upload',
+      label: 'Mengunggah Screenshot Bukti Bayar & Data Pesanan',
+      status: 'active',
+      detail: 'Menyiapkan unggahan foto bukti pembayaran (0%)...',
     },
-    body: JSON.stringify(payload),
-  }, 30000);
+    {
+      id: 'admin_primary',
+      label: 'Mengirim Rincian Pesanan & Screenshot Bukti ke WhatsApp Admin',
+      status: 'pending',
+      detail: 'Menunggu proses unggah ke server selesai...',
+    },
+    {
+      id: 'admin_receipt',
+      label: 'Meneruskan Gambar Struk Digital ke WhatsApp Admin',
+      status: 'pending',
+      detail: 'Menunggu bukti pembayaran utama diterima Admin...',
+    },
+    {
+      id: 'customer_copy',
+      label: `Mengirim Salinan Struk & Status ke WhatsApp Kamu${phoneLabel}`,
+      status: 'pending',
+      detail: 'Menunggu pengiriman ke WhatsApp Admin selesai...',
+    },
+  ];
+}
+
+export function applyDeliveryUploadProgress(steps, { loaded = 0, total = 0, percent = 0 } = {}) {
+  const safePct = Math.max(0, Math.min(100, Math.round(percent)));
+  const kbLoaded = loaded > 0 ? Math.max(1, Math.round(loaded / 1024)) : 0;
+  const kbTotal = total > 0 ? Math.max(kbLoaded, Math.round(total / 1024)) : 0;
+  const sizeHint = kbTotal > 0 ? ` (${kbLoaded}/${kbTotal} KB)` : '';
+
+  return (Array.isArray(steps) ? steps : []).map((item) => {
+    if (item.id !== 'upload') return { ...item };
+    if (item.status === 'done' || item.status === 'failed') return { ...item };
+    return {
+      ...item,
+      status: 'active',
+      uploadPercent: safePct,
+      detail:
+        safePct >= 100
+          ? `Unggahan selesai${sizeHint}. Menunggu verifikasi server bot...`
+          : `Mengunggah ke server bot: ${safePct}%${sizeHint}...`,
+    };
+  });
+}
+
+export function applyDeliveryServerEvent(steps, event = {}) {
+  const stepKey = String(event.step || '').trim();
+  const status = String(event.status || '').trim();
+  const detail = String(event.detail || '').trim();
+  if (!stepKey || !status) return Array.isArray(steps) ? steps.map((s) => ({ ...s })) : [];
+
+  return (Array.isArray(steps) ? steps : []).map((item) => {
+    // Server 'validate' step maps to client 'upload' milestone completing
+    if (stepKey === 'validate' && item.id === 'upload') {
+      return {
+        ...item,
+        status: status === 'failed' ? 'failed' : 'done',
+        uploadPercent: 100,
+        detail: detail || item.detail,
+      };
+    }
+    if (item.id === stepKey) {
+      return {
+        ...item,
+        status,
+        detail: detail || item.detail,
+      };
+    }
+    return { ...item };
+  });
+}
+
+export function reconcileDeliveryFinalResult(steps, result = {}) {
+  const serverSteps = Array.isArray(result?.deliverySteps) ? result.deliverySteps : [];
+  let next = Array.isArray(steps) ? steps.map((s) => ({ ...s })) : [];
+
+  for (const s of serverSteps) {
+    next = applyDeliveryServerEvent(next, s);
+  }
+
+  const adminOk = Boolean(result?.adminDelivered);
+  const receiptOk = Boolean(result?.adminReceiptDelivered ?? adminOk);
+  const custOk = Boolean(result?.customerDelivered);
+
+  return next.map((item) => {
+    if (item.id === 'upload') {
+      return {
+        ...item,
+        status: result?.ok === false && item.status !== 'done' ? 'failed' : 'done',
+        uploadPercent: 100,
+      };
+    }
+    if (item.id === 'admin_primary') {
+      if (adminOk) {
+        return {
+          ...item,
+          status: 'done',
+          detail:
+            item.status === 'done' && item.detail
+              ? item.detail
+              : 'Rincian pesanan & bukti pembayaran berhasil diterima WhatsApp Admin.',
+        };
+      }
+      return {
+        ...item,
+        status: 'failed',
+        detail:
+          result?.adminError ||
+          result?.error ||
+          (item.status === 'failed' ? item.detail : 'Gagal mengirim ke WhatsApp Admin.'),
+      };
+    }
+    if (item.id === 'admin_receipt') {
+      if (!adminOk) {
+        return {
+          ...item,
+          status: 'skipped',
+          detail: 'Dilewati karena pengiriman utama ke WhatsApp Admin gagal.',
+        };
+      }
+      return {
+        ...item,
+        status: receiptOk ? 'done' : 'warning',
+        detail:
+          item.status === 'done' || item.status === 'warning'
+            ? item.detail
+            : receiptOk
+              ? 'Gambar struk digital berhasil diteruskan ke WhatsApp Admin.'
+              : 'Bukti utama sudah masuk ke Admin (lampiran struk sekunder tertunda).',
+      };
+    }
+    if (item.id === 'customer_copy') {
+      if (!adminOk) {
+        return {
+          ...item,
+          status: 'skipped',
+          detail: 'Menunggu pesanan berhasil terkirim ke WhatsApp Admin terlebih dahulu.',
+        };
+      }
+      return {
+        ...item,
+        status: custOk ? 'done' : 'warning',
+        detail:
+          item.status === 'done' || item.status === 'warning'
+            ? item.detail
+            : custOk
+              ? 'Salinan struk & status pesanan terkirim ke WhatsApp kamu.'
+              : result?.customerError || 'Pesanan sudah masuk ke Admin (salinan ke nomor kamu tertunda).',
+      };
+    }
+    return item;
+  });
+}
+
+export function computeDeliveryProgressPercent(steps = []) {
+  if (!Array.isArray(steps) || steps.length === 0) return 0;
+  const weightPerStep = 100 / steps.length;
+  let total = 0;
+
+  for (const s of steps) {
+    if (s.status === 'done' || s.status === 'warning') {
+      total += weightPerStep;
+    } else if (s.status === 'active') {
+      if (s.id === 'upload' && typeof s.uploadPercent === 'number') {
+        total += weightPerStep * Math.min(0.95, Math.max(0.08, s.uploadPercent / 100));
+      } else {
+        total += weightPerStep * 0.45;
+      }
+    }
+  }
+  return Math.max(4, Math.min(100, Math.round(total)));
+}
+
+export function submitStorefrontOrder(payload, { onUploadProgress, onProgress } = {}) {
+  const base = resolvePaymentApiBase();
+  const url = `${base}/api/storefront/orders/submit?stream=1`;
+  const bodyStr = JSON.stringify(payload);
+
+  if (typeof XMLHttpRequest === 'undefined') {
+    return fetchJsonWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/x-ndjson, application/json',
+        },
+        body: bodyStr,
+      },
+      35000
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    xhr.setRequestHeader('Accept', 'application/x-ndjson, application/json');
+    xhr.timeout = 40000;
+
+    let processedIndex = 0;
+    let finalResult = null;
+    let streamError = null;
+
+    const parseIncomingLines = (flushRemaining = false) => {
+      const text = xhr.responseText || '';
+      const slice = text.slice(processedIndex);
+      if (!slice) return;
+
+      const lines = slice.split('\n');
+      const completeLines = flushRemaining ? lines : lines.slice(0, -1);
+      if (!flushRemaining) {
+        const lastNewlineIdx = text.lastIndexOf('\n');
+        if (lastNewlineIdx >= processedIndex) {
+          processedIndex = lastNewlineIdx + 1;
+        }
+      } else {
+        processedIndex = text.length;
+      }
+
+      for (const rawLine of completeLines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        try {
+          const evt = JSON.parse(line);
+          if (evt.type === 'progress') {
+            if (typeof onProgress === 'function') {
+              onProgress(evt);
+            }
+          } else if (evt.type === 'result') {
+            finalResult = evt.data;
+          } else if (evt.type === 'error') {
+            streamError = evt;
+          } else if (typeof evt.ok === 'boolean' && !evt.type) {
+            // Fallback if server responded with plain single-line JSON
+            finalResult = evt;
+          }
+        } catch {
+          // Ignore partial or non-NDJSON chunks until onload
+        }
+      }
+    };
+
+    if (xhr.upload && typeof onUploadProgress === 'function') {
+      xhr.upload.onprogress = (e) => {
+        const total = e.lengthComputable && e.total > 0 ? e.total : bodyStr.length;
+        const loaded = e.loaded || 0;
+        const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 50;
+        onUploadProgress({ loaded, total, percent });
+      };
+    }
+
+    xhr.onprogress = () => {
+      parseIncomingLines(false);
+    };
+
+    xhr.onload = () => {
+      parseIncomingLines(true);
+
+      if (streamError) {
+        const err = new Error(streamError.error || 'Gagal memproses pengiriman pesanan.');
+        err.payload = streamError;
+        reject(err);
+        return;
+      }
+
+      if (finalResult) {
+        if (xhr.status >= 400 || finalResult.ok === false) {
+          const err = new Error(finalResult.error || `Server pembayaran merespons HTTP ${xhr.status}.`);
+          err.status = xhr.status;
+          err.payload = finalResult;
+          reject(err);
+          return;
+        }
+        resolve(finalResult);
+        return;
+      }
+
+      // Fallback full JSON parse if server didn't stream NDJSON
+      try {
+        const parsed = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+        if (xhr.status >= 400 || parsed.ok === false) {
+          const err = new Error(parsed.error || `Server pembayaran merespons HTTP ${xhr.status}.`);
+          err.status = xhr.status;
+          err.payload = parsed;
+          reject(err);
+          return;
+        }
+        resolve(parsed);
+      } catch {
+        reject(new Error('Respons server pengiriman tidak valid.'));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Gagal terhubung ke server bot WhatsApp. Periksa koneksi internet kamu.'));
+    };
+
+    xhr.ontimeout = () => {
+      reject(new Error('Waktu pengiriman ke server bot habis. Silakan coba lagi atau gunakan Kirim Manual.'));
+    };
+
+    xhr.send(bodyStr);
+  });
 }
 
 export function blobToDataUrl(blob) {

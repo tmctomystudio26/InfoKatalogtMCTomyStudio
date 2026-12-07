@@ -4547,3 +4547,78 @@ test('v117: normalizeCustomerWhatsApp, required phone validation, and createOrde
   assert.ok(snap.caption.includes('+6285122936027'));
 });
 
+test('v121: delivery progress state machine tracks upload percentages, real-time bot events, and truthful failure/success reconciliation', async () => {
+  const {
+    createInitialDeliverySteps,
+    applyDeliveryUploadProgress,
+    applyDeliveryServerEvent,
+    reconcileDeliveryFinalResult,
+    computeDeliveryProgressPercent,
+  } = await import('./payment-client.js');
+
+  let steps = createInitialDeliverySteps({ isPayLater: false, customerPhone: '6283103872432' });
+  assert.equal(steps.length, 4);
+  assert.deepEqual(
+    steps.map((s) => `${s.id}:${s.status}`),
+    ['upload:active', 'admin_primary:pending', 'admin_receipt:pending', 'customer_copy:pending']
+  );
+
+  // 1. Mid-upload byte progress (60%)
+  steps = applyDeliveryUploadProgress(steps, { loaded: 57344, total: 95232, percent: 60 });
+  assert.equal(steps[0].uploadPercent, 60);
+  assert.ok(steps[0].detail.includes('60%'));
+  const midUploadPct = computeDeliveryProgressPercent(steps);
+  assert.ok(midUploadPct >= 14 && midUploadPct <= 22);
+
+  // 2. Server confirms validation & starts sending to Admin WA
+  steps = applyDeliveryServerEvent(steps, {
+    step: 'validate',
+    status: 'done',
+    detail: 'Bukti pembayaran diterima server bot.',
+  });
+  steps = applyDeliveryServerEvent(steps, {
+    step: 'admin_primary',
+    status: 'active',
+    detail: 'Sedang mengirim bukti ke WhatsApp Admin...',
+  });
+  assert.equal(steps[0].status, 'done');
+  assert.equal(steps[1].status, 'active');
+  const midAdminPct = computeDeliveryProgressPercent(steps);
+  assert.ok(midAdminPct >= 34 && midAdminPct <= 45);
+
+  // 3. All milestones succeed
+  const reconciledOk = reconcileDeliveryFinalResult(steps, {
+    ok: true,
+    adminDelivered: true,
+    adminReceiptDelivered: true,
+    customerDelivered: true,
+    deliverySteps: [
+      { step: 'validate', status: 'done', detail: 'OK' },
+      { step: 'admin_primary', status: 'done', detail: 'Bukti terkirim ke Admin.' },
+      { step: 'admin_receipt', status: 'done', detail: 'Struk terkirim ke Admin.' },
+      { step: 'customer_copy', status: 'done', detail: 'Salinan terkirim ke pelanggan.' },
+    ],
+  });
+  assert.deepEqual(
+    reconciledOk.map((s) => `${s.id}:${s.status}`),
+    ['upload:done', 'admin_primary:done', 'admin_receipt:done', 'customer_copy:done']
+  );
+  assert.equal(computeDeliveryProgressPercent(reconciledOk), 100);
+
+  // 4. Bot offline failure truthfully marks admin_primary failed and skips downstream steps
+  const reconciledFail = reconcileDeliveryFinalResult(
+    createInitialDeliverySteps({ isPayLater: false, customerPhone: '6283103872432' }),
+    {
+      ok: true,
+      adminDelivered: false,
+      adminError: 'Sesi bot sedang OFFLINE.',
+    }
+  );
+  assert.deepEqual(
+    reconciledFail.map((s) => `${s.id}:${s.status}`),
+    ['upload:done', 'admin_primary:failed', 'admin_receipt:skipped', 'customer_copy:skipped']
+  );
+  assert.ok(reconciledFail[1].detail.includes('OFFLINE'));
+});
+
+
