@@ -35,6 +35,7 @@ let orderCaption = '';
 let currentOrder = null;
 let availableMethodsMeta = null;
 let activeMethod = ''; // 'qris' | 'bank' | 'ewallet'
+let activePaymentStep = 'pay'; // 'pay' | 'proof'
 let activeSession = null;
 let selectedProviderOption = null;
 let qrisCountdownInterval = null;
@@ -417,6 +418,7 @@ function setDeliveryStatusCard({
 function enterOrderCompletedView({ isPayLater, customerNote }) {
   stopQrisCountdown();
   orderSentSuccessfully = true;
+  document.body.classList.remove('has-sticky-proof-bar');
 
   const idsToClose = [
     'order-hero-card',
@@ -424,6 +426,7 @@ function enterOrderCompletedView({ isPayLater, customerNote }) {
     'order-receipt-panel',
     'order-summary-card',
     'back-to-catalog-btn',
+    'sticky-proof-cta-bar',
   ];
   for (const id of idsToClose) {
     const el = document.getElementById(id);
@@ -536,26 +539,93 @@ function renderManualProviderDetails(session, chosenOption) {
   updateManualWhatsAppLinks();
 }
 
+function updateProofContextLabel() {
+  const ctxLabel = document.getElementById('proof-context-label');
+  if (!ctxLabel) return;
+  const methodLabel = getActivePaymentMethodLabel();
+  const amountLabel = formatRupiah(currentOrder?.totals?.total || 0);
+  ctxLabel.textContent = `${methodLabel} · ${amountLabel}`;
+}
+
+function setPaymentStep(step, { scroll = false } = {}) {
+  const normalized = step === 'proof' ? 'proof' : 'pay';
+  activePaymentStep = normalized;
+
+  const stepper = document.getElementById('payment-stepper');
+  const payStepBtn = document.getElementById('step-btn-pay');
+  const proofStepBtn = document.getElementById('step-btn-proof');
+  const qrisPanel = document.getElementById('payment-panel-qris');
+  const manualPanel = document.getElementById('payment-panel-manual');
+  const proofSection = document.getElementById('proof-upload-section');
+  const stickyBar = document.getElementById('sticky-proof-cta-bar');
+
+  const hasReadySession = Boolean(activeMethod && activeSession && !orderSentSuccessfully);
+  if (stepper) stepper.hidden = !hasReadySession;
+
+  if (!hasReadySession) {
+    if (qrisPanel) qrisPanel.hidden = true;
+    if (manualPanel) manualPanel.hidden = true;
+    if (proofSection) proofSection.hidden = true;
+    if (stickyBar) stickyBar.hidden = true;
+    document.body.classList.remove('has-sticky-proof-bar');
+    return;
+  }
+
+  const isPayStep = normalized === 'pay';
+  if (payStepBtn) {
+    payStepBtn.classList.toggle('is-active', isPayStep);
+    payStepBtn.classList.toggle('is-done', !isPayStep);
+    payStepBtn.setAttribute('aria-selected', String(isPayStep));
+  }
+  if (proofStepBtn) {
+    proofStepBtn.classList.toggle('is-active', !isPayStep);
+    proofStepBtn.classList.toggle('is-ready', Boolean(uploadedProof));
+    proofStepBtn.setAttribute('aria-selected', String(!isPayStep));
+  }
+
+  if (qrisPanel) qrisPanel.hidden = !isPayStep || activeSession.method !== 'qris';
+  if (manualPanel) manualPanel.hidden = !isPayStep || activeSession.method === 'qris';
+  if (proofSection) proofSection.hidden = isPayStep;
+
+  // Show sticky bottom CTA ONLY on Step 1 so users never lose track of where to upload proof
+  const showSticky = isPayStep && hasReadySession;
+  if (stickyBar) stickyBar.hidden = !showSticky;
+  document.body.classList.toggle('has-sticky-proof-bar', showSticky);
+
+  updateProofContextLabel();
+
+  if (scroll) {
+    const target = document.getElementById('payment-gateway-card');
+    target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
 async function selectPaymentMethod(method, providerId = '') {
   if (!currentOrder) return;
   activeMethod = method;
+  activeSession = null;
   setPaymentTabsUi(method);
 
   const promptEl = document.getElementById('payment-method-prompt');
+  const stepperEl = document.getElementById('payment-stepper');
   const loadingEl = document.getElementById('payment-method-loading');
   const errorEl = document.getElementById('payment-method-error');
   const errorText = document.getElementById('payment-method-error-text');
   const qrisPanel = document.getElementById('payment-panel-qris');
   const manualPanel = document.getElementById('payment-panel-manual');
   const proofSection = document.getElementById('proof-upload-section');
+  const stickyBar = document.getElementById('sticky-proof-cta-bar');
 
   stopQrisCountdown();
   if (promptEl) promptEl.hidden = true;
+  if (stepperEl) stepperEl.hidden = true;
   if (loadingEl) loadingEl.hidden = false;
   if (errorEl) errorEl.hidden = true;
   if (qrisPanel) qrisPanel.hidden = true;
   if (manualPanel) manualPanel.hidden = true;
   if (proofSection) proofSection.hidden = true;
+  if (stickyBar) stickyBar.hidden = true;
+  document.body.classList.remove('has-sticky-proof-bar');
 
   try {
     const amount = Number(currentOrder.totals?.total || 0);
@@ -589,10 +659,9 @@ async function selectPaymentMethod(method, providerId = '') {
         qrImg.src = session.qrImageDataUrl;
         qrImg.alt = `QRIS Dinamis ${formatRupiah(session.amount)} untuk ${session.orderCode}`;
       }
-      if (qrisPanel) qrisPanel.hidden = false;
-      if (proofSection) proofSection.hidden = false;
       startQrisCountdown(session.expiresAt);
       updateManualWhatsAppLinks();
+      setPaymentStep('pay');
     } else {
       const options = Array.isArray(session.options) ? session.options : [session.selected];
       const selectorWrap = document.getElementById('manual-provider-selector');
@@ -617,7 +686,10 @@ async function selectPaymentMethod(method, providerId = '') {
             btn.addEventListener('click', () => {
               const id = btn.getAttribute('data-provider-id');
               const found = options.find((o) => o.id === id);
-              if (found) renderManualProviderDetails(session, found);
+              if (found) {
+                renderManualProviderDetails(session, found);
+                updateProofContextLabel();
+              }
             });
           });
         } else {
@@ -627,8 +699,7 @@ async function selectPaymentMethod(method, providerId = '') {
       }
 
       renderManualProviderDetails(session, session.selected);
-      if (manualPanel) manualPanel.hidden = false;
-      if (proofSection) proofSection.hidden = false;
+      setPaymentStep('pay');
     }
   } catch (err) {
     if (loadingEl) loadingEl.hidden = true;
@@ -642,22 +713,28 @@ async function selectPaymentMethod(method, providerId = '') {
 async function initPayNowGateway() {
   const card = document.getElementById('payment-gateway-card');
   const promptEl = document.getElementById('payment-method-prompt');
+  const stepperEl = document.getElementById('payment-stepper');
   const loadingEl = document.getElementById('payment-method-loading');
   const errorEl = document.getElementById('payment-method-error');
   const errorText = document.getElementById('payment-method-error-text');
   const qrisPanel = document.getElementById('payment-panel-qris');
   const manualPanel = document.getElementById('payment-panel-manual');
   const proofSection = document.getElementById('proof-upload-section');
+  const stickyBar = document.getElementById('sticky-proof-cta-bar');
   if (card) card.hidden = false;
 
-  // Keep QRIS, Bank/E-Wallet details, and proof upload hidden until user picks a method
+  // Keep Stepper, QRIS, Bank/E-Wallet details, proof upload, and sticky CTA hidden until user picks a method
   activeMethod = '';
+  activePaymentStep = 'pay';
   activeSession = null;
   setPaymentTabsUi('');
   if (promptEl) promptEl.hidden = true;
+  if (stepperEl) stepperEl.hidden = true;
   if (qrisPanel) qrisPanel.hidden = true;
   if (manualPanel) manualPanel.hidden = true;
   if (proofSection) proofSection.hidden = true;
+  if (stickyBar) stickyBar.hidden = true;
+  document.body.classList.remove('has-sticky-proof-bar');
 
   // Show fallback WA phone input only if snapshot didn't include customerPhone
   const legacyPhoneWrap = document.getElementById('legacy-phone-wrap');
@@ -847,6 +924,26 @@ function wireInteractiveControls(order) {
     });
   });
 
+  // 2-Step switcher & CTA buttons (Bayar <-> Unggah Bukti)
+  document.getElementById('step-btn-pay')?.addEventListener('click', () => {
+    setPaymentStep('pay', { scroll: false });
+  });
+  document.getElementById('step-btn-proof')?.addEventListener('click', () => {
+    setPaymentStep('proof', { scroll: true });
+  });
+  document.getElementById('go-to-proof-from-qris-btn')?.addEventListener('click', () => {
+    setPaymentStep('proof', { scroll: true });
+  });
+  document.getElementById('go-to-proof-from-manual-btn')?.addEventListener('click', () => {
+    setPaymentStep('proof', { scroll: true });
+  });
+  document.getElementById('sticky-go-to-proof-btn')?.addEventListener('click', () => {
+    setPaymentStep('proof', { scroll: true });
+  });
+  document.getElementById('back-to-pay-step-btn')?.addEventListener('click', () => {
+    setPaymentStep('pay', { scroll: true });
+  });
+
   document.getElementById('retry-load-methods-btn')?.addEventListener('click', () => {
     initPayNowGateway();
   });
@@ -943,6 +1040,7 @@ function wireInteractiveControls(order) {
       if (previewSize) previewSize.textContent = `${compressed.sizeKb} KB · Siap dikirim`;
       if (previewCard) previewCard.hidden = false;
       if (dropzone) dropzone.hidden = true;
+      document.getElementById('step-btn-proof')?.classList.add('is-ready');
       updateSubmitProofButtonState();
     } catch (err) {
       uploadedProof = null;
@@ -950,6 +1048,7 @@ function wireInteractiveControls(order) {
         proofErrorEl.textContent = err.message || 'Gagal membaca file bukti pembayaran.';
         proofErrorEl.hidden = false;
       }
+      document.getElementById('step-btn-proof')?.classList.remove('is-ready');
       updateSubmitProofButtonState();
     }
   });
@@ -961,6 +1060,7 @@ function wireInteractiveControls(order) {
     if (previewCard) previewCard.hidden = true;
     if (dropzone) dropzone.hidden = false;
     if (proofErrorEl) proofErrorEl.hidden = true;
+    document.getElementById('step-btn-proof')?.classList.remove('is-ready');
     updateSubmitProofButtonState();
   });
 

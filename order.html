@@ -21,11 +21,11 @@
       rel="stylesheet"
     />
 
-    <link rel="stylesheet" href="./css/tokens.min.css?v=118" />
-    <link rel="stylesheet" href="./css/styles.min.css?v=118" />
+    <link rel="stylesheet" href="./css/tokens.min.css?v=119" />
+    <link rel="stylesheet" href="./css/styles.min.css?v=119" />
     <script>
       (function () {
-        var CURRENT_CACHE = 'manifestudio-cache-v118';
+        var CURRENT_CACHE = 'manifestudio-cache-v119';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -36,7 +36,7 @@
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=118').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=119').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }
@@ -192,6 +192,33 @@
             </button>
           </div>
 
+          <!-- 2-Step Guided Payment Switcher (Shown only after a payment method is selected) -->
+          <div class="payment-stepper" id="payment-stepper" role="tablist" aria-label="Langkah pembayaran" hidden>
+            <button
+              type="button"
+              role="tab"
+              id="step-btn-pay"
+              class="payment-step-btn is-active"
+              data-pay-step="pay"
+              aria-selected="true"
+            >
+              <span class="payment-step-num" id="step-num-pay">1</span>
+              <span class="payment-step-label">Bayar</span>
+            </button>
+            <span class="payment-step-arrow" aria-hidden="true">→</span>
+            <button
+              type="button"
+              role="tab"
+              id="step-btn-proof"
+              class="payment-step-btn"
+              data-pay-step="proof"
+              aria-selected="false"
+            >
+              <span class="payment-step-num" id="step-num-proof">2</span>
+              <span class="payment-step-label">Unggah Bukti</span>
+            </button>
+          </div>
+
           <!-- Initial Prompt before user selects a payment method -->
           <div id="payment-method-prompt" class="payment-state-box" hidden>
             Silakan pilih salah satu metode pembayaran di atas terlebih dahulu untuk menampilkan instruksi pembayaran dan kolom unggah bukti.
@@ -255,6 +282,9 @@
               <button type="button" class="btn btn-secondary btn-full" id="download-qris-btn">
                 Unduh QRIS (.png)
               </button>
+              <button type="button" class="btn btn-primary btn-full" id="go-to-proof-from-qris-btn">
+                Sudah Bayar? Lanjut Unggah Bukti →
+              </button>
             </div>
           </div>
 
@@ -293,14 +323,29 @@
                 </button>
               </div>
             </div>
+            <div class="qris-actions-row">
+              <button type="button" class="btn btn-primary btn-full" id="go-to-proof-from-manual-btn">
+                Sudah Transfer? Lanjut Unggah Bukti →
+              </button>
+            </div>
           </div>
 
-          <!-- Proof of Payment Upload (Hidden until user selects a payment method) -->
-          <div id="proof-upload-section" class="proof-upload-section" hidden>
+          <!-- Step 2: Dedicated, Focused Proof of Payment Upload View -->
+          <div id="proof-upload-section" class="proof-upload-section" role="tabpanel" hidden>
+            <div class="proof-context-bar" id="proof-context-bar">
+              <div class="proof-context-info">
+                <span class="proof-context-kicker">Langkah 2 dari 2</span>
+                <strong class="proof-context-label mono-num" id="proof-context-label">Metode Terpilih</strong>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="back-to-pay-step-btn">
+                ← Cara Bayar
+              </button>
+            </div>
+
             <div class="proof-upload-head">
               <h3 class="proof-upload-title">Unggah Bukti Pembayaran <span class="req">*</span></h3>
               <p class="proof-upload-sub">
-                Setelah berhasil membayar via QRIS, Transfer Bank, atau E-Wallet, unggah screenshot/foto bukti bayar di sini agar bot langsung meneruskannya ke Admin.
+                Pilih foto atau screenshot bukti transfer/QRIS yang sudah berhasil agar bot langsung mengirim pesanan kamu ke Admin.
               </p>
             </div>
 
@@ -323,6 +368,13 @@
                 accept="image/jpeg,image/png,image/webp"
                 class="sr-only-input"
               />
+              <span class="proof-dropzone-icon" aria-hidden="true">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+              </span>
               <span class="proof-dropzone-title" id="proof-dropzone-label">Pilih Foto / Screenshot Bukti Bayar</span>
               <span class="proof-dropzone-meta">Format JPG, PNG, atau WebP · Maksimal 8 MB (otomatis dikompres)</span>
             </label>
@@ -400,8 +452,21 @@
       </section>
     </main>
 
+    <!-- Sticky Bottom CTA Bar: Always visible while Step 1 (QRIS / Bank / E-Wallet) is open -->
+    <div id="sticky-proof-cta-bar" class="sticky-proof-cta-bar" hidden>
+      <div class="sticky-proof-cta-inner">
+        <div class="sticky-proof-cta-copy">
+          <span class="sticky-proof-cta-kicker">Langkah Berikutnya</span>
+          <strong class="sticky-proof-cta-title">Sudah selesai bayar?</strong>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="sticky-go-to-proof-btn">
+          Unggah Bukti →
+        </button>
+      </div>
+    </div>
+
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/order.js?v=118"></script>
+    <script type="module" src="./js/order.js?v=119"></script>
   </body>
 </html>
