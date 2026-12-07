@@ -4619,6 +4619,12 @@ test('v121: delivery progress state machine tracks upload percentages, real-time
     ['upload:done', 'admin_primary:failed', 'admin_receipt:skipped', 'customer_copy:skipped']
   );
   assert.ok(reconciledFail[1].detail.includes('OFFLINE'));
+
+  const { buildSubmitButtonSpinnerMarkup } = await import('./payment-client.js');
+  const spinnerHtml = buildSubmitButtonSpinnerMarkup('Mengirim ke WhatsApp Admin...');
+  assert.ok(spinnerHtml.includes('class="btn-spinner"'));
+  assert.ok(spinnerHtml.includes('Mengirim ke WhatsApp Admin...'));
 });
+
 
 

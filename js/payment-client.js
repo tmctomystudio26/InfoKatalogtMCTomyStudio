@@ -284,137 +284,30 @@ export function computeDeliveryProgressPercent(steps = []) {
   return Math.max(4, Math.min(100, Math.round(total)));
 }
 
-export function submitStorefrontOrder(payload, { onUploadProgress, onProgress } = {}) {
+export function buildSubmitButtonSpinnerMarkup(label = 'Mengirim ke WhatsApp Admin...') {
+  const safeLabel = String(label || 'Mengirim ke WhatsApp Admin...')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+  return `<span class="btn-spinner" aria-hidden="true"></span><span>${safeLabel}</span>`;
+}
+
+export async function submitStorefrontOrder(payload) {
   const base = resolvePaymentApiBase();
-  const url = `${base}/api/storefront/orders/submit?stream=1`;
-  const bodyStr = JSON.stringify(payload);
-
-  if (typeof XMLHttpRequest === 'undefined') {
-    return fetchJsonWithTimeout(
-      url,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/x-ndjson, application/json',
-        },
-        body: bodyStr,
+  return fetchJsonWithTimeout(
+    `${base}/api/storefront/orders/submit`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
       },
-      35000
-    );
-  }
-
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', url, true);
-    xhr.setRequestHeader('Content-Type', 'application/json');
-    xhr.setRequestHeader('Accept', 'application/x-ndjson, application/json');
-    xhr.timeout = 40000;
-
-    let processedIndex = 0;
-    let finalResult = null;
-    let streamError = null;
-
-    const parseIncomingLines = (flushRemaining = false) => {
-      const text = xhr.responseText || '';
-      const slice = text.slice(processedIndex);
-      if (!slice) return;
-
-      const lines = slice.split('\n');
-      const completeLines = flushRemaining ? lines : lines.slice(0, -1);
-      if (!flushRemaining) {
-        const lastNewlineIdx = text.lastIndexOf('\n');
-        if (lastNewlineIdx >= processedIndex) {
-          processedIndex = lastNewlineIdx + 1;
-        }
-      } else {
-        processedIndex = text.length;
-      }
-
-      for (const rawLine of completeLines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        try {
-          const evt = JSON.parse(line);
-          if (evt.type === 'progress') {
-            if (typeof onProgress === 'function') {
-              onProgress(evt);
-            }
-          } else if (evt.type === 'result') {
-            finalResult = evt.data;
-          } else if (evt.type === 'error') {
-            streamError = evt;
-          } else if (typeof evt.ok === 'boolean' && !evt.type) {
-            // Fallback if server responded with plain single-line JSON
-            finalResult = evt;
-          }
-        } catch {
-          // Ignore partial or non-NDJSON chunks until onload
-        }
-      }
-    };
-
-    if (xhr.upload && typeof onUploadProgress === 'function') {
-      xhr.upload.onprogress = (e) => {
-        const total = e.lengthComputable && e.total > 0 ? e.total : bodyStr.length;
-        const loaded = e.loaded || 0;
-        const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 50;
-        onUploadProgress({ loaded, total, percent });
-      };
-    }
-
-    xhr.onprogress = () => {
-      parseIncomingLines(false);
-    };
-
-    xhr.onload = () => {
-      parseIncomingLines(true);
-
-      if (streamError) {
-        const err = new Error(streamError.error || 'Gagal memproses pengiriman pesanan.');
-        err.payload = streamError;
-        reject(err);
-        return;
-      }
-
-      if (finalResult) {
-        if (xhr.status >= 400 || finalResult.ok === false) {
-          const err = new Error(finalResult.error || `Server pembayaran merespons HTTP ${xhr.status}.`);
-          err.status = xhr.status;
-          err.payload = finalResult;
-          reject(err);
-          return;
-        }
-        resolve(finalResult);
-        return;
-      }
-
-      // Fallback full JSON parse if server didn't stream NDJSON
-      try {
-        const parsed = xhr.responseText ? JSON.parse(xhr.responseText) : {};
-        if (xhr.status >= 400 || parsed.ok === false) {
-          const err = new Error(parsed.error || `Server pembayaran merespons HTTP ${xhr.status}.`);
-          err.status = xhr.status;
-          err.payload = parsed;
-          reject(err);
-          return;
-        }
-        resolve(parsed);
-      } catch {
-        reject(new Error('Respons server pengiriman tidak valid.'));
-      }
-    };
-
-    xhr.onerror = () => {
-      reject(new Error('Gagal terhubung ke server bot WhatsApp. Periksa koneksi internet kamu.'));
-    };
-
-    xhr.ontimeout = () => {
-      reject(new Error('Waktu pengiriman ke server bot habis. Silakan coba lagi atau gunakan Kirim Manual.'));
-    };
-
-    xhr.send(bodyStr);
-  });
+      body: JSON.stringify(payload),
+    },
+    30000
+  );
 }
 
 export function blobToDataUrl(blob) {

@@ -25413,196 +25413,31 @@ body.has-sticky-proof-bar .music-widget-root:not(.is-custom-pos) {
   }
 }
 
-/* Real-Time Bot Delivery Progress Bar & Checklist (v121) */
-.delivery-progress-box {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.65rem;
-  padding: 0.85rem;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-strong);
-  background-color: var(--surface);
-  min-width: 0;
-  max-width: 100%;
-}
-
-.delivery-progress-box.is-live {
-  border-color: rgba(59, 130, 246, 0.45);
-}
-
-.delivery-progress-box.is-complete {
-  border-color: rgba(16, 185, 129, 0.42);
-}
-
-.delivery-progress-box.is-failed {
-  border-color: rgba(239, 68, 68, 0.48);
-}
-
-.delivery-progress-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  min-width: 0;
-}
-
-.delivery-progress-heading {
-  font-size: 0.8rem;
-  font-weight: 700;
-  color: var(--ink);
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.delivery-progress-badge {
-  font-size: 0.72rem;
-  font-weight: 700;
-  padding: 0.16rem 0.5rem;
-  border-radius: 6px;
-  background-color: var(--surface-elevated);
-  border: 1px solid var(--border);
-  color: var(--primary-hover);
-  flex-shrink: 0;
-}
-
-.delivery-progress-box.is-complete .delivery-progress-badge {
-  background-color: var(--success-soft);
-  border-color: rgba(16, 185, 129, 0.35);
-  color: var(--success);
-}
-
-.delivery-progress-box.is-failed .delivery-progress-badge {
-  background-color: var(--danger-soft);
-  border-color: rgba(239, 68, 68, 0.35);
-  color: var(--danger);
-}
-
-.delivery-progress-bar {
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  background-color: var(--surface-elevated);
-  overflow: hidden;
-}
-
-.delivery-progress-fill {
-  height: 100%;
-  border-radius: 999px;
-  background-color: var(--primary);
-  transition: width 0.22s var(--ease), background-color 0.22s var(--ease);
-}
-
-.delivery-progress-box.is-complete .delivery-progress-fill {
-  background-color: var(--success);
-}
-
-.delivery-progress-box.is-failed .delivery-progress-fill {
-  background-color: var(--danger);
-}
-
-.delivery-progress-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.55rem;
-  min-width: 0;
-}
-
-.delivery-step-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.6rem;
-  min-width: 0;
-}
-
-.delivery-step-icon {
-  width: 22px;
-  height: 22px;
-  border-radius: 999px;
+/* Button Inline Spinner Ring (v122) */
+.btn.is-loading {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 0.55rem;
+  cursor: wait;
+}
+
+.btn-spinner {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  border: 2.3px solid rgba(255, 255, 255, 0.32);
+  border-top-color: currentColor;
   flex-shrink: 0;
-  margin-top: 0.08rem;
-  background-color: var(--surface-elevated);
-  border: 1px solid var(--border-strong);
-  color: var(--ink-muted);
+  display: inline-block;
+  animation: spinIcon 0.72s linear infinite;
 }
 
-.delivery-step-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background-color: var(--ink-muted);
-  opacity: 0.55;
+.btn-secondary .btn-spinner {
+  border-color: rgba(148, 163, 184, 0.32);
+  border-top-color: currentColor;
 }
 
-.delivery-step-item.is-active .delivery-step-icon {
-  background-color: rgba(37, 99, 235, 0.14);
-  border-color: rgba(59, 130, 246, 0.45);
-  color: var(--primary-hover);
-}
-
-.delivery-step-item.is-done .delivery-step-icon {
-  background-color: var(--success-soft);
-  border-color: rgba(16, 185, 129, 0.45);
-  color: var(--success);
-}
-
-.delivery-step-item.is-warning .delivery-step-icon {
-  background-color: var(--warning-soft);
-  border-color: rgba(245, 158, 11, 0.45);
-  color: var(--warning);
-}
-
-.delivery-step-item.is-failed .delivery-step-icon {
-  background-color: var(--danger-soft);
-  border-color: rgba(239, 68, 68, 0.48);
-  color: var(--danger);
-}
-
-.delivery-step-body {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.08rem;
-  min-width: 0;
-  flex: 1 1 0%;
-}
-
-.delivery-step-title {
-  font-size: 0.8rem;
-  font-weight: 700;
-  color: var(--ink);
-  line-height: 1.3;
-  overflow-wrap: anywhere;
-}
-
-.delivery-step-item.is-pending .delivery-step-title,
-.delivery-step-item.is-skipped .delivery-step-title {
-  color: var(--ink-muted);
-  font-weight: 600;
-}
-
-.delivery-step-detail {
-  font-size: 0.74rem;
-  color: var(--ink-secondary);
-  line-height: 1.38;
-  overflow-wrap: anywhere;
-}
-
-.delivery-step-item.is-done .delivery-step-detail {
-  color: var(--success);
-}
-
-.delivery-step-item.is-failed .delivery-step-detail {
-  color: var(--danger);
-}
-
-.delivery-step-item.is-warning .delivery-step-detail {
-  color: var(--warning);
-}
 
 
 

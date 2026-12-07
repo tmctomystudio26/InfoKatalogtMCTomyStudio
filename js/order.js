@@ -15,18 +15,14 @@ import {
   resolveSiteContext,
 } from './domain-router.js?v=113';
 import {
-  applyDeliveryServerEvent,
-  applyDeliveryUploadProgress,
   blobToDataUrl,
   buildDownloadableQrisCardPng,
+  buildSubmitButtonSpinnerMarkup,
   compressProofImageFile,
-  computeDeliveryProgressPercent,
-  createInitialDeliverySteps,
   createPaymentSession,
   fetchAvailablePaymentMethods,
-  reconcileDeliveryFinalResult,
   submitStorefrontOrder,
-} from './payment-client.js?v=121';
+} from './payment-client.js?v=122';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 
@@ -48,7 +44,6 @@ let isQrisExpired = false;
 let uploadedProof = null; // { dataUrl, sizeKb, fileName }
 let isSubmittingToBot = false;
 let orderSentSuccessfully = false;
-let currentDeliverySteps = [];
 
 function escapeHtml(str) {
   return String(str || '')
@@ -417,100 +412,11 @@ function setDeliveryStatusCard({
   }
 }
 
-function renderDeliveryProgressMarkup(steps, { overallState = 'live' } = {}) {
-  const safeSteps = Array.isArray(steps) ? steps : [];
-  if (safeSteps.length === 0) return '';
-
-  const pct =
-    overallState === 'complete'
-      ? 100
-      : computeDeliveryProgressPercent(safeSteps);
-
-  const badgeLabel =
-    overallState === 'complete'
-      ? '100% Terkirim'
-      : overallState === 'failed'
-        ? 'Terhenti'
-        : `${pct}% Berjalan`;
-
-  const stepIconHtml = (status) => {
-    if (status === 'done') {
-      return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`;
-    }
-    if (status === 'active') {
-      return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="spin-icon"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`;
-    }
-    if (status === 'failed') {
-      return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
-    }
-    if (status === 'warning') {
-      return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
-    }
-    return `<span class="delivery-step-dot"></span>`;
-  };
-
-  const itemsHtml = safeSteps
-    .map((item) => {
-      const st = item.status || 'pending';
-      return `
-        <li class="delivery-step-item is-${escapeHtml(st)}" data-step-id="${escapeHtml(item.id)}" data-step-status="${escapeHtml(st)}">
-          <span class="delivery-step-icon" aria-hidden="true">${stepIconHtml(st)}</span>
-          <div class="delivery-step-body">
-            <span class="delivery-step-title">${escapeHtml(item.label)}</span>
-            <span class="delivery-step-detail">${escapeHtml(item.detail || '')}</span>
-          </div>
-        </li>
-      `;
-    })
-    .join('');
-
-  return `
-    <div class="delivery-progress-head">
-      <span class="delivery-progress-heading">Progres Pengiriman Real-Time</span>
-      <span class="delivery-progress-badge mono-num">${escapeHtml(badgeLabel)}</span>
-    </div>
-    <div class="delivery-progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
-      <div class="delivery-progress-fill" style="width: ${pct}%;"></div>
-    </div>
-    <ul class="delivery-progress-list">
-      ${itemsHtml}
-    </ul>
-  `;
-}
-
-function renderDeliveryProgressContainers(steps, { overallState = 'live', showInline = false, showTopCard = false } = {}) {
-  const inlineBox = document.getElementById('inline-delivery-progress');
-  const topBox = document.getElementById('delivery-progress-card');
-  const html = renderDeliveryProgressMarkup(steps, { overallState });
-
-  if (inlineBox) {
-    if (showInline && html) {
-      inlineBox.classList.remove('is-live', 'is-complete', 'is-failed');
-      inlineBox.classList.add(`is-${overallState}`);
-      inlineBox.innerHTML = html;
-      inlineBox.hidden = false;
-    } else {
-      inlineBox.hidden = true;
-    }
-  }
-
-  if (topBox) {
-    if (showTopCard && html) {
-      topBox.classList.remove('is-live', 'is-complete', 'is-failed');
-      topBox.classList.add(`is-${overallState}`);
-      topBox.innerHTML = html;
-      topBox.hidden = false;
-    } else if (!showTopCard) {
-      topBox.hidden = true;
-    }
-  }
-}
-
 /**
  * Closes all payment method selectors, QRIS, proof upload, receipt preview, and summary panels
  * so only the verified "Berhasil Dikirim ke WhatsApp Admin" status & "Buat Pesanan Lain" button remain.
  */
-function enterOrderCompletedView({ isPayLater, customerNote, deliverySteps = null }) {
+function enterOrderCompletedView({ isPayLater, customerNote }) {
   stopQrisCountdown();
   orderSentSuccessfully = true;
   document.body.classList.remove('has-sticky-proof-bar');
@@ -522,7 +428,6 @@ function enterOrderCompletedView({ isPayLater, customerNote, deliverySteps = nul
     'order-summary-card',
     'back-to-catalog-btn',
     'sticky-proof-cta-bar',
-    'inline-delivery-progress',
   ];
   for (const id of idsToClose) {
     const el = document.getElementById(id);
@@ -536,22 +441,6 @@ function enterOrderCompletedView({ isPayLater, customerNote, deliverySteps = nul
     ? 'Detail pesanan Bayar Nanti dan gambar struk berhasil dikirim otomatis ke WhatsApp Admin. Status pesanan kamu sedang diproses.'
     : 'Detail pesanan, bukti pembayaran, dan gambar struk berhasil dikirim otomatis ke WhatsApp Admin. Status pesanan kamu sedang diproses.';
 
-  const verifiedSteps =
-    Array.isArray(deliverySteps) && deliverySteps.length > 0
-      ? deliverySteps
-      : reconcileDeliveryFinalResult(
-          createInitialDeliverySteps({
-            isPayLater,
-            customerPhone: getEffectiveCustomerPhone(),
-          }),
-          {
-            ok: true,
-            adminDelivered: true,
-            adminReceiptDelivered: true,
-            customerDelivered: !customerNote.includes('tertunda'),
-          }
-        );
-
   setDeliveryStatusCard({
     state: 'success',
     title: 'Berhasil Dikirim ke WhatsApp Admin',
@@ -560,12 +449,6 @@ function enterOrderCompletedView({ isPayLater, customerNote, deliverySteps = nul
     customerNote,
     showFallback: false,
     showSuccessActions: true,
-  });
-
-  renderDeliveryProgressContainers(verifiedSteps, {
-    overallState: 'complete',
-    showInline: false,
-    showTopCard: true,
   });
 
   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -925,26 +808,36 @@ async function initPayNowGateway() {
 
 function updateSubmitProofButtonState() {
   const btn = document.getElementById('submit-payment-proof-btn');
-  if (!btn) return;
-  btn.disabled = !uploadedProof || isSubmittingToBot || orderSentSuccessfully;
-  if (orderSentSuccessfully) {
-    btn.textContent = 'Bukti Sudah Terkirim ke Admin';
-  } else if (isSubmittingToBot) {
-    const pct = computeDeliveryProgressPercent(currentDeliverySteps);
-    const activeItem = currentDeliverySteps.find((s) => s.status === 'active');
-    if (activeItem?.id === 'upload') {
-      btn.textContent = `Mengunggah Bukti Bayar (${pct}%)...`;
-    } else if (activeItem?.id === 'admin_primary') {
-      btn.textContent = `Mengirim Bukti ke WA Admin (${pct}%)...`;
-    } else if (activeItem?.id === 'admin_receipt') {
-      btn.textContent = `Mengirim Struk ke WA Admin (${pct}%)...`;
-    } else if (activeItem?.id === 'customer_copy') {
-      btn.textContent = `Mengirim Salinan ke WA Kamu (${pct}%)...`;
+  const retryBtn = document.getElementById('retry-bot-send-btn');
+
+  if (btn) {
+    btn.disabled = !uploadedProof || isSubmittingToBot || orderSentSuccessfully;
+    if (orderSentSuccessfully) {
+      btn.classList.remove('is-loading');
+      btn.removeAttribute('aria-busy');
+      btn.textContent = 'Bukti Sudah Terkirim ke Admin';
+    } else if (isSubmittingToBot) {
+      btn.classList.add('is-loading');
+      btn.setAttribute('aria-busy', 'true');
+      btn.innerHTML = buildSubmitButtonSpinnerMarkup('Mengirim ke WhatsApp Admin...');
     } else {
-      btn.textContent = `Mengirim ke WhatsApp Admin (${pct}%)...`;
+      btn.classList.remove('is-loading');
+      btn.removeAttribute('aria-busy');
+      btn.textContent = 'Kirim Bukti & Konfirmasi ke Admin';
     }
-  } else {
-    btn.textContent = 'Kirim Bukti & Konfirmasi ke Admin';
+  }
+
+  if (retryBtn) {
+    retryBtn.disabled = isSubmittingToBot || orderSentSuccessfully;
+    if (isSubmittingToBot) {
+      retryBtn.classList.add('is-loading');
+      retryBtn.setAttribute('aria-busy', 'true');
+      retryBtn.innerHTML = buildSubmitButtonSpinnerMarkup('Mengirim ke WhatsApp Admin...');
+    } else {
+      retryBtn.classList.remove('is-loading');
+      retryBtn.removeAttribute('aria-busy');
+      retryBtn.textContent = 'Coba Kirim Ulang via Bot';
+    }
   }
 }
 
@@ -979,23 +872,21 @@ async function dispatchOrderToBot({ isPayLater }) {
     return;
   }
 
-  currentDeliverySteps = createInitialDeliverySteps({ isPayLater, customerPhone });
   isSubmittingToBot = true;
   updateSubmitProofButtonState();
   updateManualWhatsAppLinks();
 
-  setDeliveryStatusCard({
-    state: 'sending',
-    title: isPayLater ? 'Mengirim Pesanan Bayar Nanti...' : 'Mengirim Bukti Pembayaran...',
-    desc: 'Pantau progres pengiriman real-time di bawah ini. Jangan tutup halaman hingga proses selesai.',
-    showFallback: false,
-  });
-
-  renderDeliveryProgressContainers(currentDeliverySteps, {
-    overallState: 'live',
-    showInline: !isPayLater,
-    showTopCard: true,
-  });
+  if (isPayLater) {
+    setDeliveryStatusCard({
+      state: 'sending',
+      title: 'Mengirim Pesanan Bayar Nanti...',
+      desc: 'Bot sedang mengirim detail pesanan ke WhatsApp Admin dan menyiapkan salinan struk ke WhatsApp kamu.',
+      showFallback: false,
+    });
+  } else {
+    const statusCard = document.getElementById('bot-delivery-status-card');
+    if (statusCard) statusCard.hidden = true;
+  }
 
   try {
     const payload = {
@@ -1019,44 +910,15 @@ async function dispatchOrderToBot({ isPayLater }) {
       receiptImageDataUrl: receiptDataUrl || '',
     };
 
-    const result = await submitStorefrontOrder(payload, {
-      onUploadProgress: (upEvt) => {
-        currentDeliverySteps = applyDeliveryUploadProgress(currentDeliverySteps, upEvt);
-        updateSubmitProofButtonState();
-        renderDeliveryProgressContainers(currentDeliverySteps, {
-          overallState: 'live',
-          showInline: !isPayLater,
-          showTopCard: true,
-        });
-      },
-      onProgress: (srvEvt) => {
-        currentDeliverySteps = applyDeliveryServerEvent(currentDeliverySteps, srvEvt);
-        updateSubmitProofButtonState();
-        renderDeliveryProgressContainers(currentDeliverySteps, {
-          overallState: 'live',
-          showInline: !isPayLater,
-          showTopCard: true,
-        });
-      },
-    });
-
-    currentDeliverySteps = reconcileDeliveryFinalResult(currentDeliverySteps, result);
+    const result = await submitStorefrontOrder(payload);
 
     if (result?.adminDelivered) {
       const customerNote = result.customerDelivered
         ? `Salinan struk beserta status "Sedang Diproses Admin" sudah dikirim otomatis ke WhatsApp kamu (+${customerPhone}).`
         : `Pesanan sudah masuk ke Admin. Catatan: pengiriman salinan struk ke WhatsApp kamu tertunda, Admin akan segera menghubungimu.`;
 
-      persistOrderDeliveredState({
-        isPayLater,
-        customerNote,
-        deliverySteps: currentDeliverySteps,
-      });
-      enterOrderCompletedView({
-        isPayLater,
-        customerNote,
-        deliverySteps: currentDeliverySteps,
-      });
+      persistOrderDeliveredState({ isPayLater, customerNote });
+      enterOrderCompletedView({ isPayLater, customerNote });
       showToast('Berhasil dikirim ke WhatsApp Admin!');
     } else {
       const reason =
@@ -1070,30 +932,14 @@ async function dispatchOrderToBot({ isPayLater }) {
         showFallback: true,
         showSuccessActions: false,
       });
-      renderDeliveryProgressContainers(currentDeliverySteps, {
-        overallState: 'failed',
-        showInline: !isPayLater,
-        showTopCard: true,
-      });
     }
   } catch (err) {
-    currentDeliverySteps = reconcileDeliveryFinalResult(currentDeliverySteps, {
-      ok: false,
-      adminDelivered: false,
-      error: err.message || 'Tidak dapat terhubung ke server bot.',
-      deliverySteps: err?.payload?.deliverySteps || [],
-    });
     setDeliveryStatusCard({
       state: 'failed',
       title: 'Gagal Dikirim Otomatis oleh Bot',
       desc: `${err.message || 'Tidak dapat terhubung ke server bot.'} Silakan gunakan tombol Kirim Manual ke WhatsApp Admin di bawah ini.`,
       showFallback: true,
       showSuccessActions: false,
-    });
-    renderDeliveryProgressContainers(currentDeliverySteps, {
-      overallState: 'failed',
-      showInline: !isPayLater,
-      showTopCard: true,
     });
   } finally {
     isSubmittingToBot = false;
@@ -1342,7 +1188,6 @@ async function initOrderPage() {
     enterOrderCompletedView({
       isPayLater: Boolean(order.deliveredSummary?.isPayLater ?? isPayLater),
       customerNote: String(order.deliveredSummary?.customerNote || ''),
-      deliverySteps: order.deliveredSummary?.deliverySteps || null,
     });
     return;
   }

@@ -49,13 +49,13 @@ test('tools.html & index.html have non-blocking CSS/fonts, responsive WebP LCP p
   for (const file of ['tools.html', 'index.html']) {
     const html = fs.readFileSync(path.join(root, file), 'utf8');
     assert.match(html, /rel="ard"\s+href="\/\.well-known\/ard\.json"/, `${file} must link ard.json`);
-    assert.match(html, /rel="preload"\s+href="\.\/css\/styles\.min\.css\?v=116"\s+as="style"/, `${file} must load styles.min.css?v=116 async`);
+    assert.match(html, /rel="preload"\s+href="\.\/css\/styles\.min\.css\?v=\d+"\s+as="style"/, `${file} must load styles.min.css async`);
     assert.match(html, /imagesrcset="/, `${file} must preload responsive WebP hero banner`);
     assert.match(html, /brand-mwj42bno-72\.webp/, `${file} must use 72x72 WebP brand logo`);
     assert.match(html, /role="tab"\s+class="banner-dot is-active"/, `${file} must have role="tab" banner dots`);
     assert.match(html, /--accent:#0e7490/, `${file} must enforce WCAG AA light accent`);
     assert.match(html, /__manifestudioSwRegistered/, `${file} must guard single SW registration`);
-    assert.match(html, /sw\.js\?v=116/, `${file} must register sw.js?v=116`);
+    assert.match(html, /sw\.js\?v=\d+/, `${file} must register versioned sw.js`);
     assert.match(html, /\.category-tabs\{[^}]*flex-wrap:nowrap/, `${file} critical CSS must keep category-tabs on a single scrollable row`);
   }
 
