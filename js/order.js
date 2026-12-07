@@ -193,8 +193,39 @@ function updateManualWhatsAppLinks() {
 
   const fallbackBtn = document.getElementById('manual-whatsapp-fallback-btn');
   if (fallbackBtn) fallbackBtn.href = waHref;
-  const secondaryWaLink = document.getElementById('open-whatsapp-link');
-  if (secondaryWaLink) secondaryWaLink.href = waHref;
+}
+
+function persistOrderDeliveredState(deliveredSummary) {
+  if (!currentOrder) return;
+  currentOrder = {
+    ...currentOrder,
+    deliveredToAdmin: true,
+    deliveredSummary,
+  };
+  const serialized = JSON.stringify(currentOrder);
+  try {
+    sessionStorage.setItem(PENDING_ORDER_STORAGE_KEY, serialized);
+  } catch {
+    // Ignore
+  }
+  try {
+    localStorage.setItem(PENDING_ORDER_STORAGE_KEY, serialized);
+  } catch {
+    // Ignore
+  }
+}
+
+function clearPendingOrderStorage() {
+  try {
+    sessionStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+  try {
+    localStorage.removeItem(PENDING_ORDER_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
 }
 
 function renderOrderDetails(order) {
@@ -317,18 +348,38 @@ function renderOrderDetails(order) {
   }
 }
 
-function setDeliveryStatusCard({ state, title, desc, customerNote = '', showFallback = false }) {
+function setDeliveryStatusCard({
+  state,
+  title,
+  desc,
+  orderRef = '',
+  customerNote = '',
+  showFallback = false,
+  showSuccessActions = false,
+}) {
   const card = document.getElementById('bot-delivery-status-card');
+  const orderRefEl = document.getElementById('delivery-order-ref');
   const iconEl = document.getElementById('delivery-status-icon');
   const titleEl = document.getElementById('delivery-status-title');
   const descEl = document.getElementById('delivery-status-desc');
   const custEl = document.getElementById('delivery-customer-note');
   const fallbackWrap = document.getElementById('delivery-fallback-actions');
+  const successWrap = document.getElementById('delivery-success-actions');
   if (!card) return;
 
   card.hidden = false;
   card.classList.remove('is-sending', 'is-success', 'is-failed');
   card.classList.add(`is-${state}`);
+
+  if (orderRefEl) {
+    if (orderRef) {
+      orderRefEl.textContent = orderRef;
+      orderRefEl.hidden = false;
+    } else {
+      orderRefEl.textContent = '';
+      orderRefEl.hidden = true;
+    }
+  }
 
   if (iconEl) {
     if (state === 'success') {
@@ -354,6 +405,49 @@ function setDeliveryStatusCard({ state, title, desc, customerNote = '', showFall
   if (fallbackWrap) {
     fallbackWrap.hidden = !showFallback;
   }
+  if (successWrap) {
+    successWrap.hidden = !showSuccessActions;
+  }
+}
+
+/**
+ * Closes all payment method selectors, QRIS, proof upload, receipt preview, and summary panels
+ * so only the verified "Berhasil Dikirim ke WhatsApp Admin" status & "Buat Pesanan Lain" button remain.
+ */
+function enterOrderCompletedView({ isPayLater, customerNote }) {
+  stopQrisCountdown();
+  orderSentSuccessfully = true;
+
+  const idsToClose = [
+    'order-hero-card',
+    'payment-gateway-card',
+    'order-receipt-panel',
+    'order-summary-card',
+    'back-to-catalog-btn',
+  ];
+  for (const id of idsToClose) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = true;
+  }
+
+  const orderRef = currentOrder
+    ? `${currentOrder.orderCode} · ${formatRupiah(currentOrder.totals?.total || 0)}`
+    : '';
+  const desc = isPayLater
+    ? 'Detail pesanan Bayar Nanti dan gambar struk berhasil dikirim otomatis ke WhatsApp Admin. Status pesanan kamu sedang diproses.'
+    : 'Detail pesanan, bukti pembayaran, dan gambar struk berhasil dikirim otomatis ke WhatsApp Admin. Status pesanan kamu sedang diproses.';
+
+  setDeliveryStatusCard({
+    state: 'success',
+    title: 'Berhasil Dikirim ke WhatsApp Admin',
+    desc,
+    orderRef,
+    customerNote,
+    showFallback: false,
+    showSuccessActions: true,
+  });
+
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 function stopQrisCountdown() {
@@ -447,17 +541,21 @@ async function selectPaymentMethod(method, providerId = '') {
   activeMethod = method;
   setPaymentTabsUi(method);
 
+  const promptEl = document.getElementById('payment-method-prompt');
   const loadingEl = document.getElementById('payment-method-loading');
   const errorEl = document.getElementById('payment-method-error');
   const errorText = document.getElementById('payment-method-error-text');
   const qrisPanel = document.getElementById('payment-panel-qris');
   const manualPanel = document.getElementById('payment-panel-manual');
+  const proofSection = document.getElementById('proof-upload-section');
 
   stopQrisCountdown();
+  if (promptEl) promptEl.hidden = true;
   if (loadingEl) loadingEl.hidden = false;
   if (errorEl) errorEl.hidden = true;
   if (qrisPanel) qrisPanel.hidden = true;
   if (manualPanel) manualPanel.hidden = true;
+  if (proofSection) proofSection.hidden = true;
 
   try {
     const amount = Number(currentOrder.totals?.total || 0);
@@ -492,6 +590,7 @@ async function selectPaymentMethod(method, providerId = '') {
         qrImg.alt = `QRIS Dinamis ${formatRupiah(session.amount)} untuk ${session.orderCode}`;
       }
       if (qrisPanel) qrisPanel.hidden = false;
+      if (proofSection) proofSection.hidden = false;
       startQrisCountdown(session.expiresAt);
       updateManualWhatsAppLinks();
     } else {
@@ -529,6 +628,7 @@ async function selectPaymentMethod(method, providerId = '') {
 
       renderManualProviderDetails(session, session.selected);
       if (manualPanel) manualPanel.hidden = false;
+      if (proofSection) proofSection.hidden = false;
     }
   } catch (err) {
     if (loadingEl) loadingEl.hidden = true;
@@ -541,10 +641,23 @@ async function selectPaymentMethod(method, providerId = '') {
 
 async function initPayNowGateway() {
   const card = document.getElementById('payment-gateway-card');
+  const promptEl = document.getElementById('payment-method-prompt');
   const loadingEl = document.getElementById('payment-method-loading');
   const errorEl = document.getElementById('payment-method-error');
   const errorText = document.getElementById('payment-method-error-text');
+  const qrisPanel = document.getElementById('payment-panel-qris');
+  const manualPanel = document.getElementById('payment-panel-manual');
+  const proofSection = document.getElementById('proof-upload-section');
   if (card) card.hidden = false;
+
+  // Keep QRIS, Bank/E-Wallet details, and proof upload hidden until user picks a method
+  activeMethod = '';
+  activeSession = null;
+  setPaymentTabsUi('');
+  if (promptEl) promptEl.hidden = true;
+  if (qrisPanel) qrisPanel.hidden = true;
+  if (manualPanel) manualPanel.hidden = true;
+  if (proofSection) proofSection.hidden = true;
 
   // Show fallback WA phone input only if snapshot didn't include customerPhone
   const legacyPhoneWrap = document.getElementById('legacy-phone-wrap');
@@ -580,23 +693,25 @@ async function initPayNowGateway() {
       ewalletTab.hidden = !ewalletAvail;
     }
 
-    const firstMethod = qrisAvail ? 'qris' : bankAvail ? 'bank' : ewalletAvail ? 'ewallet' : '';
-    if (!firstMethod) {
-      if (loadingEl) loadingEl.hidden = true;
+    if (loadingEl) loadingEl.hidden = true;
+
+    const hasAnyMethod = qrisAvail || bankAvail || ewalletAvail;
+    if (!hasAnyMethod) {
       if (errorEl && errorText) {
         errorText.textContent =
-          'Admin belum mengaktifkan QRIS, Transfer Bank, atau E-Wallet. Gunakan tombol Chat WhatsApp Admin Manual di bawah.';
+          'Admin belum mengaktifkan QRIS, Transfer Bank, atau E-Wallet. Silakan coba muat ulang beberapa saat lagi.';
         errorEl.hidden = false;
       }
       return;
     }
 
-    await selectPaymentMethod(firstMethod);
+    // Do NOT auto-select QRIS or generate QRIS until user explicitly clicks a payment method!
+    if (promptEl) promptEl.hidden = false;
   } catch (err) {
     if (loadingEl) loadingEl.hidden = true;
     if (errorEl && errorText) {
       errorText.textContent =
-        err.message || 'Server pembayaran sedang tidak terjangkau. Silakan coba muat ulang atau kirim manual ke WhatsApp Admin.';
+        err.message || 'Server pembayaran sedang tidak terjangkau. Silakan coba muat ulang metode pembayaran.';
       errorEl.hidden = false;
     }
   }
@@ -682,20 +797,12 @@ async function dispatchOrderToBot({ isPayLater }) {
     const result = await submitStorefrontOrder(payload);
 
     if (result?.adminDelivered) {
-      orderSentSuccessfully = true;
       const customerNote = result.customerDelivered
         ? `Salinan struk beserta status "Sedang Diproses Admin" sudah dikirim otomatis ke WhatsApp kamu (+${customerPhone}).`
-        : `Pesanan sudah masuk ke Admin. Catatan: pengiriman salinan struk ke WhatsApp kamu tertunda — kamu bisa mengunduh struk di bawah ini.`;
+        : `Pesanan sudah masuk ke Admin. Catatan: pengiriman salinan struk ke WhatsApp kamu tertunda, Admin akan segera menghubungimu.`;
 
-      setDeliveryStatusCard({
-        state: 'success',
-        title: 'Berhasil Dikirim ke WhatsApp Admin',
-        desc: isPayLater
-          ? 'Detail pesanan Bayar Nanti dan gambar struk berhasil dikirim otomatis ke WhatsApp Admin. Status pesanan kamu sedang diproses.'
-          : 'Detail pesanan, bukti pembayaran, dan gambar struk berhasil dikirim otomatis ke WhatsApp Admin. Status pesanan kamu sedang diproses.',
-        customerNote,
-        showFallback: false,
-      });
+      persistOrderDeliveredState({ isPayLater, customerNote });
+      enterOrderCompletedView({ isPayLater, customerNote });
       showToast('Berhasil dikirim ke WhatsApp Admin!');
     } else {
       const reason =
@@ -707,6 +814,7 @@ async function dispatchOrderToBot({ isPayLater }) {
         title: 'Gagal Dikirim Otomatis oleh Bot',
         desc: `${reason} Silakan klik tombol di bawah untuk mengirim detail pesanan langsung ke WhatsApp Admin secara manual.`,
         showFallback: true,
+        showSuccessActions: false,
       });
     }
   } catch (err) {
@@ -715,12 +823,15 @@ async function dispatchOrderToBot({ isPayLater }) {
       title: 'Gagal Dikirim Otomatis oleh Bot',
       desc: `${err.message || 'Tidak dapat terhubung ke server bot.'} Silakan gunakan tombol Kirim Manual ke WhatsApp Admin di bawah ini.`,
       showFallback: true,
+      showSuccessActions: false,
     });
   } finally {
     isSubmittingToBot = false;
     updateSubmitProofButtonState();
-    const statusCard = document.getElementById('bot-delivery-status-card');
-    statusCard?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (!orderSentSuccessfully) {
+      const statusCard = document.getElementById('bot-delivery-status-card');
+      statusCard?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   }
 }
 
@@ -861,7 +972,7 @@ function wireInteractiveControls(order) {
     dispatchOrderToBot({ isPayLater });
   });
 
-  // Manual WhatsApp links trigger receipt download as convenience
+  // Manual WhatsApp fallback (ONLY shown on confirmed bot failure) triggers receipt download
   const handleManualWaClick = () => {
     updateManualWhatsAppLinks();
     triggerReceiptDownload();
@@ -869,7 +980,11 @@ function wireInteractiveControls(order) {
     showToast('Struk diunduh otomatis — membuka WhatsApp Admin...');
   };
   document.getElementById('manual-whatsapp-fallback-btn')?.addEventListener('click', handleManualWaClick);
-  document.getElementById('open-whatsapp-link')?.addEventListener('click', handleManualWaClick);
+
+  // Clear finished order when returning to catalog for a new order
+  document.getElementById('delivery-new-order-btn')?.addEventListener('click', () => {
+    clearPendingOrderStorage();
+  });
 
   const copyBtn = document.getElementById('copy-order-btn');
   copyBtn?.addEventListener('click', async () => {
@@ -928,6 +1043,16 @@ async function initOrderPage() {
   wireInteractiveControls(order);
 
   const isPayLater = Boolean(order.totals?.isPayLater);
+
+  // If this order was already delivered to Admin (e.g. user refreshed tab), keep only the clean success view
+  if (order.deliveredToAdmin) {
+    enterOrderCompletedView({
+      isPayLater: Boolean(order.deliveredSummary?.isPayLater ?? isPayLater),
+      customerNote: String(order.deliveredSummary?.customerNote || ''),
+    });
+    return;
+  }
+
   if (!isPayLater) {
     initPayNowGateway();
   }

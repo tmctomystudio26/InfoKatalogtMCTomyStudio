@@ -21,11 +21,11 @@
       rel="stylesheet"
     />
 
-    <link rel="stylesheet" href="./css/tokens.min.css?v=117" />
-    <link rel="stylesheet" href="./css/styles.min.css?v=117" />
+    <link rel="stylesheet" href="./css/tokens.min.css?v=118" />
+    <link rel="stylesheet" href="./css/styles.min.css?v=118" />
     <script>
       (function () {
-        var CURRENT_CACHE = 'manifestudio-cache-v117';
+        var CURRENT_CACHE = 'manifestudio-cache-v118';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -36,7 +36,7 @@
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=117').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=118').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }
@@ -92,7 +92,7 @@
 
       <section id="order-ready-view" class="order-page-stack" hidden>
         <!-- 1. Header & Order Code -->
-        <div class="order-panel-card order-hero-card">
+        <div id="order-hero-card" class="order-panel-card order-hero-card">
           <div class="order-status-head">
             <div>
               <p class="order-eyebrow" id="order-mode-eyebrow">Selesaikan Pembayaran</p>
@@ -113,6 +113,8 @@
           aria-live="polite"
           hidden
         >
+          <div class="delivery-order-ref mono-num" id="delivery-order-ref" hidden></div>
+
           <div class="delivery-status-header">
             <div class="delivery-status-icon" id="delivery-status-icon" aria-hidden="true"></div>
             <div class="delivery-status-copy">
@@ -124,6 +126,7 @@
           </div>
           <p class="delivery-customer-note" id="delivery-customer-note" hidden></p>
 
+          <!-- ONLY shown when bot delivery to Admin explicitly FAILED -->
           <div class="delivery-fallback-actions" id="delivery-fallback-actions" hidden>
             <a
               href="#"
@@ -137,6 +140,13 @@
             <button type="button" class="btn btn-secondary btn-full" id="retry-bot-send-btn">
               Coba Kirim Ulang via Bot
             </button>
+          </div>
+
+          <!-- ONLY shown when bot delivery to Admin SUCCEEDED (all other panels closed) -->
+          <div class="delivery-success-actions" id="delivery-success-actions" hidden>
+            <a href="./index.html" class="btn btn-primary btn-full" id="delivery-new-order-btn">
+              Buat Pesanan Lain
+            </a>
           </div>
         </div>
 
@@ -180,6 +190,11 @@
             >
               E-Wallet
             </button>
+          </div>
+
+          <!-- Initial Prompt before user selects a payment method -->
+          <div id="payment-method-prompt" class="payment-state-box" hidden>
+            Silakan pilih salah satu metode pembayaran di atas terlebih dahulu untuk menampilkan instruksi pembayaran dan kolom unggah bukti.
           </div>
 
           <!-- Loading / Server Error State -->
@@ -280,8 +295,8 @@
             </div>
           </div>
 
-          <!-- Proof of Payment Upload (Visible for ALL Bayar Sekarang methods) -->
-          <div id="proof-upload-section" class="proof-upload-section">
+          <!-- Proof of Payment Upload (Hidden until user selects a payment method) -->
+          <div id="proof-upload-section" class="proof-upload-section" hidden>
             <div class="proof-upload-head">
               <h3 class="proof-upload-title">Unggah Bukti Pembayaran <span class="req">*</span></h3>
               <p class="proof-upload-sub">
@@ -337,7 +352,7 @@
         </section>
 
         <!-- 4. Receipt Preview -->
-        <div class="order-panel-card order-receipt-panel">
+        <div id="order-receipt-panel" class="order-panel-card order-receipt-panel">
           <div class="order-receipt-head">
             <h2 class="order-subhead">Struk Pesanan Otomatis</h2>
             <span class="order-size-tag mono-num" id="order-receipt-size">Membuat struk...</span>
@@ -355,7 +370,7 @@
         </div>
 
         <!-- 5. Transaction Summary & Secondary Actions -->
-        <div class="order-panel-card">
+        <div id="order-summary-card" class="order-panel-card">
           <h2 class="order-subhead">Ringkasan Transaksi</h2>
           <div id="order-meta-list" class="order-meta-list"></div>
           <div id="order-items-summary" class="order-items-summary"></div>
@@ -375,27 +390,18 @@
                 Salin Teks
               </button>
             </div>
-            <a
-              href="#"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="btn btn-ghost btn-full"
-              id="open-whatsapp-link"
-            >
-              Chat WhatsApp Admin Manual
-            </a>
           </div>
         </div>
 
         <!-- 6. Back to Catalog CTA -->
         <a href="./index.html" class="btn btn-ghost btn-full" id="back-to-catalog-btn">
-          Buat Pesanan Baru / Kembali ke Katalog
+          Buat Pesanan Lain / Kembali ke Katalog
         </a>
       </section>
     </main>
 
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/order.js?v=117"></script>
+    <script type="module" src="./js/order.js?v=118"></script>
   </body>
 </html>

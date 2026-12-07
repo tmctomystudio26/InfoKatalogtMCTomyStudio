@@ -24590,9 +24590,23 @@ html[data-studio-view='home'] #studio-tool-view {
   line-height: 1.45;
 }
 
-.delivery-fallback-actions {
+.delivery-fallback-actions,
+.delivery-success-actions {
   display: grid;
   gap: 0.55rem;
+}
+
+.delivery-order-ref {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  padding: 0.3rem 0.65rem;
+  border-radius: 7px;
+  background-color: var(--surface-elevated);
+  border: 1px solid var(--border);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--ink-secondary);
 }
 
 @keyframes manifestSpin {
