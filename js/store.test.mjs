@@ -152,6 +152,7 @@ import {
   normalizeBannerScrim,
   normalizeBanners,
   normalizeBrandConfig,
+  normalizeCustomerWhatsApp,
   normalizeOpenGraphConfig,
   normalizeUtilityConfig,
   pruneCatalogHistory,
@@ -4496,3 +4497,53 @@ test('v102: live data/catalog.json is 100% synced with 17 utilities, 18 Gen-Z ma
     assert.ok(fs.statSync(absPath).size > 10_000, `Banner asset too small: ${absPath}`);
   }
 });
+
+test('v117: normalizeCustomerWhatsApp, required phone validation, and createOrderSnapshot preserve customerPhone', () => {
+  assert.equal(normalizeCustomerWhatsApp('0851-2293-6027'), '6285122936027');
+  assert.equal(normalizeCustomerWhatsApp('+62 851 2293 6027'), '6285122936027');
+  assert.equal(normalizeCustomerWhatsApp('85122936027'), '6285122936027');
+  assert.equal(normalizeCustomerWhatsApp('123'), '');
+
+  const cart = [
+    {
+      productId: 'netflix-premium',
+      productName: 'Netflix Premium',
+      variantId: 'nf-1m',
+      variantName: '1 Bulan',
+      price: 25000,
+      quantity: 1,
+    },
+  ];
+  const missingPhone = validateOrderForm({
+    customerName: 'Andi',
+    customerPhone: '',
+    requirePhone: true,
+    paymentOption: 'Bayar Sekarang',
+    cart,
+  });
+  assert.equal(missingPhone.valid, false);
+  assert.ok(missingPhone.error.includes('WhatsApp'));
+
+  const validPhone = validateOrderForm({
+    customerName: 'Andi',
+    customerPhone: '085122936027',
+    requirePhone: true,
+    paymentOption: 'Bayar Sekarang',
+    cart,
+  });
+  assert.equal(validPhone.valid, true);
+
+  const totals = calculateCartTotals(cart, { paymentOption: 'Bayar Sekarang' });
+  const snap = createOrderSnapshot({
+    orderCode: 'MS-261207-112233',
+    brandName: 'Manifestore',
+    customerName: 'Andi',
+    customerPhone: '085122936027',
+    paymentOption: 'Bayar Sekarang',
+    cart,
+    totals,
+  });
+  assert.equal(snap.customerPhone, '6285122936027');
+  assert.ok(snap.caption.includes('+6285122936027'));
+});
+

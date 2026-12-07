@@ -275,12 +275,42 @@ export function calculateCartTotals(
   };
 }
 
-export function validateOrderForm({ customerName, paymentOption, cart }) {
+export function normalizeCustomerWhatsApp(rawPhone = '') {
+  const digits = String(rawPhone || '').replace(/[^\d]/g, '');
+  if (!digits) return '';
+  let normalized = digits;
+  if (normalized.startsWith('0')) {
+    normalized = `62${normalized.slice(1)}`;
+  } else if (normalized.startsWith('8')) {
+    normalized = `62${normalized}`;
+  }
+  if (normalized.length < 10 || normalized.length > 15) {
+    return '';
+  }
+  return normalized;
+}
+
+export function validateOrderForm({
+  customerName,
+  customerPhone,
+  requirePhone = false,
+  paymentOption,
+  cart,
+}) {
   if (!Array.isArray(cart) || cart.length === 0) {
     return { valid: false, error: 'Keranjang belanja masih kosong. Pilih minimal satu paket.' };
   }
   if (!customerName || !customerName.trim()) {
     return { valid: false, error: 'Masukkan nama panggilan Anda untuk identifikasi pesanan.' };
+  }
+  if (requirePhone || customerPhone !== undefined) {
+    const cleanPhone = normalizeCustomerWhatsApp(customerPhone);
+    if (!cleanPhone) {
+      return {
+        valid: false,
+        error: 'Masukkan nomor WhatsApp aktif yang valid (contoh: 085122936027) agar bot dapat mengirim struk pesanan.',
+      };
+    }
   }
   if (!paymentOption || !paymentOption.trim()) {
     return { valid: false, error: 'Pilih metode pembayaran terlebih dahulu.' };
@@ -303,8 +333,10 @@ export function buildWhatsAppOrderCaption({
   orderCode = '',
   brandName = 'Manifestudio',
   customerName,
+  customerPhone = '',
   whatsappNote = '',
   paymentOption,
+  paymentMethodDetail = '',
   cart,
   totals,
 }) {
@@ -313,11 +345,13 @@ export function buildWhatsAppOrderCaption({
       ? totals.payLaterPercent
       : Math.round(Number(totals?.payLaterRate ?? 0.1) * 1000) / 10;
   const headerBrand = String(brandName || 'Manifestudio').trim().toUpperCase() || 'MANIFESTUDIO';
+  const cleanCustomerPhone = normalizeCustomerWhatsApp(customerPhone);
 
   const lines = [
     `*PESANAN BARU — ${headerBrand}*`,
     ...(orderCode ? [`No. Pesanan: *${orderCode}*`] : []),
     `Pemesan: *${customerName.trim()}*`,
+    ...(cleanCustomerPhone ? [`WhatsApp Pemesan: +${cleanCustomerPhone}`] : []),
     '',
     '*Rincian Paket:*',
   ];
@@ -354,7 +388,9 @@ export function buildWhatsAppOrderCaption({
 
   lines.push('');
   lines.push('*Informasi Pembayaran:*');
-  lines.push(`• Metode: ${paymentOption}`);
+  lines.push(
+    `• Metode: ${paymentMethodDetail ? `${paymentOption} (${paymentMethodDetail})` : paymentOption}`
+  );
   if (whatsappNote.trim()) {
     lines.push(`• Catatan / Email: ${whatsappNote.trim()}`);
   }
@@ -378,6 +414,7 @@ export function createOrderSnapshot({
   brandName = 'Manifestudio',
   whatsappNumber = '6285122936027',
   customerName,
+  customerPhone = '',
   whatsappNote = '',
   paymentOption,
   cart = [],
@@ -385,6 +422,7 @@ export function createOrderSnapshot({
   now = new Date(),
 }) {
   const safeBrandName = String(brandName || 'Manifestudio').trim() || 'Manifestudio';
+  const cleanCustomerPhone = normalizeCustomerWhatsApp(customerPhone);
   const safeCart = (Array.isArray(cart) ? cart : []).map((item) => ({
     productId: item.productId,
     productName: item.productName,
@@ -398,6 +436,7 @@ export function createOrderSnapshot({
     orderCode,
     brandName: safeBrandName,
     customerName,
+    customerPhone: cleanCustomerPhone,
     whatsappNote,
     paymentOption,
     cart: safeCart,
@@ -410,6 +449,7 @@ export function createOrderSnapshot({
     createdAt: now instanceof Date ? now.toISOString() : String(now),
     whatsappNumber: String(whatsappNumber || '6285122936027'),
     customerName: String(customerName || '').trim(),
+    customerPhone: cleanCustomerPhone,
     whatsappNote: String(whatsappNote || '').trim(),
     paymentOption,
     cart: safeCart,

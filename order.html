@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Konfirmasi Pesanan &amp; Struk — Manifestudio</title>
+    <title>Pembayaran &amp; Konfirmasi Pesanan — Manifestore</title>
     <meta
       name="description"
-      content="Halaman konfirmasi pesanan dan unduh struk otomatis Manifestudio untuk dikirim langsung ke WhatsApp Admin."
+      content="Halaman pembayaran QRIS dinamis otomatis, transfer bank, e-wallet, unggah bukti bayar, dan konfirmasi struk otomatis Manifestore."
     />
     <meta name="robots" content="noindex, nofollow" />
     <meta name="theme-color" content="#090D16" />
@@ -21,11 +21,11 @@
       rel="stylesheet"
     />
 
-    <link rel="stylesheet" href="./css/tokens.min.css?v=113" />
-    <link rel="stylesheet" href="./css/styles.min.css?v=113" />
+    <link rel="stylesheet" href="./css/tokens.min.css?v=117" />
+    <link rel="stylesheet" href="./css/styles.min.css?v=117" />
     <script>
       (function () {
-        var CURRENT_CACHE = 'manifestudio-cache-v113';
+        var CURRENT_CACHE = 'manifestudio-cache-v117';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -36,7 +36,7 @@
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=113').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=117').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }
@@ -47,17 +47,17 @@
   <body>
     <header class="site-header">
       <div class="container header-inner">
-        <a href="./index.html" class="brand-link" aria-label="Kembali ke katalog Manifestudio">
+        <a href="./index.html" class="brand-link" aria-label="Kembali ke katalog Manifestore">
           <img
             id="header-brand-logo"
             src="./assets/icons/brand-icon.svg"
-            alt="Logo Manifestudio"
+            alt="Logo Manifestore"
             width="36"
             height="36"
             class="brand-mark"
           />
           <div class="brand-text">
-            <span id="header-brand-name" class="brand-name">Manifestudio</span>
+            <span id="header-brand-name" class="brand-name">Manifestore</span>
             <span id="header-brand-tagline" class="brand-tagline">by Tomy</span>
           </div>
         </a>
@@ -85,7 +85,7 @@
         </svg>
         <h1>Belum Ada Pesanan Aktif</h1>
         <p>
-          Silakan pilih layanan di katalog Manifestudio terlebih dahulu untuk membuat pesanan dan struk otomatis.
+          Silakan pilih layanan di katalog Manifestore terlebih dahulu untuk membuat pesanan dan pembayaran otomatis.
         </p>
         <a href="./index.html" class="btn btn-primary">Pilih Layanan di Katalog</a>
       </section>
@@ -95,50 +95,277 @@
         <div class="order-panel-card order-hero-card">
           <div class="order-status-head">
             <div>
-              <p class="order-eyebrow">Pesanan Siap Dikirim</p>
+              <p class="order-eyebrow" id="order-mode-eyebrow">Selesaikan Pembayaran</p>
               <h1 class="order-page-title" id="order-code-heading">MS-000000</h1>
             </div>
-            <span class="order-size-tag mono-num" id="order-receipt-size">Membuat struk...</span>
+            <div class="order-hero-total-box">
+              <span class="order-hero-total-label">Total Nominal Pas</span>
+              <strong class="order-hero-total-value mono-num" id="order-total-hero">Rp0</strong>
+            </div>
           </div>
         </div>
 
-        <!-- 2. Receipt Preview (Minimalist, no title or bloated text) -->
+        <!-- 2. Delivery Status Box (Shown during/after Bot Dispatch for BOTH Bayar Sekarang & Bayar Nanti) -->
+        <div
+          id="bot-delivery-status-card"
+          class="order-panel-card delivery-status-card"
+          role="status"
+          aria-live="polite"
+          hidden
+        >
+          <div class="delivery-status-header">
+            <div class="delivery-status-icon" id="delivery-status-icon" aria-hidden="true"></div>
+            <div class="delivery-status-copy">
+              <h2 class="delivery-status-title" id="delivery-status-title">Mengirim Pesanan...</h2>
+              <p class="delivery-status-desc" id="delivery-status-desc">
+                Sedang meneruskan rincian pesanan ke WhatsApp Admin dan salinan struk ke WhatsApp kamu.
+              </p>
+            </div>
+          </div>
+          <p class="delivery-customer-note" id="delivery-customer-note" hidden></p>
+
+          <div class="delivery-fallback-actions" id="delivery-fallback-actions" hidden>
+            <a
+              href="#"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-primary btn-full"
+              id="manual-whatsapp-fallback-btn"
+            >
+              Kirim Manual ke WhatsApp Admin
+            </a>
+            <button type="button" class="btn btn-secondary btn-full" id="retry-bot-send-btn">
+              Coba Kirim Ulang via Bot
+            </button>
+          </div>
+        </div>
+
+        <!-- 3. Bayar Sekarang: Payment Method Selector + Dynamic QRIS / Bank / E-Wallet + Proof Upload -->
+        <section id="payment-gateway-card" class="order-panel-card payment-gateway-card" hidden>
+          <div class="payment-gateway-head">
+            <div>
+              <h2 class="order-subhead">Pilih Metode Pembayaran</h2>
+              <p class="order-lead">Nominal sudah pas sesuai total pesanan, tanpa kode unik tambahan.</p>
+            </div>
+          </div>
+
+          <div class="payment-method-tabs" id="payment-method-tabs" role="tablist" aria-label="Metode pembayaran">
+            <button
+              type="button"
+              role="tab"
+              class="payment-tab-btn"
+              id="tab-btn-qris"
+              data-pay-method="qris"
+              aria-selected="false"
+            >
+              QRIS Otomatis
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="payment-tab-btn"
+              id="tab-btn-bank"
+              data-pay-method="bank"
+              aria-selected="false"
+            >
+              Transfer Bank
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="payment-tab-btn"
+              id="tab-btn-ewallet"
+              data-pay-method="ewallet"
+              aria-selected="false"
+            >
+              E-Wallet
+            </button>
+          </div>
+
+          <!-- Loading / Server Error State -->
+          <div id="payment-method-loading" class="payment-state-box" hidden>
+            Menyiapkan detail pembayaran aman dari server...
+          </div>
+          <div id="payment-method-error" class="payment-error-box" role="alert" hidden>
+            <p id="payment-method-error-text"></p>
+            <button type="button" class="btn btn-secondary btn-sm" id="retry-load-methods-btn">
+              Muat Ulang Metode
+            </button>
+          </div>
+
+          <!-- Panel A: Dynamic QRIS -->
+          <div id="payment-panel-qris" class="payment-panel" role="tabpanel" hidden>
+            <div class="qris-card-surface" id="qris-screenshot-surface">
+              <div class="qris-card-top">
+                <div>
+                  <span class="qris-merchant-kicker">QRIS DINAMIS OTOMATIS</span>
+                  <h3 class="qris-merchant-name" id="qris-merchant-name">Manifestore</h3>
+                  <span class="qris-merchant-city" id="qris-merchant-city"></span>
+                </div>
+                <div class="qris-timer-box" id="qris-timer-box">
+                  <span class="qris-timer-label">Sisa Waktu</span>
+                  <strong class="qris-timer-value mono-num" id="qris-countdown-text">15:00</strong>
+                </div>
+              </div>
+
+              <div class="qris-amount-bar">
+                <span>Total Bayar Pas</span>
+                <strong class="mono-num" id="qris-amount-text">Rp0</strong>
+              </div>
+
+              <div class="qris-image-frame">
+                <img
+                  id="qris-dynamic-img"
+                  src=""
+                  alt="QRIS Dinamis sesuai nominal pesanan"
+                  class="qris-dynamic-img"
+                  width="320"
+                  height="320"
+                />
+                <div id="qris-expired-overlay" class="qris-expired-overlay" hidden>
+                  <strong>QRIS Kedaluwarsa</strong>
+                  <p>Batas waktu habis. Buat ulang QRIS baru dengan nominal yang sama.</p>
+                  <button type="button" class="btn btn-primary btn-sm" id="regenerate-qris-btn">
+                    Buat Ulang QRIS
+                  </button>
+                </div>
+              </div>
+
+              <p class="qris-scan-hint">
+                Kamu bisa langsung <strong>screenshot halaman ini</strong> atau klik tombol di bawah untuk mengunduh QRIS, lalu scan melalui GoPay, DANA, OVO, ShopeePay, BCA, BRI, Mandiri, atau SeaBank.
+              </p>
+            </div>
+
+            <div class="qris-actions-row">
+              <button type="button" class="btn btn-secondary btn-full" id="download-qris-btn">
+                Unduh QRIS (.png)
+              </button>
+            </div>
+          </div>
+
+          <!-- Panel B & C: Transfer Bank & E-Wallet -->
+          <div id="payment-panel-manual" class="payment-panel" role="tabpanel" hidden>
+            <div id="manual-provider-selector" class="provider-selector-grid" hidden></div>
+
+            <div class="transfer-detail-card">
+              <div class="transfer-detail-row">
+                <span class="transfer-detail-label" id="manual-provider-type-label">Tujuan Transfer</span>
+                <strong class="transfer-detail-value" id="manual-provider-name">-</strong>
+              </div>
+
+              <div class="transfer-detail-row is-copyable">
+                <div>
+                  <span class="transfer-detail-label" id="manual-number-label">Nomor Rekening</span>
+                  <strong class="transfer-account-number mono-num" id="manual-account-number">-</strong>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" id="copy-account-number-btn">
+                  Salin Nomor
+                </button>
+              </div>
+
+              <div class="transfer-detail-row">
+                <span class="transfer-detail-label">Atas Nama</span>
+                <strong class="transfer-detail-value" id="manual-account-holder">-</strong>
+              </div>
+
+              <div class="transfer-detail-row is-copyable">
+                <div>
+                  <span class="transfer-detail-label">Nominal Pas (Tanpa Kode Unik)</span>
+                  <strong class="transfer-account-number mono-num" id="manual-exact-amount">Rp0</strong>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" id="copy-exact-amount-btn">
+                  Salin Nominal
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Proof of Payment Upload (Visible for ALL Bayar Sekarang methods) -->
+          <div id="proof-upload-section" class="proof-upload-section">
+            <div class="proof-upload-head">
+              <h3 class="proof-upload-title">Unggah Bukti Pembayaran <span class="req">*</span></h3>
+              <p class="proof-upload-sub">
+                Setelah berhasil membayar via QRIS, Transfer Bank, atau E-Wallet, unggah screenshot/foto bukti bayar di sini agar bot langsung meneruskannya ke Admin.
+              </p>
+            </div>
+
+            <!-- Fallback customer WA input ONLY shown if snapshot lacks customerPhone -->
+            <div id="legacy-phone-wrap" class="form-field" hidden>
+              <label for="order-customer-phone-input">Nomor WhatsApp Kamu <span class="req">*</span></label>
+              <input
+                type="tel"
+                id="order-customer-phone-input"
+                inputmode="tel"
+                placeholder="Contoh: 085122936027"
+                maxlength="20"
+              />
+            </div>
+
+            <label for="proof-file-input" class="proof-dropzone" id="proof-dropzone">
+              <input
+                type="file"
+                id="proof-file-input"
+                accept="image/jpeg,image/png,image/webp"
+                class="sr-only-input"
+              />
+              <span class="proof-dropzone-title" id="proof-dropzone-label">Pilih Foto / Screenshot Bukti Bayar</span>
+              <span class="proof-dropzone-meta">Format JPG, PNG, atau WebP · Maksimal 8 MB (otomatis dikompres)</span>
+            </label>
+
+            <div id="proof-preview-card" class="proof-preview-card" hidden>
+              <img id="proof-preview-img" src="" alt="Preview bukti pembayaran" class="proof-preview-img" />
+              <div class="proof-preview-meta">
+                <strong id="proof-preview-name">bukti-bayar.jpg</strong>
+                <span id="proof-preview-size" class="mono-num">0 KB</span>
+                <button type="button" class="btn btn-secondary btn-sm" id="clear-proof-btn">
+                  Ganti Foto
+                </button>
+              </div>
+            </div>
+
+            <div id="proof-error-msg" class="form-error" role="alert" hidden></div>
+
+            <button
+              type="button"
+              id="submit-payment-proof-btn"
+              class="btn btn-primary btn-full"
+              disabled
+            >
+              Kirim Bukti &amp; Konfirmasi ke Admin
+            </button>
+          </div>
+        </section>
+
+        <!-- 4. Receipt Preview -->
         <div class="order-panel-card order-receipt-panel">
+          <div class="order-receipt-head">
+            <h2 class="order-subhead">Struk Pesanan Otomatis</h2>
+            <span class="order-size-tag mono-num" id="order-receipt-size">Membuat struk...</span>
+          </div>
           <div class="receipt-preview-wrap" id="receipt-preview-container">
             <div class="receipt-loading" id="receipt-loading-text">Menyiapkan gambar struk...</div>
             <img
               id="order-receipt-img"
               src=""
-              alt="Preview struk belanja Manifestudio"
+              alt="Preview struk belanja Manifestore"
               class="receipt-preview-img"
               hidden
             />
           </div>
         </div>
 
-        <!-- 3. Transaction Summary & Action Buttons at the Bottom -->
+        <!-- 5. Transaction Summary & Secondary Actions -->
         <div class="order-panel-card">
           <h2 class="order-subhead">Ringkasan Transaksi</h2>
           <div id="order-meta-list" class="order-meta-list"></div>
           <div id="order-items-summary" class="order-items-summary"></div>
           <div id="order-totals-summary" class="summary-breakdown"></div>
 
-          <!-- Action buttons placed below Total Bayar -->
           <div class="order-actions-stack" style="margin-top: 0.85rem;">
-            <a
-              href="#"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="btn btn-primary btn-full"
-              id="open-whatsapp-link"
-            >
-              Kirim Pesanan ke WhatsApp Admin
-            </a>
-
             <div class="order-secondary-actions">
               <a
                 href="#"
-                download="struk-manifestudio.jpg"
+                download="struk-manifestore.jpg"
                 class="btn btn-secondary btn-sm"
                 id="download-receipt-btn"
               >
@@ -148,10 +375,19 @@
                 Salin Teks
               </button>
             </div>
+            <a
+              href="#"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-ghost btn-full"
+              id="open-whatsapp-link"
+            >
+              Chat WhatsApp Admin Manual
+            </a>
           </div>
         </div>
 
-        <!-- 4. Back to Catalog CTA -->
+        <!-- 6. Back to Catalog CTA -->
         <a href="./index.html" class="btn btn-ghost btn-full" id="back-to-catalog-btn">
           Buat Pesanan Baru / Kembali ke Katalog
         </a>
@@ -160,6 +396,6 @@
 
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/order.js?v=113"></script>
+    <script type="module" src="./js/order.js?v=117"></script>
   </body>
 </html>

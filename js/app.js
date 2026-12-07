@@ -23,7 +23,7 @@ import {
   syncPaymentOptionsWithBrand,
   updateCartQty,
   validateOrderForm,
-} from './store.js?v=113';
+} from './store.js?v=117';
 import { initPwaManager } from './pwa.js?v=113';
 import {
   computeBannerHydrationWindow,
@@ -42,6 +42,7 @@ import {
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 const CART_STORAGE_KEY = 'manifestudio_cart_v1';
 const NAME_STORAGE_KEY = 'manifestudio_customer_name_v1';
+const PHONE_STORAGE_KEY = 'manifestudio_customer_phone_v1';
 
 const initialCatalog = getDefaultCatalogSnapshot();
 
@@ -54,6 +55,7 @@ const state = {
   inStockOnly: false,
   cart: [],
   customerName: '',
+  customerPhone: '',
   voucherCode: '',
   paymentOption: initialCatalog.paymentOptions[0]?.id || 'Bayar Sekarang',
   whatsappNote: '',
@@ -154,6 +156,11 @@ function loadPersistedState() {
     if (savedName) {
       state.customerName = savedName;
     }
+
+    const savedPhone = localStorage.getItem(PHONE_STORAGE_KEY);
+    if (savedPhone) {
+      state.customerPhone = savedPhone;
+    }
   } catch {
     // Graceful fallback if localStorage is unavailable
   }
@@ -178,6 +185,14 @@ function saveTheme(theme) {
 function saveCustomerName(name) {
   try {
     localStorage.setItem(NAME_STORAGE_KEY, name);
+  } catch {
+    // Ignore
+  }
+}
+
+function saveCustomerPhone(phone) {
+  try {
+    localStorage.setItem(PHONE_STORAGE_KEY, phone);
   } catch {
     // Ignore
   }
@@ -1338,8 +1353,25 @@ function renderCartDrawer() {
                 placeholder="Contoh: Andi"
                 value="${escapeHtml(state.customerName)}"
                 autocomplete="name"
+                maxlength="80"
                 required
               />
+            </div>
+
+            <div class="form-field">
+              <label for="checkout-phone">Nomor WhatsApp Aktif <span class="req">*</span></label>
+              <input
+                type="tel"
+                id="checkout-phone"
+                name="customerPhone"
+                inputmode="tel"
+                placeholder="Contoh: 085122936027"
+                value="${escapeHtml(state.customerPhone)}"
+                autocomplete="tel"
+                maxlength="20"
+                required
+              />
+              <small class="field-helper">Salinan struk &amp; status pesanan akan dikirim otomatis ke nomor ini oleh bot.</small>
             </div>
 
             <div class="form-field">
@@ -1443,6 +1475,15 @@ function renderCartDrawer() {
     if (errorSlot) errorSlot.innerHTML = '';
   });
 
+  const phoneInput = drawerRoot.querySelector('#checkout-phone');
+  phoneInput?.addEventListener('input', (e) => {
+    state.customerPhone = e.target.value;
+    state.checkoutError = '';
+    saveCustomerPhone(state.customerPhone);
+    const errorSlot = drawerRoot.querySelector('#checkout-error-slot');
+    if (errorSlot) errorSlot.innerHTML = '';
+  });
+
   const voucherInput = drawerRoot.querySelector('#checkout-voucher');
   voucherInput?.addEventListener('input', (e) => {
     state.voucherCode = e.target.value;
@@ -1473,6 +1514,8 @@ function renderCartDrawer() {
     e.preventDefault();
     const validation = validateOrderForm({
       customerName: state.customerName,
+      customerPhone: state.customerPhone,
+      requirePhone: true,
       paymentOption: state.paymentOption,
       cart: state.cart,
     });
@@ -1500,6 +1543,7 @@ function renderCartDrawer() {
       orderCode,
       whatsappNumber: brand.whatsappNumber,
       customerName: state.customerName,
+      customerPhone: state.customerPhone,
       whatsappNote: state.whatsappNote,
       paymentOption: state.paymentOption,
       cart: state.cart,

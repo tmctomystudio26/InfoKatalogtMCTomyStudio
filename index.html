@@ -136,11 +136,11 @@
     </style>
     <link
       rel="preload"
-      href="./css/styles.min.css?v=116"
+      href="./css/styles.min.css?v=117"
       as="style"
       onload="this.onload=null;this.rel='stylesheet'"
     />
-    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=116" /></noscript>
+    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=117" /></noscript>
 
     <script>
       (function () {
@@ -152,7 +152,7 @@
             document.documentElement.setAttribute('data-theme', 'light');
           }
         } catch (e) {}
-        var CURRENT_CACHE = 'manifestudio-cache-v116';
+        var CURRENT_CACHE = 'manifestudio-cache-v117';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -163,7 +163,7 @@
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=116').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=117').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }
@@ -467,6 +467,6 @@
     <div id="cart-drawer-root" class="drawer-root" hidden></div>
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/app.js?v=116"></script>
+    <script type="module" src="./js/app.js?v=117"></script>
   </body>
 </html>

@@ -1,4 +1,10 @@
-import { PENDING_ORDER_STORAGE_KEY, formatRupiah, normalizeBrandConfig } from './store.js?v=113';
+import {
+  PENDING_ORDER_STORAGE_KEY,
+  buildWhatsAppOrderCaption,
+  formatRupiah,
+  normalizeBrandConfig,
+  normalizeCustomerWhatsApp,
+} from './store.js?v=117';
 import { loadCatalogData } from './data.js?v=113';
 import { generateReceiptImage } from './receipt.js?v=113';
 import { initPerformanceClass, scheduleIdleTask } from './perf-guard.js?v=113';
@@ -8,14 +14,34 @@ import {
   resolveDisplayBrand,
   resolveSiteContext,
 } from './domain-router.js?v=113';
+import {
+  blobToDataUrl,
+  buildDownloadableQrisCardPng,
+  compressProofImageFile,
+  createPaymentSession,
+  fetchAvailablePaymentMethods,
+  submitStorefrontOrder,
+} from './payment-client.js?v=117';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 
 let activeTheme = 'dark';
 let receiptObjectUrl = '';
 let receiptFileName = '';
+let receiptDataUrl = '';
 let getPngBlobFn = null;
 let orderCaption = '';
+
+let currentOrder = null;
+let availableMethodsMeta = null;
+let activeMethod = ''; // 'qris' | 'bank' | 'ewallet'
+let activeSession = null;
+let selectedProviderOption = null;
+let qrisCountdownInterval = null;
+let isQrisExpired = false;
+let uploadedProof = null; // { dataUrl, sizeKb, fileName }
+let isSubmittingToBot = false;
+let orderSentSuccessfully = false;
 
 function escapeHtml(str) {
   return String(str || '')
@@ -64,7 +90,7 @@ function showToast(message) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toast.hidden = true;
-  }, 2800);
+  }, 3000);
 }
 
 function loadPendingOrder() {
@@ -115,30 +141,97 @@ function copyReceiptPngInBackground() {
       }
       return undefined;
     })
-    .catch(() => {
-      // Optional enhancement: download button remains available
-    });
+    .catch(() => {});
+}
+
+function getEffectiveCustomerPhone() {
+  if (currentOrder?.customerPhone) {
+    const clean = normalizeCustomerWhatsApp(currentOrder.customerPhone);
+    if (clean) return clean;
+  }
+  const fallbackInput = document.getElementById('order-customer-phone-input');
+  return normalizeCustomerWhatsApp(fallbackInput?.value || '');
+}
+
+function getActivePaymentMethodLabel() {
+  if (currentOrder?.totals?.isPayLater) {
+    return currentOrder.paymentOption || 'Bayar Nanti';
+  }
+  if (activeMethod === 'qris') {
+    const merchant = activeSession?.merchantName ? ` — ${activeSession.merchantName}` : '';
+    return `QRIS Otomatis${merchant}`;
+  }
+  if (activeMethod === 'bank') {
+    return selectedProviderOption
+      ? `Transfer Bank ${selectedProviderOption.provider}`
+      : 'Transfer Bank';
+  }
+  if (activeMethod === 'ewallet') {
+    return selectedProviderOption
+      ? `E-Wallet ${selectedProviderOption.provider}`
+      : 'E-Wallet';
+  }
+  return currentOrder?.paymentOption || 'Bayar Sekarang';
+}
+
+function updateManualWhatsAppLinks() {
+  if (!currentOrder) return;
+  const caption = buildWhatsAppOrderCaption({
+    orderCode: currentOrder.orderCode,
+    brandName: currentOrder.brandName || 'Manifestore',
+    customerName: currentOrder.customerName,
+    customerPhone: getEffectiveCustomerPhone(),
+    whatsappNote: currentOrder.whatsappNote || '',
+    paymentOption: currentOrder.paymentOption,
+    paymentMethodDetail: currentOrder.totals?.isPayLater ? '' : getActivePaymentMethodLabel(),
+    cart: currentOrder.cart,
+    totals: currentOrder.totals,
+  });
+  orderCaption = caption;
+  const adminNum = String(currentOrder.whatsappNumber || '6285122936027').replace(/[^\d]/g, '') || '6285122936027';
+  const waHref = `https://wa.me/${adminNum}?text=${encodeURIComponent(caption)}`;
+
+  const fallbackBtn = document.getElementById('manual-whatsapp-fallback-btn');
+  if (fallbackBtn) fallbackBtn.href = waHref;
+  const secondaryWaLink = document.getElementById('open-whatsapp-link');
+  if (secondaryWaLink) secondaryWaLink.href = waHref;
 }
 
 function renderOrderDetails(order) {
   const heading = document.getElementById('order-code-heading');
   if (heading) heading.textContent = order.orderCode;
 
-  const waLink = document.getElementById('open-whatsapp-link');
-  if (waLink) {
-    waLink.href = order.whatsappUrl;
+  const isPayLater = Boolean(order.totals?.isPayLater);
+  const eyebrow = document.getElementById('order-mode-eyebrow');
+  if (eyebrow) {
+    eyebrow.textContent = isPayLater ? 'Pesanan Bayar Nanti' : 'Selesaikan Pembayaran';
   }
+
+  const heroTotal = document.getElementById('order-total-hero');
+  if (heroTotal) {
+    heroTotal.textContent = formatRupiah(order.totals?.total || 0);
+  }
+
+  updateManualWhatsAppLinks();
 
   const metaEl = document.getElementById('order-meta-list');
   if (metaEl) {
-    const isPayLater = Boolean(order.totals?.isPayLater);
+    const cleanPhone = normalizeCustomerWhatsApp(order.customerPhone || '');
     metaEl.innerHTML = `
       <div class="order-meta-row">
         <span>Pemesan</span>
         <strong>${escapeHtml(order.customerName)}</strong>
       </div>
+      ${
+        cleanPhone
+          ? `<div class="order-meta-row">
+              <span>WhatsApp Kamu</span>
+              <strong class="mono-num">+${escapeHtml(cleanPhone)}</strong>
+            </div>`
+          : ''
+      }
       <div class="order-meta-row">
-        <span>Pembayaran</span>
+        <span>Opsi Pesanan</span>
         <strong class="${isPayLater ? 'is-warn-text' : ''}">${escapeHtml(order.paymentOption)}</strong>
       </div>
       ${
@@ -224,11 +317,579 @@ function renderOrderDetails(order) {
   }
 }
 
+function setDeliveryStatusCard({ state, title, desc, customerNote = '', showFallback = false }) {
+  const card = document.getElementById('bot-delivery-status-card');
+  const iconEl = document.getElementById('delivery-status-icon');
+  const titleEl = document.getElementById('delivery-status-title');
+  const descEl = document.getElementById('delivery-status-desc');
+  const custEl = document.getElementById('delivery-customer-note');
+  const fallbackWrap = document.getElementById('delivery-fallback-actions');
+  if (!card) return;
+
+  card.hidden = false;
+  card.classList.remove('is-sending', 'is-success', 'is-failed');
+  card.classList.add(`is-${state}`);
+
+  if (iconEl) {
+    if (state === 'success') {
+      iconEl.innerHTML = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`;
+    } else if (state === 'failed') {
+      iconEl.innerHTML = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
+    } else {
+      iconEl.innerHTML = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="spin-icon"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`;
+    }
+  }
+
+  if (titleEl) titleEl.textContent = title;
+  if (descEl) descEl.textContent = desc;
+  if (custEl) {
+    if (customerNote) {
+      custEl.textContent = customerNote;
+      custEl.hidden = false;
+    } else {
+      custEl.textContent = '';
+      custEl.hidden = true;
+    }
+  }
+  if (fallbackWrap) {
+    fallbackWrap.hidden = !showFallback;
+  }
+}
+
+function stopQrisCountdown() {
+  if (qrisCountdownInterval) {
+    clearInterval(qrisCountdownInterval);
+    qrisCountdownInterval = null;
+  }
+}
+
+function formatCountdown(remainingSeconds) {
+  const safe = Math.max(0, Math.floor(remainingSeconds));
+  const mins = String(Math.floor(safe / 60)).padStart(2, '0');
+  const secs = String(safe % 60).padStart(2, '0');
+  return `${mins}:${secs}`;
+}
+
+function startQrisCountdown(expiresAtIso) {
+  stopQrisCountdown();
+  const expiresMs = new Date(expiresAtIso).getTime();
+  const countdownEl = document.getElementById('qris-countdown-text');
+  const timerBox = document.getElementById('qris-timer-box');
+  const expiredOverlay = document.getElementById('qris-expired-overlay');
+  const downloadBtn = document.getElementById('download-qris-btn');
+
+  isQrisExpired = false;
+  if (expiredOverlay) expiredOverlay.hidden = true;
+  if (timerBox) timerBox.classList.remove('is-urgent', 'is-expired');
+  if (downloadBtn) downloadBtn.disabled = false;
+
+  const tick = () => {
+    const remSec = Math.ceil((expiresMs - Date.now()) / 1000);
+    if (remSec <= 0) {
+      stopQrisCountdown();
+      isQrisExpired = true;
+      if (countdownEl) countdownEl.textContent = '00:00';
+      if (timerBox) {
+        timerBox.classList.remove('is-urgent');
+        timerBox.classList.add('is-expired');
+      }
+      if (expiredOverlay) expiredOverlay.hidden = false;
+      if (downloadBtn) downloadBtn.disabled = true;
+      return;
+    }
+    if (countdownEl) countdownEl.textContent = formatCountdown(remSec);
+    if (timerBox) {
+      timerBox.classList.toggle('is-urgent', remSec <= 120);
+    }
+  };
+
+  tick();
+  qrisCountdownInterval = setInterval(tick, 1000);
+}
+
+function setPaymentTabsUi(selectedMethod) {
+  document.querySelectorAll('#payment-method-tabs [data-pay-method]').forEach((btn) => {
+    const m = btn.getAttribute('data-pay-method');
+    const isActive = m === selectedMethod;
+    btn.classList.toggle('is-active', isActive);
+    btn.setAttribute('aria-selected', String(isActive));
+  });
+}
+
+function renderManualProviderDetails(session, chosenOption) {
+  selectedProviderOption = chosenOption;
+  const isBank = session.method === 'bank';
+  const typeLabel = document.getElementById('manual-provider-type-label');
+  const numberLabel = document.getElementById('manual-number-label');
+  const providerName = document.getElementById('manual-provider-name');
+  const accountNumber = document.getElementById('manual-account-number');
+  const accountHolder = document.getElementById('manual-account-holder');
+  const exactAmount = document.getElementById('manual-exact-amount');
+
+  if (typeLabel) typeLabel.textContent = isBank ? 'Bank Tujuan' : 'E-Wallet Tujuan';
+  if (numberLabel) numberLabel.textContent = isBank ? 'Nomor Rekening' : 'Nomor E-Wallet';
+  if (providerName) providerName.textContent = chosenOption.provider;
+  if (accountNumber) accountNumber.textContent = chosenOption.accountNumber;
+  if (accountHolder) accountHolder.textContent = chosenOption.accountName;
+  if (exactAmount) exactAmount.textContent = formatRupiah(session.amount);
+
+  document.querySelectorAll('#manual-provider-selector .provider-choice-btn').forEach((btn) => {
+    const isSelected = btn.getAttribute('data-provider-id') === chosenOption.id;
+    btn.classList.toggle('is-active', isSelected);
+    btn.setAttribute('aria-pressed', String(isSelected));
+  });
+
+  updateManualWhatsAppLinks();
+}
+
+async function selectPaymentMethod(method, providerId = '') {
+  if (!currentOrder) return;
+  activeMethod = method;
+  setPaymentTabsUi(method);
+
+  const loadingEl = document.getElementById('payment-method-loading');
+  const errorEl = document.getElementById('payment-method-error');
+  const errorText = document.getElementById('payment-method-error-text');
+  const qrisPanel = document.getElementById('payment-panel-qris');
+  const manualPanel = document.getElementById('payment-panel-manual');
+
+  stopQrisCountdown();
+  if (loadingEl) loadingEl.hidden = false;
+  if (errorEl) errorEl.hidden = true;
+  if (qrisPanel) qrisPanel.hidden = true;
+  if (manualPanel) manualPanel.hidden = true;
+
+  try {
+    const amount = Number(currentOrder.totals?.total || 0);
+    if (amount < 100) {
+      throw new Error('Pesanan ini membutuhkan konfirmasi nominal custom langsung dengan Admin.');
+    }
+    const res = await createPaymentSession({
+      method,
+      orderCode: currentOrder.orderCode,
+      amount,
+      providerId,
+    });
+    const session = res.session;
+    activeSession = session;
+
+    if (loadingEl) loadingEl.hidden = true;
+
+    if (session.method === 'qris') {
+      const mName = document.getElementById('qris-merchant-name');
+      const mCity = document.getElementById('qris-merchant-city');
+      const amtEl = document.getElementById('qris-amount-text');
+      const qrImg = document.getElementById('qris-dynamic-img');
+
+      if (mName) mName.textContent = session.merchantName || currentOrder.brandName || 'Manifestore';
+      if (mCity) {
+        mCity.textContent = session.merchantCity || '';
+        mCity.hidden = !session.merchantCity;
+      }
+      if (amtEl) amtEl.textContent = formatRupiah(session.amount);
+      if (qrImg) {
+        qrImg.src = session.qrImageDataUrl;
+        qrImg.alt = `QRIS Dinamis ${formatRupiah(session.amount)} untuk ${session.orderCode}`;
+      }
+      if (qrisPanel) qrisPanel.hidden = false;
+      startQrisCountdown(session.expiresAt);
+      updateManualWhatsAppLinks();
+    } else {
+      const options = Array.isArray(session.options) ? session.options : [session.selected];
+      const selectorWrap = document.getElementById('manual-provider-selector');
+      if (selectorWrap) {
+        if (options.length > 1) {
+          selectorWrap.innerHTML = options
+            .map(
+              (opt) => `
+              <button
+                type="button"
+                class="provider-choice-btn ${opt.id === session.selected.id ? 'is-active' : ''}"
+                data-provider-id="${escapeHtml(opt.id)}"
+                aria-pressed="${opt.id === session.selected.id}"
+              >
+                ${escapeHtml(opt.provider)}
+              </button>
+            `
+            )
+            .join('');
+          selectorWrap.hidden = false;
+          selectorWrap.querySelectorAll('.provider-choice-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const id = btn.getAttribute('data-provider-id');
+              const found = options.find((o) => o.id === id);
+              if (found) renderManualProviderDetails(session, found);
+            });
+          });
+        } else {
+          selectorWrap.innerHTML = '';
+          selectorWrap.hidden = true;
+        }
+      }
+
+      renderManualProviderDetails(session, session.selected);
+      if (manualPanel) manualPanel.hidden = false;
+    }
+  } catch (err) {
+    if (loadingEl) loadingEl.hidden = true;
+    if (errorEl && errorText) {
+      errorText.textContent = err.message || 'Gagal memuat metode pembayaran.';
+      errorEl.hidden = false;
+    }
+  }
+}
+
+async function initPayNowGateway() {
+  const card = document.getElementById('payment-gateway-card');
+  const loadingEl = document.getElementById('payment-method-loading');
+  const errorEl = document.getElementById('payment-method-error');
+  const errorText = document.getElementById('payment-method-error-text');
+  if (card) card.hidden = false;
+
+  // Show fallback WA phone input only if snapshot didn't include customerPhone
+  const legacyPhoneWrap = document.getElementById('legacy-phone-wrap');
+  if (legacyPhoneWrap) {
+    legacyPhoneWrap.hidden = Boolean(normalizeCustomerWhatsApp(currentOrder?.customerPhone || ''));
+  }
+
+  if (loadingEl) loadingEl.hidden = false;
+  if (errorEl) errorEl.hidden = true;
+
+  try {
+    const res = await fetchAvailablePaymentMethods();
+    availableMethodsMeta = res.methods || {};
+
+    const qrisAvail = Boolean(availableMethodsMeta?.qris?.available);
+    const bankAvail = Boolean(availableMethodsMeta?.bank?.available);
+    const ewalletAvail = Boolean(availableMethodsMeta?.ewallet?.available);
+
+    const qrisTab = document.getElementById('tab-btn-qris');
+    const bankTab = document.getElementById('tab-btn-bank');
+    const ewalletTab = document.getElementById('tab-btn-ewallet');
+
+    if (qrisTab) {
+      qrisTab.disabled = !qrisAvail;
+      qrisTab.hidden = !qrisAvail;
+    }
+    if (bankTab) {
+      bankTab.disabled = !bankAvail;
+      bankTab.hidden = !bankAvail;
+    }
+    if (ewalletTab) {
+      ewalletTab.disabled = !ewalletAvail;
+      ewalletTab.hidden = !ewalletAvail;
+    }
+
+    const firstMethod = qrisAvail ? 'qris' : bankAvail ? 'bank' : ewalletAvail ? 'ewallet' : '';
+    if (!firstMethod) {
+      if (loadingEl) loadingEl.hidden = true;
+      if (errorEl && errorText) {
+        errorText.textContent =
+          'Admin belum mengaktifkan QRIS, Transfer Bank, atau E-Wallet. Gunakan tombol Chat WhatsApp Admin Manual di bawah.';
+        errorEl.hidden = false;
+      }
+      return;
+    }
+
+    await selectPaymentMethod(firstMethod);
+  } catch (err) {
+    if (loadingEl) loadingEl.hidden = true;
+    if (errorEl && errorText) {
+      errorText.textContent =
+        err.message || 'Server pembayaran sedang tidak terjangkau. Silakan coba muat ulang atau kirim manual ke WhatsApp Admin.';
+      errorEl.hidden = false;
+    }
+  }
+}
+
+function updateSubmitProofButtonState() {
+  const btn = document.getElementById('submit-payment-proof-btn');
+  if (!btn) return;
+  btn.disabled = !uploadedProof || isSubmittingToBot || orderSentSuccessfully;
+  if (orderSentSuccessfully) {
+    btn.textContent = 'Bukti Sudah Terkirim ke Admin';
+  } else if (isSubmittingToBot) {
+    btn.textContent = 'Mengirim ke WhatsApp Admin...';
+  } else {
+    btn.textContent = 'Kirim Bukti & Konfirmasi ke Admin';
+  }
+}
+
+async function dispatchOrderToBot({ isPayLater }) {
+  if (!currentOrder || isSubmittingToBot) return;
+
+  const proofErrorEl = document.getElementById('proof-error-msg');
+  if (proofErrorEl) proofErrorEl.hidden = true;
+
+  const customerPhone = getEffectiveCustomerPhone();
+  if (!customerPhone) {
+    if (isPayLater) {
+      updateManualWhatsAppLinks();
+      setDeliveryStatusCard({
+        state: 'failed',
+        title: 'Gagal Dikirim Otomatis oleh Bot',
+        desc: 'Nomor WhatsApp pelanggan belum tersedia pada pesanan ini. Silakan kirim detail pesanan langsung melalui tombol manual di bawah.',
+        showFallback: true,
+      });
+    } else if (proofErrorEl) {
+      proofErrorEl.textContent = 'Masukkan nomor WhatsApp kamu terlebih dahulu (contoh: 085122936027).';
+      proofErrorEl.hidden = false;
+    }
+    return;
+  }
+
+  if (!isPayLater && !uploadedProof?.dataUrl) {
+    if (proofErrorEl) {
+      proofErrorEl.textContent = 'Unggah foto atau screenshot bukti pembayaran terlebih dahulu.';
+      proofErrorEl.hidden = false;
+    }
+    return;
+  }
+
+  isSubmittingToBot = true;
+  updateSubmitProofButtonState();
+  updateManualWhatsAppLinks();
+
+  setDeliveryStatusCard({
+    state: 'sending',
+    title: isPayLater ? 'Mengirim Pesanan Bayar Nanti...' : 'Mengirim Bukti Pembayaran...',
+    desc: 'Bot sedang mengirim detail pesanan ke WhatsApp Admin dan menyiapkan salinan struk ke WhatsApp kamu.',
+    showFallback: false,
+  });
+
+  try {
+    const payload = {
+      orderCode: currentOrder.orderCode,
+      brandName: currentOrder.brandName || 'Manifestore',
+      customerName: currentOrder.customerName,
+      customerPhone,
+      paymentFlow: isPayLater ? 'pay_later' : 'pay_now',
+      paymentMethodType: isPayLater ? 'pay_later' : activeMethod || 'qris',
+      paymentMethodLabel: getActivePaymentMethodLabel(),
+      whatsappNote: currentOrder.whatsappNote || '',
+      items: currentOrder.cart.map((it) => ({
+        productName: it.productName,
+        variantName: it.variantName,
+        quantity: it.quantity,
+        price: it.price,
+      })),
+      totalAmount: Number(currentOrder.totals?.total || 0),
+      totals: currentOrder.totals || {},
+      proofImageDataUrl: isPayLater ? '' : uploadedProof.dataUrl,
+      receiptImageDataUrl: receiptDataUrl || '',
+    };
+
+    const result = await submitStorefrontOrder(payload);
+
+    if (result?.adminDelivered) {
+      orderSentSuccessfully = true;
+      const customerNote = result.customerDelivered
+        ? `Salinan struk beserta status "Sedang Diproses Admin" sudah dikirim otomatis ke WhatsApp kamu (+${customerPhone}).`
+        : `Pesanan sudah masuk ke Admin. Catatan: pengiriman salinan struk ke WhatsApp kamu tertunda — kamu bisa mengunduh struk di bawah ini.`;
+
+      setDeliveryStatusCard({
+        state: 'success',
+        title: 'Berhasil Dikirim ke WhatsApp Admin',
+        desc: isPayLater
+          ? 'Detail pesanan Bayar Nanti dan gambar struk berhasil dikirim otomatis ke WhatsApp Admin. Status pesanan kamu sedang diproses.'
+          : 'Detail pesanan, bukti pembayaran, dan gambar struk berhasil dikirim otomatis ke WhatsApp Admin. Status pesanan kamu sedang diproses.',
+        customerNote,
+        showFallback: false,
+      });
+      showToast('Berhasil dikirim ke WhatsApp Admin!');
+    } else {
+      const reason =
+        result?.adminError ||
+        result?.message ||
+        'Bot WhatsApp sedang tidak aktif atau mengalami gangguan sementara.';
+      setDeliveryStatusCard({
+        state: 'failed',
+        title: 'Gagal Dikirim Otomatis oleh Bot',
+        desc: `${reason} Silakan klik tombol di bawah untuk mengirim detail pesanan langsung ke WhatsApp Admin secara manual.`,
+        showFallback: true,
+      });
+    }
+  } catch (err) {
+    setDeliveryStatusCard({
+      state: 'failed',
+      title: 'Gagal Dikirim Otomatis oleh Bot',
+      desc: `${err.message || 'Tidak dapat terhubung ke server bot.'} Silakan gunakan tombol Kirim Manual ke WhatsApp Admin di bawah ini.`,
+      showFallback: true,
+    });
+  } finally {
+    isSubmittingToBot = false;
+    updateSubmitProofButtonState();
+    const statusCard = document.getElementById('bot-delivery-status-card');
+    statusCard?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+function wireInteractiveControls(order) {
+  const isPayLater = Boolean(order.totals?.isPayLater);
+
+  // Payment method tabs
+  document.querySelectorAll('#payment-method-tabs [data-pay-method]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const method = btn.getAttribute('data-pay-method');
+      if (!method || btn.disabled) return;
+      selectPaymentMethod(method);
+    });
+  });
+
+  document.getElementById('retry-load-methods-btn')?.addEventListener('click', () => {
+    initPayNowGateway();
+  });
+
+  document.getElementById('regenerate-qris-btn')?.addEventListener('click', () => {
+    selectPaymentMethod('qris');
+  });
+
+  // Download Branded Dynamic QRIS PNG
+  document.getElementById('download-qris-btn')?.addEventListener('click', async () => {
+    if (!activeSession || activeSession.method !== 'qris' || !activeSession.qrImageDataUrl) {
+      return;
+    }
+    if (isQrisExpired) {
+      showToast('QRIS sudah kedaluwarsa. Klik Buat Ulang QRIS.');
+      return;
+    }
+    const btn = document.getElementById('download-qris-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const expText = activeSession.expiresAt
+        ? new Intl.DateTimeFormat('id-ID', {
+            hour: '2-digit',
+            minute: '2-digit',
+            timeZoneName: 'short',
+          }).format(new Date(activeSession.expiresAt))
+        : '';
+      const blob = await buildDownloadableQrisCardPng({
+        qrImageDataUrl: activeSession.qrImageDataUrl,
+        merchantName: activeSession.merchantName || order.brandName || 'Manifestore',
+        merchantCity: activeSession.merchantCity || '',
+        amountFormatted: formatRupiah(activeSession.amount),
+        orderCode: order.orderCode,
+        expiresAtText: expText,
+        brandName: order.brandName || 'Manifestore',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `qris-${String(order.orderCode || 'order').toLowerCase()}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      showToast('QRIS Dinamis (.png) berhasil diunduh!');
+    } catch (err) {
+      showToast(err.message || 'Gagal mengunduh QRIS. Kamu bisa screenshot halaman ini.');
+    } finally {
+      if (btn && !isQrisExpired) btn.disabled = false;
+    }
+  });
+
+  // Copy Bank/E-Wallet number & exact amount
+  document.getElementById('copy-account-number-btn')?.addEventListener('click', async () => {
+    const number = selectedProviderOption?.accountNumber;
+    if (!number) return;
+    try {
+      await navigator.clipboard.writeText(number);
+      showToast(`Nomor ${selectedProviderOption.provider} berhasil disalin!`);
+    } catch {
+      showToast('Gagal menyalin otomatis. Silakan salin manual.');
+    }
+  });
+
+  document.getElementById('copy-exact-amount-btn')?.addEventListener('click', async () => {
+    const amount = String(Math.round(Number(order.totals?.total || 0)));
+    try {
+      await navigator.clipboard.writeText(amount);
+      showToast(`Nominal ${formatRupiah(Number(amount))} disalin!`);
+    } catch {
+      showToast('Gagal menyalin otomatis.');
+    }
+  });
+
+  // Proof of Payment upload handler
+  const proofInput = document.getElementById('proof-file-input');
+  const dropzone = document.getElementById('proof-dropzone');
+  const previewCard = document.getElementById('proof-preview-card');
+  const previewImg = document.getElementById('proof-preview-img');
+  const previewName = document.getElementById('proof-preview-name');
+  const previewSize = document.getElementById('proof-preview-size');
+  const proofErrorEl = document.getElementById('proof-error-msg');
+
+  proofInput?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (proofErrorEl) proofErrorEl.hidden = true;
+
+    try {
+      const compressed = await compressProofImageFile(file);
+      uploadedProof = compressed;
+      if (previewImg) previewImg.src = compressed.dataUrl;
+      if (previewName) previewName.textContent = compressed.fileName;
+      if (previewSize) previewSize.textContent = `${compressed.sizeKb} KB · Siap dikirim`;
+      if (previewCard) previewCard.hidden = false;
+      if (dropzone) dropzone.hidden = true;
+      updateSubmitProofButtonState();
+    } catch (err) {
+      uploadedProof = null;
+      if (proofErrorEl) {
+        proofErrorEl.textContent = err.message || 'Gagal membaca file bukti pembayaran.';
+        proofErrorEl.hidden = false;
+      }
+      updateSubmitProofButtonState();
+    }
+  });
+
+  document.getElementById('clear-proof-btn')?.addEventListener('click', () => {
+    uploadedProof = null;
+    if (proofInput) proofInput.value = '';
+    if (previewImg) previewImg.src = '';
+    if (previewCard) previewCard.hidden = true;
+    if (dropzone) dropzone.hidden = false;
+    if (proofErrorEl) proofErrorEl.hidden = true;
+    updateSubmitProofButtonState();
+  });
+
+  document.getElementById('submit-payment-proof-btn')?.addEventListener('click', () => {
+    dispatchOrderToBot({ isPayLater: false });
+  });
+
+  document.getElementById('retry-bot-send-btn')?.addEventListener('click', () => {
+    dispatchOrderToBot({ isPayLater });
+  });
+
+  // Manual WhatsApp links trigger receipt download as convenience
+  const handleManualWaClick = () => {
+    updateManualWhatsAppLinks();
+    triggerReceiptDownload();
+    copyReceiptPngInBackground();
+    showToast('Struk diunduh otomatis — membuka WhatsApp Admin...');
+  };
+  document.getElementById('manual-whatsapp-fallback-btn')?.addEventListener('click', handleManualWaClick);
+  document.getElementById('open-whatsapp-link')?.addEventListener('click', handleManualWaClick);
+
+  const copyBtn = document.getElementById('copy-order-btn');
+  copyBtn?.addEventListener('click', async () => {
+    updateManualWhatsAppLinks();
+    if (!orderCaption) return;
+    try {
+      await navigator.clipboard.writeText(orderCaption);
+      copyBtn.textContent = 'Teks Tersalin';
+      showToast('Rincian pesanan disalin ke clipboard');
+    } catch {
+      showToast('Salin teks gagal, gunakan tombol Unduh Struk.');
+    }
+  });
+}
+
 async function initOrderPage() {
   const siteCtx = resolveSiteContext({ isToolsPage: false });
   applyDomainPwaMeta(siteCtx);
   const initialDisplayBrand = resolveDisplayBrand({}, siteCtx);
-  document.title = `Konfirmasi Pesanan & Struk — ${initialDisplayBrand.name}`;
+  document.title = `Pembayaran & Konfirmasi Pesanan — ${initialDisplayBrand.name}`;
   const initNameEl = document.getElementById('header-brand-name');
   if (initNameEl) initNameEl.textContent = initialDisplayBrand.name;
   const storeHomeHref = buildStoreUrl(siteCtx);
@@ -259,30 +920,19 @@ async function initOrderPage() {
     return;
   }
 
+  currentOrder = order;
   if (emptyView) emptyView.hidden = true;
   if (readyView) readyView.hidden = false;
 
-  orderCaption = order.caption || '';
   renderOrderDetails(order);
+  wireInteractiveControls(order);
 
-  document.getElementById('open-whatsapp-link')?.addEventListener('click', () => {
-    triggerReceiptDownload();
-    copyReceiptPngInBackground();
-    showToast('Struk diunduh otomatis — membuka WhatsApp Admin...');
-  });
+  const isPayLater = Boolean(order.totals?.isPayLater);
+  if (!isPayLater) {
+    initPayNowGateway();
+  }
 
-  const copyBtn = document.getElementById('copy-order-btn');
-  copyBtn?.addEventListener('click', async () => {
-    if (!orderCaption) return;
-    try {
-      await navigator.clipboard.writeText(orderCaption);
-      copyBtn.textContent = 'Teks Tersalin';
-      showToast('Rincian pesanan disalin ke clipboard');
-    } catch {
-      showToast('Salin teks gagal, gunakan tombol Unduh Struk.');
-    }
-  });
-
+  // Generate receipt image first so Pay Later auto-dispatch includes the crisp receipt JPG
   try {
     const createdAt = order.createdAt ? new Date(order.createdAt) : new Date();
     const receiptBrandName = order.brandName || initialDisplayBrand.name;
@@ -301,6 +951,7 @@ async function initOrderPage() {
     receiptObjectUrl = receipt.objectUrl;
     receiptFileName = receipt.fileName;
     getPngBlobFn = receipt.getPngBlob;
+    receiptDataUrl = await blobToDataUrl(receipt.blob).catch(() => '');
 
     const sizeEl = document.getElementById('order-receipt-size');
     if (sizeEl) sizeEl.textContent = `${receipt.sizeKb} KB · JPG`;
@@ -322,11 +973,17 @@ async function initOrderPage() {
   } catch {
     const loadingEl = document.getElementById('receipt-loading-text');
     if (loadingEl) {
-      loadingEl.textContent = 'Struk gambar gagal dirender. Gunakan tombol Kirim Pesanan ke WhatsApp di atas.';
+      loadingEl.textContent = 'Struk gambar gagal dirender. Kamu tetap dapat melanjutkan konfirmasi pesanan.';
     }
   }
 
+  // If Bayar Nanti, dispatch automatically via WhatsApp Bot right away!
+  if (isPayLater) {
+    dispatchOrderToBot({ isPayLater: true });
+  }
+
   window.addEventListener('pagehide', () => {
+    stopQrisCountdown();
     if (receiptObjectUrl) {
       try {
         URL.revokeObjectURL(receiptObjectUrl);
@@ -347,7 +1004,7 @@ async function initOrderPage() {
       if (nameEl) nameEl.textContent = display.name;
       const taglineEl = document.getElementById('header-brand-tagline');
       if (taglineEl) taglineEl.textContent = display.tagline;
-      document.title = `Konfirmasi Pesanan & Struk — ${display.name}`;
+      document.title = `Pembayaran & Konfirmasi Pesanan — ${display.name}`;
     })
     .catch(() => {});
 

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'manifestudio-cache-v116';
+const CACHE_NAME = 'manifestudio-cache-v117';
 
 // Lean core shell precache (< 270 KB) so first-time visitors on slow mobile connections
 // NEVER get bandwidth-starved downloading 100+ unused files. All other utilities, icons,
@@ -6,6 +6,7 @@ const CACHE_NAME = 'manifestudio-cache-v116';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
+  './order.html',
   './tools.html',
   './data/catalog.json',
   './manifest.webmanifest',
@@ -19,6 +20,8 @@ const PRECACHE_ASSETS = [
   './js/feature-cs-ui.js',
   './js/data.js',
   './js/store.js',
+  './js/payment-client.js',
+  './js/order.js',
   './js/pwa.js',
   './js/app.js',
   './js/tools-page.js',
