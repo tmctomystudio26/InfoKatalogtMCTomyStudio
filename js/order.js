@@ -7,7 +7,7 @@ import {
 } from './store.js?v=117';
 import { loadCatalogData } from './data.js?v=113';
 import { generateReceiptImage } from './receipt.js?v=113';
-import { initPerformanceClass, scheduleIdleTask } from './perf-guard.js?v=113';
+import { initPerformanceClass } from './perf-guard.js?v=113';
 import {
   applyDomainPwaMeta,
   buildStoreUrl,
@@ -594,9 +594,20 @@ function setPaymentStep(step, { scroll = false } = {}) {
 
   updateProofContextLabel();
 
+  if (window.scrollX !== 0) {
+    window.scrollTo(0, window.scrollY);
+  }
+
   if (scroll) {
-    const target = document.getElementById('payment-gateway-card');
-    target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const anchor = stepper && !stepper.hidden ? stepper : document.getElementById('payment-gateway-card');
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      const stickyHeaderOffset = 78;
+      if (rect.top < stickyHeaderOffset || rect.top > window.innerHeight * 0.6) {
+        const nextTop = Math.max(0, window.scrollY + rect.top - stickyHeaderOffset);
+        window.scrollTo({ top: nextTop, left: 0, behavior: 'smooth' });
+      }
+    }
   }
 }
 
@@ -929,7 +940,7 @@ function wireInteractiveControls(order) {
     setPaymentStep('pay', { scroll: false });
   });
   document.getElementById('step-btn-proof')?.addEventListener('click', () => {
-    setPaymentStep('proof', { scroll: true });
+    setPaymentStep('proof', { scroll: false });
   });
   document.getElementById('go-to-proof-from-qris-btn')?.addEventListener('click', () => {
     setPaymentStep('proof', { scroll: true });
@@ -941,7 +952,7 @@ function wireInteractiveControls(order) {
     setPaymentStep('proof', { scroll: true });
   });
   document.getElementById('back-to-pay-step-btn')?.addEventListener('click', () => {
-    setPaymentStep('pay', { scroll: true });
+    setPaymentStep('pay', { scroll: false });
   });
 
   document.getElementById('retry-load-methods-btn')?.addEventListener('click', () => {
@@ -1234,9 +1245,6 @@ async function initOrderPage() {
     .catch(() => {});
 
   initPerformanceClass();
-  scheduleIdleTask(() => {
-    import('./music.js?v=113').then(({ initMusicPlayer }) => initMusicPlayer()).catch(() => {});
-  }, 1800);
 }
 
 initOrderPage();
