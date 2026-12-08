@@ -22,7 +22,7 @@ import {
   createPaymentSession,
   fetchAvailablePaymentMethods,
   submitStorefrontOrder,
-} from './payment-client.js?v=123';
+} from './payment-client.js?v=124';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 

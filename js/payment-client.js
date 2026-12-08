@@ -6,11 +6,12 @@
  */
 
 const PRODUCTION_PAYMENT_API = 'https://bot.manifestore.my.id';
+const PRODUCTION_BACKUP_PAYMENT_API = 'https://manifestore-wa-backup.bot-keep.xyz';
 const REQUEST_TIMEOUT_MS = 25000;
 const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_RAW_UPLOAD_BYTES = 8 * 1024 * 1024; // 8 MB raw file before client canvas compression
 
-export function resolvePaymentApiBase(loc = window.location) {
+export function resolvePaymentApiBases(loc = window.location) {
   const host = String(loc?.hostname || '').toLowerCase();
   const isLocalPreview =
     host === 'localhost' ||
@@ -18,9 +19,47 @@ export function resolvePaymentApiBase(loc = window.location) {
     host.endsWith('.run.app') ||
     host.endsWith('.web.app');
   if (isLocalPreview) {
-    return `${loc.origin}/bot-panel`;
+    return [`${loc.origin}/bot-panel`];
   }
-  return PRODUCTION_PAYMENT_API;
+  return [PRODUCTION_PAYMENT_API, PRODUCTION_BACKUP_PAYMENT_API];
+}
+
+export function resolvePaymentApiBase(loc = window.location) {
+  return resolvePaymentApiBases(loc)[0];
+}
+
+function isRetryableFailoverError(err) {
+  const status = Number(err?.status || 0);
+  if (!status) return true; // Network error, DNS, or timeout (AbortError)
+  return status >= 500 || status === 404 || status === 408 || status === 429;
+}
+
+async function fetchJsonWithFailover(path, options = {}, { timeoutMs = REQUEST_TIMEOUT_MS, retryResultPredicate = null } = {}) {
+  const bases = resolvePaymentApiBases();
+  let lastError = null;
+  let lastResult = null;
+
+  for (let i = 0; i < bases.length; i += 1) {
+    const base = bases[i];
+    const hasNext = i < bases.length - 1;
+    const perAttemptTimeout = hasNext ? Math.min(timeoutMs, 16000) : timeoutMs;
+    try {
+      const data = await fetchJsonWithTimeout(`${base}${path}`, options, perAttemptTimeout);
+      if (hasNext && typeof retryResultPredicate === 'function' && retryResultPredicate(data)) {
+        lastResult = data;
+        continue;
+      }
+      return data;
+    } catch (err) {
+      lastError = err;
+      if (!hasNext || !isRetryableFailoverError(err)) {
+        if (lastResult !== null) return lastResult;
+        throw err;
+      }
+    }
+  }
+  if (lastResult !== null) return lastResult;
+  throw lastError || new Error('Semua server bot tidak dapat dihubungi.');
 }
 
 async function fetchJsonWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
@@ -57,28 +96,34 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEO
 }
 
 export async function fetchAvailablePaymentMethods() {
-  const base = resolvePaymentApiBase();
-  return fetchJsonWithTimeout(`${base}/api/storefront/payment-methods`, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  }, 15000);
+  return fetchJsonWithFailover(
+    '/api/storefront/payment-methods',
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+    { timeoutMs: 15000 }
+  );
 }
 
 export async function createPaymentSession({ method, orderCode, amount, providerId = '' }) {
-  const base = resolvePaymentApiBase();
-  return fetchJsonWithTimeout(`${base}/api/storefront/payment-session`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
+  return fetchJsonWithFailover(
+    '/api/storefront/payment-session',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        method,
+        orderCode,
+        amount,
+        providerId,
+      }),
     },
-    body: JSON.stringify({
-      method,
-      orderCode,
-      amount,
-      providerId,
-    }),
-  }, 18000);
+    { timeoutMs: 18000 }
+  );
 }
 
 export function createInitialDeliverySteps({ isPayLater = false, customerPhone = '' } = {}) {
@@ -295,9 +340,8 @@ export function buildSubmitButtonSpinnerMarkup(label = 'Mengirim ke WhatsApp Adm
 }
 
 export async function submitStorefrontOrder(payload) {
-  const base = resolvePaymentApiBase();
-  return fetchJsonWithTimeout(
-    `${base}/api/storefront/orders/submit`,
+  return fetchJsonWithFailover(
+    '/api/storefront/orders/submit',
     {
       method: 'POST',
       headers: {
@@ -306,7 +350,11 @@ export async function submitStorefrontOrder(payload) {
       },
       body: JSON.stringify(payload),
     },
-    30000
+    {
+      timeoutMs: 28000,
+      // Even if primary server responds 200 OK, failover automatically if its WA session is offline/logged out
+      retryResultPredicate: (data) => Boolean(data && data.adminDelivered === false),
+    }
   );
 }
 

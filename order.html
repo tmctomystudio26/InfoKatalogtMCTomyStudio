@@ -24,11 +24,11 @@
       rel="stylesheet"
     />
 
-    <link rel="stylesheet" href="./css/tokens.min.css?v=123" />
-    <link rel="stylesheet" href="./css/styles.min.css?v=123" />
+    <link rel="stylesheet" href="./css/tokens.min.css?v=124" />
+    <link rel="stylesheet" href="./css/styles.min.css?v=124" />
     <script>
       (function () {
-        var CURRENT_CACHE = 'manifestudio-cache-v123';
+        var CURRENT_CACHE = 'manifestudio-cache-v124';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -39,7 +39,7 @@
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=123').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=124').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }
@@ -470,6 +470,6 @@
 
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/order.js?v=123"></script>
+    <script type="module" src="./js/order.js?v=124"></script>
   </body>
 </html>
