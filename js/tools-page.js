@@ -1,15 +1,15 @@
-import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=113';
+import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=125';
 import {
   inferBannerUtilityId,
   normalizeBanners,
   normalizeBrandConfig,
   normalizeUtilityConfig,
-} from './store.js?v=113';
+} from './store.js?v=125';
 import {
   computeBannerHydrationWindow,
   initPerformanceClass,
   resolveBannerTransition,
-} from './perf-guard.js?v=113';
+} from './perf-guard.js?v=125';
 import { initPwaManager } from './pwa.js?v=113';
 import {
   DOMAIN_CONFIG,
@@ -36,7 +36,7 @@ import { createFeatureCsController } from './feature-cs-ui.js?v=113';
 let _toolsUiModPromise = null;
 function loadToolsUiModule() {
   if (!_toolsUiModPromise) {
-    _toolsUiModPromise = import('./tools-ui.js?v=113');
+    _toolsUiModPromise = import('./tools-ui.js?v=125');
   }
   return _toolsUiModPromise;
 }
@@ -1516,7 +1516,23 @@ function bindStudioSectionEvents() {
   });
 }
 
+function syncSiteMusicAutoPlayPolicy(utilitiesCfg) {
+  const autoPlayOnInteraction =
+    normalizeUtilityConfig(utilitiesCfg || {}).musicHero.autoPlayOnInteraction !== false;
+  if (typeof window !== 'undefined') {
+    window.__manifestudioMusicSiteConfig = {
+      resolved: true,
+      autoPlayOnInteraction,
+    };
+    window.__manifestudioMusic?.syncSiteAutoPlayConfig?.(autoPlayOnInteraction);
+  }
+  return autoPlayOnInteraction;
+}
+
 async function bootstrap() {
+  if (typeof window !== 'undefined' && !window.__manifestudioMusicSiteConfig) {
+    window.__manifestudioMusicSiteConfig = { resolved: false, autoPlayOnInteraction: true };
+  }
   initPerformanceClass();
   loadTheme();
   applyTheme();
@@ -1591,9 +1607,14 @@ async function bootstrap() {
     ['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach((evt) => {
       window.removeEventListener(evt, bootMusicWidget);
     });
-    import('./music.js?v=113')
+    import('./music.js?v=125')
       .then((m) => {
         const ctrl = m.initMusicPlayer?.();
+        if (ctrl && typeof window !== 'undefined' && window.__manifestudioMusicSiteConfig?.resolved) {
+          ctrl.syncSiteAutoPlayConfig?.(
+            window.__manifestudioMusicSiteConfig.autoPlayOnInteraction
+          );
+        }
         if (currentTab === 'music') {
           ctrl?.restoreFab?.();
         }
@@ -1630,10 +1651,11 @@ async function bootstrap() {
         }
       }
     }
+    syncSiteMusicAutoPlayPolicy(activeUtilities);
     renderStudioBanners();
     renderStudioFeatureDirectory();
   } catch {
-    // Ignore
+    syncSiteMusicAutoPlayPolicy(activeUtilities);
   }
 }
 

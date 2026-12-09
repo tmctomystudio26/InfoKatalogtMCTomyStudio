@@ -132,6 +132,7 @@ import {
   buildWhatsAppOrderMessage,
   calculateCartTotals,
   collectOrphanedUploadLogos,
+  compactCatalogForHistory,
   computeAdminSyncStatus,
   createOrderSnapshot,
   deleteBannerFromCatalog,
@@ -4625,6 +4626,57 @@ test('v121: delivery progress state machine tracks upload percentages, real-time
   assert.ok(spinnerHtml.includes('class="btn-spinner"'));
   assert.ok(spinnerHtml.includes('Mengirim ke WhatsApp Admin...'));
 });
+
+test('utilities.musicHero.autoPlayOnInteraction normalizes cleanly, survives compact snapshots, produces changelog diff, and is wired across Manifestore & Manifestudio & Admin', () => {
+  const defaultUtil = normalizeUtilityConfig({});
+  assert.equal(defaultUtil.musicHero.autoPlayOnInteraction, true);
+
+  const manualUtil = normalizeUtilityConfig({
+    musicHero: {
+      title: 'YT Music Hub',
+      autoPlayOnInteraction: false,
+    },
+  });
+  assert.equal(manualUtil.musicHero.autoPlayOnInteraction, false);
+
+  const baseSnap = getDefaultCatalogSnapshot();
+  const nextSnap = structuredClone(baseSnap);
+  nextSnap.utilities = normalizeUtilityConfig({
+    ...nextSnap.utilities,
+    musicHero: {
+      ...nextSnap.utilities.musicHero,
+      autoPlayOnInteraction: false,
+    },
+  });
+
+  const compact = compactCatalogForHistory(nextSnap);
+  assert.equal(compact.utilities.musicHero.autoPlayOnInteraction, false);
+
+  const diffToManual = describeCatalogChanges(baseSnap, nextSnap);
+  assert.ok(
+    diffToManual.some((d) => /Menonaktifkan putar musik otomatis/i.test(d)),
+    `Expected changelog diff for manual mode, got: ${JSON.stringify(diffToManual)}`
+  );
+
+  const diffToAuto = describeCatalogChanges(nextSnap, baseSnap);
+  assert.ok(
+    diffToAuto.some((d) => /Mengaktifkan mode putar musik otomatis/i.test(d)),
+    `Expected changelog diff for auto mode, got: ${JSON.stringify(diffToAuto)}`
+  );
+
+  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const adminHtml = fs.readFileSync(path.join(rootDir, 'admin.html'), 'utf8');
+  const adminJs = fs.readFileSync(path.join(rootDir, 'js/admin.js'), 'utf8');
+  const appJs = fs.readFileSync(path.join(rootDir, 'js/app.js'), 'utf8');
+  const toolsJs = fs.readFileSync(path.join(rootDir, 'js/tools-page.js'), 'utf8');
+
+  assert.ok(adminHtml.includes('brand-music-autoplay-select'));
+  assert.ok(adminJs.includes('util-music-autoplay-select'));
+  assert.ok(adminJs.includes('setSiteMusicAutoPlayPolicy'));
+  assert.ok(appJs.includes('syncSiteMusicAutoPlayPolicy'));
+  assert.ok(toolsJs.includes('syncSiteMusicAutoPlayPolicy'));
+});
+
 
 
 

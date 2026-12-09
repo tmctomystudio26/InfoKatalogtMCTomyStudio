@@ -29,7 +29,7 @@ import {
   searchCitiesOnline,
   setManualLocation,
 } from './location.js?v=113';
-import { normalizeUtilityConfig } from './store.js?v=113';
+import { normalizeUtilityConfig } from './store.js?v=125';
 import { saveBlobWithProgress } from './download-manager.js?v=113';
 
 // On-demand cached dynamic module loaders (v87):
@@ -59,7 +59,7 @@ const loadSongFinderMod = () => (_songFinderMod ? Promise.resolve(_songFinderMod
 const loadMusicMods = () =>
   _musicMods
     ? Promise.resolve(_musicMods)
-    : Promise.all([import('./music.js?v=113'), import('./music-logic.js?v=113')]).then(([music, logic]) => {
+    : Promise.all([import('./music.js?v=125'), import('./music-logic.js?v=125')]).then(([music, logic]) => {
         _musicMods = { music, logic };
         return _musicMods;
       });
@@ -526,7 +526,7 @@ export function createToolsHubController({
 
   function computeUtilitiesSignature(cfg) {
     const items = (cfg?.items || []).map((it) => `${it.id}:${it.enabled !== false ? 1 : 0}:${it.label || ''}:${it.icon || ''}:${it.heroTitle || ''}`).join('|');
-    const mh = cfg?.musicHero ? `${cfg.musicHero.title || ''}|${cfg.musicHero.subtitle || ''}|${cfg.musicHero.icon || ''}` : '';
+    const mh = cfg?.musicHero ? `${cfg.musicHero.title || ''}|${cfg.musicHero.subtitle || ''}|${cfg.musicHero.icon || ''}|${cfg.musicHero.autoPlayOnInteraction !== false ? 1 : 0}` : '';
     return `${items}##${mh}`;
   }
   lastUtilitiesSignature = computeUtilitiesSignature(toolState.utilities);
@@ -3519,7 +3519,7 @@ export function createToolsHubController({
               class="ytm-chip-btn ${mState.autoClickPlayEnabled !== false ? 'is-active' : ''}"
               data-music-control="true"
               aria-pressed="${mState.autoClickPlayEnabled !== false}"
-              title="Otomatis putar lagu saat menekan tombol di web"
+              title="${mState.autoClickPlayEnabled !== false ? 'Otomatis putar lagu saat menekan tombol di web' : 'Mode manual: klik tombol Play di ikon musik atau Menu Musik untuk memutar'}"
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
               <span>${mState.autoClickPlayEnabled !== false ? 'Auto-Klik ON' : 'Auto-Klik OFF'}</span>

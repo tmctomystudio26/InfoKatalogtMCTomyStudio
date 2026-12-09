@@ -865,6 +865,7 @@ export const DEFAULT_UTILITY_CONFIG = {
     title: 'YT Music Hub — Viral Indonesia & Pencarian Lengkap',
     subtitle:
       'Sumber resmi YT Music API komunitas open-source. Pemutaran acak otomatis memprioritaskan lagu Indonesia viral setiap kali tombol apa saja ditekan, tanpa bergantung pada riwayat pencarian.',
+    autoPlayOnInteraction: true,
   },
   items: [
     {
@@ -1161,6 +1162,7 @@ export function normalizeUtilityConfig(utilities = {}) {
       subtitle:
         String(rawMusicHero.subtitle || DEFAULT_UTILITY_CONFIG.musicHero.subtitle).trim() ||
         DEFAULT_UTILITY_CONFIG.musicHero.subtitle,
+      autoPlayOnInteraction: rawMusicHero.autoPlayOnInteraction !== false,
     },
     featureAssistant: {
       enabled: rawFa.enabled !== false,
@@ -2530,6 +2532,15 @@ export function describeCatalogChanges(prevCatalog, nextCatalog) {
     }
     if (pUtil.musicHero.subtitle !== nUtil.musicHero.subtitle) {
       details.push('Memperbarui deskripsi kartu YT Music Hub');
+    }
+    const pAutoMusic = pUtil.musicHero.autoPlayOnInteraction !== false;
+    const nAutoMusic = nUtil.musicHero.autoPlayOnInteraction !== false;
+    if (pAutoMusic !== nAutoMusic) {
+      details.push(
+        nAutoMusic
+          ? 'Mengaktifkan mode putar musik otomatis saat user berinteraksi (Manifestore & Manifestudio)'
+          : 'Menonaktifkan putar musik otomatis — musik hanya berputar saat user klik Play di ikon atau menu musik'
+      );
     }
 
     const pItemMap = new Map(pUtil.items.map((it) => [it.id, it]));

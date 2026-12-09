@@ -2,7 +2,7 @@ import {
   CATALOG_PREVIEW_STORAGE_KEY,
   getDefaultCatalogSnapshot,
   loadCatalogData,
-} from './data.js?v=113';
+} from './data.js?v=125';
 import {
   DEFAULT_UTILITY_CONFIG,
   MAX_HISTORY_LOGS,
@@ -42,7 +42,7 @@ import {
   upsertProductInCatalog,
   upsertSocialInCatalog,
   upsertUtilityItemInCatalog,
-} from './store.js?v=113';
+} from './store.js?v=125';
 import {
   decryptVault,
   encryptVault,
@@ -1665,6 +1665,39 @@ function renderSocialList() {
   });
 }
 
+function syncMusicAutoPlayModeUi() {
+  adminState.catalog.utilities = normalizeUtilityConfig(adminState.catalog.utilities || {});
+  const autoPlay = adminState.catalog.utilities.musicHero?.autoPlayOnInteraction !== false;
+  const val = autoPlay ? 'auto' : 'manual';
+
+  ['brand-music-autoplay-select', 'util-music-autoplay-select'].forEach((id) => {
+    const sel = document.getElementById(id);
+    if (sel && sel.value !== val) sel.value = val;
+  });
+
+  ['brand-music-autoplay-badge', 'util-music-autoplay-badge'].forEach((id) => {
+    const badge = document.getElementById(id);
+    if (!badge) return;
+    badge.textContent = autoPlay ? 'Putar Otomatis' : 'Manual (Klik Play)';
+    badge.classList.toggle('is-ok', autoPlay);
+    badge.classList.toggle('is-muted', !autoPlay);
+  });
+}
+
+function setSiteMusicAutoPlayPolicy(autoPlayEnabled) {
+  if (!adminState.unlocked) return;
+  const nextAuto = Boolean(autoPlayEnabled);
+  adminState.catalog.utilities = normalizeUtilityConfig(adminState.catalog.utilities || {});
+  adminState.catalog.utilities.musicHero.autoPlayOnInteraction = nextAuto;
+  syncMusicAutoPlayModeUi();
+  markDirty();
+  showToast(
+    nextAuto
+      ? 'Musik disetel ke Putar Otomatis saat interaksi (Manifestore & Manifestudio). Klik Simpan & Publikasikan untuk menerapkan.'
+      : 'Musik disetel ke Manual (hanya putar saat klik Play di ikon musik atau Menu Musik). Klik Simpan & Publikasikan untuk menerapkan.'
+  );
+}
+
 function renderBrandSettings() {
   if (!adminState.unlocked) return;
   adminState.catalog.brand = normalizeBrandConfig(adminState.catalog.brand || {});
@@ -1704,6 +1737,7 @@ function renderBrandSettings() {
   setVal('store-access-prompt-title-input', storeAccess.promptTitle || 'Akses Khusus Store');
   setVal('store-access-prompt-desc-input', storeAccess.promptDescription || '');
 
+  syncMusicAutoPlayModeUi();
   syncBrandLogoUi();
   syncOpenGraphUi();
   renderSocialList();
@@ -4098,6 +4132,10 @@ function bindEvents() {
     b.discountAmount = Math.max(0, Math.round(Number(val) || 0));
   });
 
+  document.getElementById('brand-music-autoplay-select')?.addEventListener('change', (e) => {
+    setSiteMusicAutoPlayPolicy(e.target.value !== 'manual');
+  });
+
   // Server-Side Store Access Vault (Cloudflare KV) & Public UI Label controls
   const updateStoreAccess = (mutateFn) => {
     if (!adminState.unlocked) return;
@@ -4553,6 +4591,36 @@ function renderUtilitiesSettings() {
             rows="2"
             placeholder="Halo! Saya asisten Tanya Fitur Manifestudio..."
           >${escapeHtml(faCfg.welcomeMessage || '')}</textarea>
+        </div>
+      </article>
+
+      <!-- 0B. Mode Pemutaran Musik Latar (Manifestore & Manifestudio) -->
+      <article class="admin-banner-card" id="util-music-autoplay-card">
+        <div class="admin-social-top">
+          <div class="admin-social-brand">
+            <img
+              src="${escapeHtml(util.musicHero.icon || './assets/icons/tool-music.svg')}"
+              alt="Ikon Mode Pemutaran Musik"
+              width="44"
+              height="44"
+              class="modal-logo admin-logo-thumb"
+            />
+            <div>
+              <strong class="admin-social-title">Mode Pemutaran Musik Latar (Manifestore &amp; Manifestudio)</strong>
+              <div class="admin-prod-meta">
+                Pilih apakah musik otomatis berputar saat pengunjung melakukan interaksi, atau hanya berputar jika pengunjung menekan Play di ikon musik mengambang maupun di Menu Musik.
+              </div>
+            </div>
+          </div>
+          <span id="util-music-autoplay-badge" class="admin-badge ${util.musicHero?.autoPlayOnInteraction !== false ? 'is-ok' : 'is-muted'}">${util.musicHero?.autoPlayOnInteraction !== false ? 'Putar Otomatis' : 'Manual (Klik Play)'}</span>
+        </div>
+
+        <div class="form-field" style="margin-top:0.65rem;">
+          <label for="util-music-autoplay-select">Perilaku Pemutaran Musik untuk Pengunjung</label>
+          <select id="util-music-autoplay-select" class="admin-select">
+            <option value="auto" ${util.musicHero?.autoPlayOnInteraction !== false ? 'selected' : ''}>Putar Otomatis saat Interaksi (Aktif — klik tombol/navigasi memutar musik otomatis)</option>
+            <option value="manual" ${util.musicHero?.autoPlayOnInteraction === false ? 'selected' : ''}>Putar Manual Saja (Nonaktif otomatis — hanya berputar saat klik Play di ikon musik / Menu Musik)</option>
+          </select>
         </div>
       </article>
 
@@ -5063,6 +5131,11 @@ function renderUtilitiesSettings() {
     adminState.catalog.utilities = normalizeUtilityConfig(adminState.catalog.utilities || {});
     adminState.catalog.utilities.featureAssistant.welcomeMessage = String(e.target.value || '').trim();
     markDirty();
+  });
+
+  // Bind Mode Pemutaran Musik Latar (Manifestore & Manifestudio)
+  container.querySelector('#util-music-autoplay-select')?.addEventListener('change', (e) => {
+    setSiteMusicAutoPlayPolicy(e.target.value !== 'manual');
   });
 
   // Prevent clicking switch label inside <summary> from toggling <details>

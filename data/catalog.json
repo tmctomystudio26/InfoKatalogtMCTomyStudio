@@ -70,7 +70,8 @@
     "musicHero": {
       "icon": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6a/Youtube_Music_icon.svg/3840px-Youtube_Music_icon.svg.png?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=thumbnail",
       "title": "YT Music Hub — YT Music Gratis Tanpa Iklan",
-      "subtitle": "Didukung YT Music API & API open-source."
+      "subtitle": "Didukung YT Music API & API open-source.",
+      "autoPlayOnInteraction": true
     },
     "featureAssistant": {
       "enabled": true,

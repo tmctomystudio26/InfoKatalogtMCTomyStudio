@@ -23,7 +23,7 @@
     <link rel="stylesheet" href="./css/styles.min.css?v=113" />
     <script>
       (function () {
-        var CURRENT_CACHE = 'manifestudio-cache-v113';
+        var CURRENT_CACHE = 'manifestudio-cache-v125';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -34,7 +34,7 @@
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=113').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=125').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }
@@ -845,6 +845,32 @@
             </div>
           </div>
 
+          <!-- Card 1A: Mode Pemutaran Musik Latar (Manifestore & Manifestudio) -->
+          <div class="admin-card" id="admin-brand-music-mode-card">
+            <div class="admin-card-head">
+              <div>
+                <h2 class="admin-section-title">Mode Pemutaran Musik Latar (Manifestore &amp; Manifestudio)</h2>
+                <p class="admin-subtitle">
+                  Atur apakah musik latar langsung berputar otomatis ketika pengunjung melakukan interaksi di halaman, atau hanya berputar jika pengunjung menekan tombol Play pada ikon musik mengambang maupun di Menu Musik.
+                </p>
+              </div>
+              <span id="brand-music-autoplay-badge" class="admin-badge is-ok">Putar Otomatis</span>
+            </div>
+
+            <div class="admin-form-grid">
+              <div class="form-field admin-sum-field">
+                <label for="brand-music-autoplay-select">Perilaku Pemutaran Musik untuk Pengunjung</label>
+                <select id="brand-music-autoplay-select" class="admin-select">
+                  <option value="auto">Putar Otomatis saat Interaksi (Aktif — klik tombol/navigasi memutar musik otomatis)</option>
+                  <option value="manual">Putar Manual Saja (Nonaktif otomatis — hanya berputar saat klik Play di ikon musik / Menu Musik)</option>
+                </select>
+              </div>
+            </div>
+            <p class="admin-prod-meta" style="margin-top: 0.45rem;">
+              Berlaku serentak untuk <strong>Manifestore</strong> dan <strong>Manifestudio</strong> setelah klik <strong>Simpan &amp; Publikasikan ke GitHub</strong>. Tersinkron otomatis dengan pengaturan di tab <strong>Menu Utilitas</strong>.
+            </p>
+          </div>
+
           <!-- Card 1B: Pengaturan Keamanan Berlapis Server Vault (Store + Kontak WhatsApp/IG/TikTok) -->
           <div class="admin-card" id="admin-store-access-card">
             <div class="admin-card-head">
@@ -1490,6 +1516,6 @@
 
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/admin.js?v=113"></script>
+    <script type="module" src="./js/admin.js?v=125"></script>
   </body>
 </html>

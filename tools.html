@@ -140,7 +140,7 @@
           var hasTab = Boolean((qs.get('tab') || qs.get('tool') || '').trim());
           document.documentElement.setAttribute('data-studio-view', hasTab ? 'tool' : 'home');
         } catch (e) {}
-        var CURRENT_CACHE = 'manifestudio-cache-v116';
+        var CURRENT_CACHE = 'manifestudio-cache-v125';
         if ('caches' in window) {
           caches.keys().then(function (keys) {
             keys.forEach(function (k) {
@@ -151,7 +151,7 @@
         if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
           window.__manifestudioSwRegistered = true;
           window.addEventListener('load', function () {
-            navigator.serviceWorker.register('./sw.js?v=116').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=125').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }, { once: true });
@@ -472,6 +472,6 @@
     <div id="feature-cs-root" class="fcs-root"></div>
     <div id="store-access-modal-root" class="modal-overlay" hidden></div>
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
-    <script type="module" src="./js/tools-page.js?v=112"></script>
+    <script type="module" src="./js/tools-page.js?v=125"></script>
   </body>
 </html>

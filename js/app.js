@@ -4,7 +4,7 @@ import {
   PAY_LATER_SURCHARGE_RATE,
   getDefaultCatalogSnapshot,
   loadCatalogData,
-} from './data.js?v=113';
+} from './data.js?v=125';
 import {
   PENDING_ORDER_STORAGE_KEY,
   addToCart,
@@ -23,13 +23,13 @@ import {
   syncPaymentOptionsWithBrand,
   updateCartQty,
   validateOrderForm,
-} from './store.js?v=117';
+} from './store.js?v=125';
 import { initPwaManager } from './pwa.js?v=113';
 import {
   computeBannerHydrationWindow,
   initPerformanceClass,
   resolveBannerTransition,
-} from './perf-guard.js?v=113';
+} from './perf-guard.js?v=125';
 import {
   applyDomainPwaMeta,
   buildStoreUrl,
@@ -1881,7 +1881,23 @@ function renderAllStorefrontViews() {
   }
 }
 
+function syncSiteMusicAutoPlayPolicy(utilitiesCfg) {
+  const autoPlayOnInteraction =
+    normalizeUtilityConfig(utilitiesCfg || {}).musicHero.autoPlayOnInteraction !== false;
+  if (typeof window !== 'undefined') {
+    window.__manifestudioMusicSiteConfig = {
+      resolved: true,
+      autoPlayOnInteraction,
+    };
+    window.__manifestudioMusic?.syncSiteAutoPlayConfig?.(autoPlayOnInteraction);
+  }
+  return autoPlayOnInteraction;
+}
+
 async function bootstrap() {
+  if (typeof window !== 'undefined' && !window.__manifestudioMusicSiteConfig) {
+    window.__manifestudioMusicSiteConfig = { resolved: false, autoPlayOnInteraction: true };
+  }
   initPerformanceClass();
   loadPersistedState();
   applyTheme();
@@ -1909,8 +1925,15 @@ async function bootstrap() {
   const bootMusicLazy = () => {
     if (musicBooted) return;
     musicBooted = true;
-    import('./music.js?v=113')
-      .then((m) => m.initMusicPlayer?.())
+    import('./music.js?v=125')
+      .then((m) => {
+        const ctrl = m.initMusicPlayer?.();
+        if (ctrl && typeof window !== 'undefined' && window.__manifestudioMusicSiteConfig?.resolved) {
+          ctrl.syncSiteAutoPlayConfig?.(
+            window.__manifestudioMusicSiteConfig.autoPlayOnInteraction
+          );
+        }
+      })
       .catch(() => {});
   };
   if (wasMusicPlaying) {
@@ -1936,17 +1959,23 @@ async function bootstrap() {
     const fresh = await loadCatalogData({ allowLocalPreview: false });
     state.catalog = fresh.data;
     state.catalogSource = fresh.source;
+    syncSiteMusicAutoPlayPolicy(state.catalog?.utilities);
     renderAllStorefrontViews();
     showToast('Pratinjau lokal dihapus — kembali ke katalog publik.');
   });
 
-  const loaded = await loadCatalogData({ allowLocalPreview: true });
-  state.catalog = loaded.data;
-  state.catalogSource = loaded.source;
-  if (!getPaymentOptions().some((opt) => opt.id === state.paymentOption)) {
-    state.paymentOption = getPaymentOptions()[0]?.id || 'Bayar Sekarang';
+  try {
+    const loaded = await loadCatalogData({ allowLocalPreview: true });
+    state.catalog = loaded.data;
+    state.catalogSource = loaded.source;
+    syncSiteMusicAutoPlayPolicy(state.catalog?.utilities);
+    if (!getPaymentOptions().some((opt) => opt.id === state.paymentOption)) {
+      state.paymentOption = getPaymentOptions()[0]?.id || 'Bayar Sekarang';
+    }
+    renderAllStorefrontViews();
+  } catch {
+    syncSiteMusicAutoPlayPolicy(state.catalog?.utilities);
   }
-  renderAllStorefrontViews();
 }
 
 bootstrap();

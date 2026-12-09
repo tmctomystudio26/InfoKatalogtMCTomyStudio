@@ -10,7 +10,7 @@
  * - Exposes a single shared controller (`getMusicController`) synced with Menu Utilitas (`tools.html?tab=music`).
  */
 
-import { shouldAllowAutoMusicTrigger } from './perf-guard.js?v=113';
+import { shouldAllowAutoMusicTrigger } from './perf-guard.js?v=125';
 import {
   MIN_FULL_TRACK_SECONDS,
   MUSIC_LIBRARY_STORAGE_KEY,
@@ -54,11 +54,15 @@ import {
   rankSearchResults,
   removeTrackFromPlaylist,
   renameUserPlaylist,
+  resolveEffectiveAutoClickPlay,
   resolvePipHeadsetStateTransition,
+  resolveSiteMusicAutoPlayPolicy,
   scoreSearchRelevance,
   selectTiooAudioStreamCandidates,
   selectUmmyAudioStreamCandidates,
+  serializeAutoClickPlayPreference,
   serializeMusicTrack,
+  shouldAutoPlayOnFabOpen,
   shouldAutoSkipOnPlaybackError,
   shouldIgnoreTimeUpdateDuringPendingSeek,
   shouldKeepSilentHoldBridgeActive,
@@ -67,7 +71,7 @@ import {
   shouldStopSilentHoldAndPauseNotification,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=113';
+} from './music-logic.js?v=125';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -742,18 +746,24 @@ function readSavedRepeat() {
   }
 }
 
-function readSavedAutoClickPlay() {
+function readSavedAutoClickPlay(siteAutoPlayOnInteraction = true) {
   try {
     const raw = localStorage.getItem(MUSIC_CLICK_PLAY_KEY);
-    return raw === null ? true : raw === 'true';
+    return resolveEffectiveAutoClickPlay({
+      siteAutoPlayOnInteraction,
+      storedPreferenceRaw: raw,
+    });
   } catch {
-    return true;
+    return resolveSiteMusicAutoPlayPolicy({ autoPlayOnInteraction: siteAutoPlayOnInteraction });
   }
 }
 
-function saveAutoClickPlay(enabled) {
+function saveAutoClickPlay(enabled, siteAutoPlayOnInteraction = true) {
   try {
-    localStorage.setItem(MUSIC_CLICK_PLAY_KEY, String(Boolean(enabled)));
+    localStorage.setItem(
+      MUSIC_CLICK_PLAY_KEY,
+      serializeAutoClickPlayPreference(enabled, siteAutoPlayOnInteraction)
+    );
   } catch {
     // Ignore
   }
@@ -1520,8 +1530,14 @@ export function initMusicPlayer() {
   })();
   let miniPlaylistPickerOpen = false;
   let miniPlaylistFeedback = '';
+  const initialSiteCfg =
+    typeof window !== 'undefined' && window.__manifestudioMusicSiteConfig
+      ? window.__manifestudioMusicSiteConfig
+      : null;
+  let siteConfigResolved = initialSiteCfg ? Boolean(initialSiteCfg.resolved) : true;
+  let siteAutoPlayOnInteraction = resolveSiteMusicAutoPlayPolicy(initialSiteCfg);
   let explicitPaused = Boolean(initialSession.explicitPaused);
-  let autoClickPlayEnabled = readSavedAutoClickPlay();
+  let autoClickPlayEnabled = readSavedAutoClickPlay(siteAutoPlayOnInteraction);
   let shuffleEnabled = readSavedShuffle();
   let repeatMode = readSavedRepeat();
   let volume = readSavedVolume();
@@ -2124,6 +2140,7 @@ export function initMusicPlayer() {
       isLoading,
       explicitPaused,
       autoClickPlayEnabled,
+      siteAutoPlayOnInteraction,
       shuffleEnabled,
       repeatMode,
       volume,
@@ -3638,7 +3655,7 @@ export function initMusicPlayer() {
               class="music-icon-mini-btn ${autoClickPlayEnabled ? 'is-active' : ''}"
               id="music-autoclick-btn"
               data-music-control="true"
-              title="${autoClickPlayEnabled ? 'Auto-putar saat klik aktif (Ketuk untuk mode tenang)' : 'Mode tenang aktif (Ketuk untuk aktifkan auto-putar saat klik)'}"
+              title="${autoClickPlayEnabled ? 'Auto-putar saat klik aktif (Ketuk untuk mode manual)' : 'Mode manual aktif (Ketuk untuk aktifkan auto-putar saat klik)'}"
               aria-label="${autoClickPlayEnabled ? 'Nonaktifkan auto-putar saat klik' : 'Aktifkan auto-putar saat klik'}"
               aria-pressed="${autoClickPlayEnabled}"
             >
@@ -3672,7 +3689,7 @@ export function initMusicPlayer() {
             </div>
             <div class="music-meta">
               <strong class="music-title" id="music-now-title">${escapeHtml(currentTrack ? currentTrack.title : active?.title || 'YT Music Viral Indonesia')}</strong>
-              <span class="music-artist" id="music-now-artist">${escapeHtml(currentTrack ? `${currentTrack.artist} • ${currentTrack.genre || 'Viral Indo'}` : 'Artis Indonesia • Putar Otomatis')}</span>
+              <span class="music-artist" id="music-now-artist">${escapeHtml(currentTrack ? `${currentTrack.artist} • ${currentTrack.genre || 'Viral Indo'}` : autoClickPlayEnabled ? 'Artis Indonesia • Putar Otomatis' : 'Tekan ▶ Play untuk memutar')}</span>
             </div>
             <div class="ytm-mini-save-actions">
               <button
@@ -4037,8 +4054,18 @@ export function initMusicPlayer() {
       }
       isOpen = !isOpen;
       renderWidget();
-      // If user clicks Music FAB and playback hasn't started yet & not explicitly paused, trigger viral shuffle immediately
-      if (isOpen && !isPlaying && !isLoading && !explicitPaused && !currentTrack) {
+      // Only auto-start playback on FAB open when Admin Auto-Play policy + Auto-Click-Play are active
+      if (
+        shouldAutoPlayOnFabOpen({
+          siteAutoPlayOnInteraction,
+          autoClickPlayEnabled,
+          isOpen,
+          isPlaying,
+          isLoading,
+          explicitPaused,
+          hasCurrentTrack: Boolean(currentTrack),
+        })
+      ) {
         controller.playNext({ reason: 'fab-open' });
       }
     });
@@ -4561,9 +4588,28 @@ export function initMusicPlayer() {
       else this.play();
     },
 
+    syncSiteAutoPlayConfig(nextAutoPlay) {
+      siteConfigResolved = true;
+      const nextPolicy = resolveSiteMusicAutoPlayPolicy({ autoPlayOnInteraction: nextAutoPlay });
+      if (typeof window !== 'undefined') {
+        window.__manifestudioMusicSiteConfig = {
+          resolved: true,
+          autoPlayOnInteraction: nextPolicy,
+        };
+      }
+      const prevPolicy = siteAutoPlayOnInteraction;
+      const prevAutoClick = autoClickPlayEnabled;
+      siteAutoPlayOnInteraction = nextPolicy;
+      autoClickPlayEnabled = readSavedAutoClickPlay(siteAutoPlayOnInteraction);
+      if (prevPolicy !== siteAutoPlayOnInteraction || prevAutoClick !== autoClickPlayEnabled) {
+        renderWidget();
+        notifySubscribers('mode');
+      }
+    },
+
     toggleAutoClickPlay() {
       autoClickPlayEnabled = !autoClickPlayEnabled;
-      saveAutoClickPlay(autoClickPlayEnabled);
+      saveAutoClickPlay(autoClickPlayEnabled, siteAutoPlayOnInteraction);
       renderWidget();
       notifySubscribers('mode');
     },
@@ -5498,7 +5544,7 @@ export function initMusicPlayer() {
         'button, a, [role="button"], [role="tab"], input[type="button"], input[type="submit"], input[type="reset"], summary, label, .product-tile, [data-tools-nav]'
       );
       if (!interactive) return;
-      if (explicitPaused || !autoClickPlayEnabled) return;
+      if (!siteConfigResolved || explicitPaused || !autoClickPlayEnabled) return;
       const externalMediaPlaying = Array.from(document.querySelectorAll('video, audio')).some(
         (el) =>
           el !== audio &&

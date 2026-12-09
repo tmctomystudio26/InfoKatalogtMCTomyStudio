@@ -16,6 +16,10 @@ import {
   isBlockedAudioWrapperUrl,
   isHlsAudioStreamUrl,
   parseDurationSeconds,
+  resolveEffectiveAutoClickPlay,
+  resolveSiteMusicAutoPlayPolicy,
+  serializeAutoClickPlayPreference,
+  shouldAutoPlayOnFabOpen,
   shouldProbeViaFetch,
 } from './music-logic.js';
 
@@ -363,3 +367,85 @@ test('buildDailyFreshTrackPool puts live daily charts first and rotates ordering
   );
   assert.match(getLocalDateKey(new Date('2026-11-30T12:00:00Z')), /^\d{4}-\d{2}-\d{2}$/);
 });
+
+test('Admin music autoPlayOnInteraction policy overrides stale visitor defaults and guards FAB-open auto-play', () => {
+  assert.equal(resolveSiteMusicAutoPlayPolicy(undefined), true);
+  assert.equal(resolveSiteMusicAutoPlayPolicy({ autoPlayOnInteraction: true }), true);
+  assert.equal(resolveSiteMusicAutoPlayPolicy({ autoPlayOnInteraction: false }), false);
+
+  // Fresh visitors inherit Admin policy directly
+  assert.equal(
+    resolveEffectiveAutoClickPlay({ siteAutoPlayOnInteraction: true, storedPreferenceRaw: null }),
+    true
+  );
+  assert.equal(
+    resolveEffectiveAutoClickPlay({ siteAutoPlayOnInteraction: false, storedPreferenceRaw: null }),
+    false
+  );
+
+  // Legacy plain 'true' localStorage must never bypass Admin Manual mode
+  assert.equal(
+    resolveEffectiveAutoClickPlay({ siteAutoPlayOnInteraction: false, storedPreferenceRaw: 'true' }),
+    false
+  );
+
+  // When Admin flips policy from true -> false, visitor's previous auto=true preference resets to false
+  const prevAutoPref = serializeAutoClickPlayPreference(true, true);
+  assert.equal(
+    resolveEffectiveAutoClickPlay({ siteAutoPlayOnInteraction: false, storedPreferenceRaw: prevAutoPref }),
+    false
+  );
+
+  // When Admin flips back false -> true, visitor's previous manual=false preference resets to true
+  const prevManualPref = serializeAutoClickPlayPreference(false, false);
+  assert.equal(
+    resolveEffectiveAutoClickPlay({ siteAutoPlayOnInteraction: true, storedPreferenceRaw: prevManualPref }),
+    true
+  );
+
+  // Within the same policy, explicit visitor preference persists
+  const visitorMutedInAuto = serializeAutoClickPlayPreference(false, true);
+  assert.equal(
+    resolveEffectiveAutoClickPlay({ siteAutoPlayOnInteraction: true, storedPreferenceRaw: visitorMutedInAuto }),
+    false
+  );
+
+  // Opening floating Music FAB auto-plays ONLY when site policy & autoClickPlay are both enabled
+  assert.equal(
+    shouldAutoPlayOnFabOpen({
+      siteAutoPlayOnInteraction: true,
+      autoClickPlayEnabled: true,
+      isOpen: true,
+      isPlaying: false,
+      isLoading: false,
+      explicitPaused: false,
+      hasCurrentTrack: false,
+    }),
+    true
+  );
+  assert.equal(
+    shouldAutoPlayOnFabOpen({
+      siteAutoPlayOnInteraction: false,
+      autoClickPlayEnabled: true,
+      isOpen: true,
+      isPlaying: false,
+      isLoading: false,
+      explicitPaused: false,
+      hasCurrentTrack: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldAutoPlayOnFabOpen({
+      siteAutoPlayOnInteraction: true,
+      autoClickPlayEnabled: false,
+      isOpen: true,
+      isPlaying: false,
+      isLoading: false,
+      explicitPaused: false,
+      hasCurrentTrack: false,
+    }),
+    false
+  );
+});
+

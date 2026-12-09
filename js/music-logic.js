@@ -1795,5 +1795,86 @@ export function buildDailyFreshTrackPool({
   return fallback.slice(0, maxTracks);
 }
 
+/**
+ * Resolves the site-wide Admin setting controlling whether background music
+ * automatically starts when a visitor interacts with the page (`true`)
+ * or stays silent until the visitor explicitly clicks Play (`false`).
+ */
+export function resolveSiteMusicAutoPlayPolicy(musicHeroConfig = {}) {
+  if (!musicHeroConfig || typeof musicHeroConfig !== 'object') return true;
+  return musicHeroConfig.autoPlayOnInteraction !== false;
+}
+
+/**
+ * Serializes visitor auto-click-play toggle alongside the active Admin default policy
+ * so any later Admin policy switch automatically resets stale visitor defaults.
+ */
+export function serializeAutoClickPlayPreference(enabled, siteAutoPlayOnInteraction = true) {
+  return JSON.stringify({
+    value: Boolean(enabled),
+    adminDefault: siteAutoPlayOnInteraction !== false,
+  });
+}
+
+/**
+ * Computes effective auto-click-play state from Admin policy + optional stored preference.
+ * Whenever Admin changes `autoPlayOnInteraction`, stale stored preferences from the
+ * previous policy are ignored so the new Admin setting takes effect immediately.
+ */
+export function resolveEffectiveAutoClickPlay({
+  siteAutoPlayOnInteraction = true,
+  storedPreferenceRaw = null,
+} = {}) {
+  const adminDefault = siteAutoPlayOnInteraction !== false;
+  if (storedPreferenceRaw === null || storedPreferenceRaw === undefined) {
+    return adminDefault;
+  }
+  const raw = String(storedPreferenceRaw).trim();
+  if (!raw) return adminDefault;
+
+  if (raw === 'true' || raw === 'false') {
+    // Legacy unversioned flag: never allow stale 'true' to override Admin Manual mode
+    if (!adminDefault) return false;
+    return raw === 'true';
+  }
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.value === 'boolean' &&
+      typeof parsed.adminDefault === 'boolean'
+    ) {
+      if (parsed.adminDefault !== adminDefault) {
+        return adminDefault;
+      }
+      return parsed.value;
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return adminDefault;
+}
+
+/**
+ * Determines whether clicking/opening the floating Music FAB should immediately
+ * start playback, or simply open the mini player so user clicks Play explicitly.
+ */
+export function shouldAutoPlayOnFabOpen({
+  siteAutoPlayOnInteraction = true,
+  autoClickPlayEnabled = true,
+  isOpen = false,
+  isPlaying = false,
+  isLoading = false,
+  explicitPaused = false,
+  hasCurrentTrack = false,
+} = {}) {
+  if (siteAutoPlayOnInteraction === false || autoClickPlayEnabled === false) {
+    return false;
+  }
+  return Boolean(isOpen && !isPlaying && !isLoading && !explicitPaused && !hasCurrentTrack);
+}
+
 
 
