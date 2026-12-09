@@ -645,34 +645,16 @@
       "category": "music",
       "logo": "./assets/logos/youtube.svg",
       "isBestSeller": false,
-      "outOfStock": true,
-      "restockMessage": "Akan segera restock",
-      "tag": "Segera Restock",
+      "outOfStock": false,
+      "tag": "Tersedia",
       "summary": "Bebas iklan · Putar di latar belakang · YouTube Music",
       "variants": [
         {
-          "id": "yt-3m-ng",
-          "name": "3 Bulan - No Garansi",
-          "price": 15000,
-          "outOfStock": true
-        },
-        {
-          "id": "yt-3m-1r",
-          "name": "3 Bulan - Garansi 1x Replace",
-          "price": 20000,
-          "outOfStock": true
-        },
-        {
-          "id": "yt-3m-2r",
-          "name": "3 Bulan - Garansi 2x Replace",
-          "price": 25000,
-          "outOfStock": true
-        },
-        {
           "id": "yt-3m-full",
-          "name": "3 Bulan - Garansi Full",
-          "price": 30000,
-          "outOfStock": true
+          "name": "1 Bulan Invite",
+          "price": 10000,
+          "outOfStock": false,
+          "oldPrice": 15000
         }
       ]
     },
