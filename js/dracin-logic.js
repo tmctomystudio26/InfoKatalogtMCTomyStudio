@@ -6,11 +6,12 @@
  * Zero DOM dependencies so all core rules are deterministically unit-testable.
  */
 
-import { VERIFIED_NUNODRAMA_CATALOG } from './dracin-verified-seed.js?v=113';
+import { VERIFIED_NUNODRAMA_CATALOG } from './dracin-verified-seed.js?v=126';
 
 export const DRACIN_PLATFORMS = [
   { id: 'all', name: 'Semua Platform', short: 'Semua', accent: '#e11d48', region: 'Global' },
   { id: 'sansekai', name: 'SekaiDrama (Sansekai)', short: 'SekaiDrama', accent: '#10b981', region: 'Sansekai VIP-Free' },
+  { id: 'shopee', name: 'Shopee Drama', short: 'Shopee', accent: '#ee4d2d', region: 'Indonesia · 100% Gratis' },
   { id: 'dramabox', name: 'DramaBox', short: 'DramaBox', accent: '#f43f5e', region: 'CN / Global' },
   { id: 'pinedrama', name: 'PineDrama', short: 'PineDrama', accent: '#22c55e', region: 'TikTok FYP CDN' },
   { id: 'melolo', name: 'Melolo', short: 'Melolo', accent: '#14b8a6', region: 'ID / SEA' },
@@ -40,6 +41,7 @@ export const DRACIN_GENRES = [
   { id: 'latest', label: '✨ Terbaru Live' },
   { id: 'indonesia', label: '🇮🇩 Drama Indonesia' },
   { id: 'fyp-tiktok', label: '🔥 FYP TikTok Full' },
+  { id: 'shopee', label: '🧡 Shopee Drama Gratis' },
   { id: 'full-free', label: '🔓 VIP Terbuka (Full Ep)' },
   { id: 'dub-indo', label: '🎙️ Sulih Suara (Dub Indo)' },
   { id: 'trending', label: 'Trending' },
@@ -88,6 +90,8 @@ export const NUNODRAMA_SUPPORTED_PLATFORMS = new Set([
 
 export const ANICHIN_UNIFIED_SOURCES = new Set([
   'dramabox',
+  'dramaboxv2',
+  'pinedrama',
   'reelshort',
   'shortmax',
   'netshort',
@@ -102,6 +106,7 @@ export const ANICHIN_UNIFIED_SOURCES = new Set([
   'dramabite',
   'melolo',
   'moboreels',
+  'playlet',
   'flareflow',
 ]);
 
@@ -699,22 +704,101 @@ export function getGenreLabel(genreId) {
   return DRACIN_GENRES.find((g) => g.id === genreId)?.label || 'Drama Pendek';
 }
 
+const PAID_ONLY_SIGNAL_RE =
+  /\b(berbayar|paid\s*only|vip\s*only|subscribers?\s*only|beli\s*koin|isi\s*koin|top\s*up\s*koin|unlock\s*(?:with|by)?\s*coins?|langganan\s*vip|hanya\s*untuk\s*member\s*berbayar|trailer\s*saja|teaser\s*only)\b/i;
+
+/**
+ * Returns true if an upstream drama entry is marked paid/VIP-locked/coin-gated
+ * without free full-episode access.
+ */
+export function isPaidOrLockedDrama(raw = null) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (raw.isPaidLocked === true || raw.isPaid === true || raw.isPaidOnly === true || raw.paidOnly === true) {
+    return true;
+  }
+  const hasFreeBypass = Boolean(
+    raw.isFullFree ||
+      raw.isVipUnlocked ||
+      raw.apiProvider === 'nunodrama' ||
+      raw.platformId === 'shopee'
+  );
+  if (!hasFreeBypass) {
+    if (
+      raw.requiresVip === true ||
+      raw.vipOnly === true ||
+      raw.isPremiumOnly === true ||
+      raw.locked === true ||
+      raw.isLocked === true ||
+      String(raw.payType || '').toLowerCase() === 'paid'
+    ) {
+      return true;
+    }
+    const coinPrice = Number(raw.price || raw.coin || raw.coins || raw.coinCost || 0);
+    if (Number.isFinite(coinPrice) && coinPrice > 0) {
+      return true;
+    }
+  }
+  const hay = `${raw.title || ''} ${raw.corner || raw.cornerBadge || ''} ${raw.synopsis || raw.description || ''}`;
+  if (PAID_ONLY_SIGNAL_RE.test(hay)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Builds the CORS/Referer-safe first-party `/api/drama-proxy?action=image&url=...` URL
+ * for any remote HTTPS poster image so blocked CDNs load reliably in browsers.
+ */
+export function buildDramaImageProxyUrl(rawUrl = '') {
+  const clean = String(rawUrl || '').trim();
+  if (!clean || !/^https?:\/\//i.test(clean)) return '';
+  if (/\/api\/drama-proxy\?action=image/i.test(clean) || /weserv\.nl|wsrv\.nl/i.test(clean)) {
+    return clean;
+  }
+  return `/api/drama-proxy?action=image&url=${encodeURIComponent(clean)}`;
+}
+
+/**
+ * Returns true ONLY if the drama's source platform natively exposes real-time
+ * viewer comments per episode (Shopee Drama / YouTube or Dailymotion).
+ * Returns false for Anichin/NunoDrama/Sansekai sources so zero fake comments appear.
+ */
+export function platformSupportsEpisodeComments(drama = null) {
+  if (!drama || typeof drama !== 'object') return false;
+  const plat = String(drama.platformId || '').trim().toLowerCase();
+  if ((plat === 'shopee' || drama.youtubeId) && /^[a-zA-Z0-9_-]{11}$/.test(String(drama.youtubeId || drama.sourceId || '').trim())) {
+    return true;
+  }
+  if (drama.dailymotionId && /^[a-zA-Z0-9]{5,20}$/.test(String(drama.dailymotionId).trim())) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Normalizes any raw drama object (from NunoDrama 17-Platform Engine, Anichin, Sansekai/DramaBox,
- * or curated catalog) into a unified Dracin schema.
+ * Shopee Drama, or curated catalog) into a unified Dracin schema.
  */
 export function normalizeDracinItem(raw = {}, fallbackPlatformId = 'dramabox') {
   const title = String(raw.title || raw.bookName || raw.BookName || raw.name || 'Drama China HD').trim();
-  const inferredPlatform = inferPlatformFromText(
-    `${raw.platformId || ''} ${raw.platformName || ''} ${raw.Platform || ''} ${title} ${raw.description || ''}`,
-    fallbackPlatformId
-  );
+  const explicitRawPlatform = String(raw.platformId || '').trim().toLowerCase();
+  const inferredPlatform = explicitRawPlatform === 'shopee'
+    ? 'shopee'
+    : inferPlatformFromText(
+        `${raw.platformId || ''} ${raw.platformName || ''} ${raw.Platform || ''} ${title} ${raw.description || ''}`,
+        fallbackPlatformId
+      );
   const platformMeta = getPlatformMeta(inferredPlatform);
   const totalEpisodes = Math.max(
     1,
     Math.min(200, Math.round(Number(raw.totalEpisodes || raw.chapterCount || raw.ChapterCount || raw.episodes || 60) || 60))
   );
-  const genre = String(raw.genre || inferGenreFromText(title, `${raw.description || ''} ${raw.altTitle || ''} ${raw.tag || ''}`)).toLowerCase();
+  const genre = String(
+    raw.genre ||
+      (platformMeta.id === 'shopee'
+        ? 'shopee'
+        : inferGenreFromText(title, `${raw.description || ''} ${raw.altTitle || ''} ${raw.tag || ''}`))
+  ).toLowerCase();
   const hasIndonesianDub =
     Boolean(raw.hasIndonesianDub) ||
     /dub\s*indo|dubbing|sulih\s*suara|\(dub\)/i.test(`${title} ${raw.description || ''} ${raw.altTitle || ''}`);
@@ -732,13 +816,15 @@ export function normalizeDracinItem(raw = {}, fallbackPlatformId = 'dramabox') {
   const isFullFree = Boolean(
     raw.isFullFree ||
       isVipUnlocked ||
+      platformMeta.id === 'shopee' ||
       (Array.isArray(raw.genres) && raw.genres.includes('full-free'))
   );
 
-  const isIndonesianDrama = isIndonesianShortDrama(raw);
+  const isIndonesianDrama = isIndonesianShortDrama(raw) || platformMeta.id === 'shopee';
   const baseGenres = Array.isArray(raw.genres) && raw.genres.length
     ? raw.genres.map((g) => String(g).toLowerCase())
     : [genre, 'trending'];
+  if (platformMeta.id === 'shopee' && !baseGenres.includes('shopee')) baseGenres.push('shopee');
   if (isFullFree && !baseGenres.includes('full-free')) baseGenres.push('full-free');
   if (isTiktokFyp && !baseGenres.includes('fyp-tiktok')) baseGenres.push('fyp-tiktok');
   if (hasIndonesianDub && !baseGenres.includes('dub-indo')) baseGenres.push('dub-indo');
@@ -780,6 +866,17 @@ export function normalizeDracinItem(raw = {}, fallbackPlatformId = 'dramabox') {
     ? 40
     : totalEpisodes;
 
+  const isPaidLocked = isPaidOrLockedDrama(raw);
+  const commentsSupported = Boolean(
+    raw.commentsSupported ||
+      platformSupportsEpisodeComments({
+        platformId: platformMeta.id,
+        sourceId: raw.sourceId || raw.BookID || raw.dramaId || '',
+        youtubeId: raw.youtubeId || raw.ytId || '',
+        dailymotionId: raw.dailymotionId || raw.dmId || '',
+      })
+  );
+
   return {
     id,
     sourceId: String(raw.sourceId || raw.BookID || raw.dramaId || '').trim(),
@@ -798,6 +895,8 @@ export function normalizeDracinItem(raw = {}, fallbackPlatformId = 'dramabox') {
     hasKnownEpisodeCount,
     isFullFree,
     isVipUnlocked,
+    isPaidLocked,
+    commentsSupported,
     isIndonesianDrama,
     isLiveFresh: Boolean(raw.isLiveFresh),
     liveSection: String(raw.liveSection || '').trim().toLowerCase(),
@@ -819,6 +918,7 @@ export function normalizeDracinItem(raw = {}, fallbackPlatformId = 'dramabox') {
     ),
     poster: proxiedPoster,
     rawPoster: hasRealPoster ? rawPoster : '',
+    proxyPoster: hasRealPoster ? buildDramaImageProxyUrl(rawPoster) : '',
     hasRealPoster,
     fallbackPoster,
     accent,
@@ -1081,13 +1181,13 @@ export function pickBestPlaybackServer(
 ) {
   const list = Array.isArray(servers) ? servers.filter(Boolean) : [];
   if (!list.length) return null;
-  const realKinds = new Set(['video', 'mp4', 'hls', 'cenc-mp4', 'dailymotion']);
+  const realKinds = new Set(['video', 'mp4', 'hls', 'cenc-mp4', 'youtube', 'dailymotion']);
   if (preferredId) {
     const preferred = list.find((s) => s.id === preferredId && realKinds.has(s.kind));
     if (preferred) return preferred;
   }
 
-  const priorityOrder = ['video', 'mp4', 'hls', 'cenc-mp4', 'dailymotion'];
+  const priorityOrder = ['video', 'mp4', 'hls', 'cenc-mp4', 'youtube', 'dailymotion'];
   const realServers = list.filter((s) => realKinds.has(s.kind));
   const pool = realServers.length > 0 ? realServers : list;
 
@@ -1218,16 +1318,16 @@ export const DEFAULT_DRACIN_ENDPOINT_CONFIG = {
   },
   mirrors: [
     {
-      id: 'anichin-primary',
-      label: 'Anichin Primary API',
-      baseUrl: 'https://api.anichin.bio',
+      id: 'anichin-miniapp',
+      label: 'Anichin MiniApp Mirror',
+      baseUrl: 'https://miniapp.anichin.bio/api',
       priority: 1,
       kind: 'anichin-unified',
     },
     {
-      id: 'anichin-miniapp',
-      label: 'Anichin MiniApp Mirror',
-      baseUrl: 'https://miniapp.anichin.bio/api',
+      id: 'anichin-primary',
+      label: 'Anichin Primary API',
+      baseUrl: 'https://api.anichin.bio',
       priority: 2,
       kind: 'anichin-unified',
     },
@@ -1334,7 +1434,15 @@ export function extractAdaptiveEpisodePayload(rawJson, schemaAliases = DEFAULT_D
   let locked = false;
 
   for (const obj of containers) {
-    if (obj.locked === true || obj.isLocked === true || obj.isVip === true || obj.vipOnly === true) {
+    const coinPrice = Number(obj.price ?? obj.coin ?? obj.coins ?? obj.coinCost ?? 0);
+    if (
+      obj.locked === true ||
+      obj.isLocked === true ||
+      obj.isVip === true ||
+      obj.vipOnly === true ||
+      obj.requiresVip === true ||
+      (Number.isFinite(coinPrice) && coinPrice > 0)
+    ) {
       locked = true;
     }
     if (!videoUrl) {
@@ -1528,7 +1636,9 @@ export function mergeParallelDracinFeeds(
   const merged = [];
 
   const pushItem = (raw, fallbackPlatform) => {
+    if (!raw || isPaidOrLockedDrama(raw)) return;
     const item = normalizeDracinItem(raw, fallbackPlatform);
+    if (item.isPaidLocked) return;
     const key = item.title
       .toLowerCase()
       .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '')
@@ -1629,72 +1739,186 @@ export function isIndonesianShortDrama(drama = null) {
  */
 export function isFullFreeDrama(drama = null) {
   if (!drama || typeof drama !== 'object') return false;
+  if (isPaidOrLockedDrama(drama)) return false;
   if (drama.isFullFree) return true;
   if (Array.isArray(drama.genres) && drama.genres.includes('full-free')) return true;
+  if (drama.platformId === 'shopee') return true;
   if (drama.apiProvider === 'dailymotion' && Number(drama.fullDurationMin || 0) >= 15) return true;
   return false;
 }
 
+const SEARCH_FILLER_TOKENS = new Set([
+  'drama',
+  'pendek',
+  'china',
+  'dracin',
+  'sub',
+  'indo',
+  'indosub',
+  'full',
+  'episode',
+  'episodes',
+  'ep',
+  'eps',
+  'tamat',
+  'gratis',
+  'hd',
+  'streaming',
+  'shopee',
+  'nonton',
+  'movie',
+  'series',
+  'yang',
+  'dan',
+  'di',
+  'ke',
+  'dari',
+  'sang',
+  'si',
+]);
+
+/**
+ * Computes relevance score (>= 0) for search queries, supporting exact multi-word
+ * matches AND meaningful partial keyword matches (so multi-word queries like
+ * "Reinkarnasi pesulap sakti" rank matching live dramas without returning empty).
+ */
+export function scoreDracinSearchMatch(item = null, query = '') {
+  if (!item || typeof item !== 'object') return 0;
+  const cleanQ = String(query || '').trim().toLowerCase();
+  if (!cleanQ) return 1;
+
+  const titleHay = `${item.title || ''} ${item.altTitle || ''}`.toLowerCase();
+  const bodyHay = [
+    item.platformName,
+    item.synopsis,
+    ...(item.keywords || []),
+    ...(item.cast || []),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  const fullHay = `${titleHay} ${bodyHay}`;
+
+  const rawTokens = cleanQ
+    .replace(/[^a-z0-9\u4e00-\u9fff\s]+/gi, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  if (rawTokens.length === 0) return fullHay.includes(cleanQ) ? 500 : 0;
+
+  const nonFiller = rawTokens.filter((t) => !SEARCH_FILLER_TOKENS.has(t));
+  const meaningfulTokens = nonFiller.length > 0 ? nonFiller : rawTokens;
+
+  if (fullHay.includes(cleanQ)) {
+    return 1000 + (titleHay.includes(cleanQ) ? 500 : 0);
+  }
+
+  let matchedCount = 0;
+  let matchedTitleCount = 0;
+  let strongTokenMatched = false;
+
+  for (const tk of meaningfulTokens) {
+    const inTitle = titleHay.includes(tk);
+    const inFull = inTitle || bodyHay.includes(tk);
+    if (inFull) {
+      matchedCount += 1;
+      if (inTitle) matchedTitleCount += 1;
+      if (tk.length >= 4 || meaningfulTokens.length === 1) {
+        strongTokenMatched = true;
+      }
+    }
+  }
+
+  // Exact match of ALL meaningful tokens
+  if (matchedCount === meaningfulTokens.length && matchedCount > 0) {
+    return 600 + matchedTitleCount * 120 + matchedCount * 40;
+  }
+
+  // Multi-word partial match (at least 1 strong keyword hit >= 4 chars or >=50% token match)
+  if (meaningfulTokens.length >= 2 && matchedCount >= 1 && (strongTokenMatched || matchedCount / meaningfulTokens.length >= 0.5)) {
+    return matchedTitleCount * 140 + matchedCount * 55;
+  }
+
+  // Single-word long query (>= 6 chars) prefix/stem tolerance on title or synopsis
+  if (meaningfulTokens.length === 1 && meaningfulTokens[0].length >= 6) {
+    const stem = meaningfulTokens[0].slice(0, meaningfulTokens[0].length - 1);
+    if (titleHay.includes(stem)) return 180;
+    if (bodyHay.includes(stem)) return 90;
+  }
+
+  return 0;
+}
+
 export function filterDracinCatalog(
   catalog = [],
-  { platformId = 'all', genreId = 'all', query = '' } = {}
+  { platformId = 'all', genreId = 'all', query = '', ignoreGenreOnSearch = false } = {}
 ) {
   const q = String(query || '').trim().toLowerCase();
-  const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+  const hasQuery = q.length > 0;
+  const effectiveGenreId =
+    hasQuery && ignoreGenreOnSearch && genreId !== 'shopee' ? 'all' : genreId;
 
-  return (catalog || []).filter((item) => {
+  const scored = [];
+  for (let idx = 0; idx < (catalog || []).length; idx += 1) {
+    const item = catalog[idx];
+    if (!item || isPaidOrLockedDrama(item)) continue;
+
     if (platformId && platformId !== 'all') {
       if (platformId === 'sansekai') {
         if (item.apiProvider !== 'sansekai' && item.platformId !== 'sansekai' && !item.sansekaiFallback) {
-          return false;
+          continue;
         }
       } else if (item.platformId !== platformId) {
-        return false;
+        continue;
       }
     }
-    if (genreId && genreId !== 'all') {
-      if (genreId === 'latest') {
+
+    if (effectiveGenreId && effectiveGenreId !== 'all') {
+      if (effectiveGenreId === 'latest') {
         const isLatest =
           Boolean(item.isLiveFresh) ||
           ['latest', 'new', 'hot', 'trending', 'pop', 'coming_soon'].includes(
             String(item.liveSection || '').toLowerCase()
           );
-        if (!isLatest) return false;
-      } else if (genreId === 'indonesia') {
-        if (!isIndonesianShortDrama(item)) return false;
-      } else if (genreId === 'full-free') {
-        if (!isFullFreeDrama(item)) return false;
-      } else if (genreId === 'fyp-tiktok') {
+        if (!isLatest) continue;
+      } else if (effectiveGenreId === 'indonesia') {
+        if (!isIndonesianShortDrama(item)) continue;
+      } else if (effectiveGenreId === 'shopee') {
+        const isShopee =
+          item.platformId === 'shopee' ||
+          (Array.isArray(item.genres) && item.genres.includes('shopee'));
+        if (!isShopee) continue;
+      } else if (effectiveGenreId === 'full-free') {
+        if (!isFullFreeDrama(item)) continue;
+      } else if (effectiveGenreId === 'fyp-tiktok') {
         const isFyp =
           Boolean(item.isTiktokFyp) ||
           item.platformId === 'pinedrama' ||
           item.nunoPlatform === 'pinedrama' ||
           (Array.isArray(item.genres) && item.genres.includes('fyp-tiktok'));
-        if (!isFyp) return false;
-      } else if (genreId === 'dub-indo') {
-        if (!item.hasIndonesianDub) return false;
+        if (!isFyp) continue;
+      } else if (effectiveGenreId === 'dub-indo') {
+        if (!item.hasIndonesianDub) continue;
       } else {
         const inGenre =
-          item.genre === genreId ||
-          (Array.isArray(item.genres) && item.genres.includes(genreId));
-        if (!inGenre) return false;
+          item.genre === effectiveGenreId ||
+          (Array.isArray(item.genres) && item.genres.includes(effectiveGenreId));
+        if (!inGenre) continue;
       }
     }
-    if (tokens.length > 0) {
-      const haystack = [
-        item.title,
-        item.altTitle,
-        item.platformName,
-        item.synopsis,
-        ...(item.keywords || []),
-        ...(item.cast || []),
-      ]
-        .join(' ')
-        .toLowerCase();
-      return tokens.every((tk) => haystack.includes(tk));
+
+    if (hasQuery) {
+      const score = scoreDracinSearchMatch(item, q);
+      if (score <= 0) continue;
+      scored.push({ item, score, idx });
+    } else {
+      scored.push({ item, score: 0, idx });
     }
-    return true;
-  });
+  }
+
+  if (hasQuery) {
+    scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
+  }
+  return scored.map((s) => s.item);
 }
 
 /**

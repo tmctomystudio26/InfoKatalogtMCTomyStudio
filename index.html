@@ -139,11 +139,11 @@ Dilengkapi Jadwal Sholat, Prakiraan Cuaca, Jam Dunia, Speedtest, Social Media Do
     </style>
     <link
       rel="preload"
-      href="./css/styles.min.css?v=124"
+      href="./css/styles.min.css?v=126"
       as="style"
       onload="this.onload=null;this.rel='stylesheet'"
     />
-    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=124" /></noscript>
+    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=126" /></noscript>
 
     <script>
       (function () {
@@ -155,7 +155,7 @@ Dilengkapi Jadwal Sholat, Prakiraan Cuaca, Jam Dunia, Speedtest, Social Media Do
             document.documentElement.setAttribute('data-theme', 'light');
           }
         } catch (e) {}
-        var CURRENT_CACHE = 'manifestudio-cache-v125';
+        var CURRENT_CACHE = 'manifestudio-cache-v126';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -166,7 +166,7 @@ Dilengkapi Jadwal Sholat, Prakiraan Cuaca, Jam Dunia, Speedtest, Social Media Do
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=125').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=126').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }

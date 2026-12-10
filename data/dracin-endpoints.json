@@ -2,7 +2,13 @@
   "version": "73.0.0",
   "updatedAt": "2026-11-22T13:10:00Z",
   "dailymotionPlayerId": "x8lr5",
-  "notes": "Self-updating Drama Pendek (Indonesia, China & Global) multi-platform native stream registry (v79) with NunoDrama 17-platform VIP-unlocked native MP4/HLS/CENC engine + direct CORS subtitle unwrapping + TikTok FYP PineDrama CDN.",
+  "notes": "Self-updating Drama Pendek (Indonesia, China, Shopee Drama & Global) 100% Gratis native stream registry (v80) with MiniApp Anichin Live API + Shopee Drama Gratis + NunoDrama VIP-Free bridge.",
+  "shopee": {
+    "proxyEndpoint": "/api/drama-proxy?action=shopee-feed",
+    "commentsEndpoint": "/api/drama-proxy?action=comments",
+    "imageProxyEndpoint": "/api/drama-proxy?action=image",
+    "freeOnly": true
+  },
   "nunodrama": {
     "baseUrl": "https://nunodrama.my.id",
     "corsBridgeUrl": "https://r.jina.ai/https://nunodrama.my.id",
@@ -67,16 +73,16 @@
   },
   "mirrors": [
     {
-      "id": "anichin-primary",
-      "label": "Anichin Primary API",
-      "baseUrl": "https://api.anichin.bio",
+      "id": "anichin-miniapp",
+      "label": "Anichin MiniApp Live API",
+      "baseUrl": "https://miniapp.anichin.bio/api",
       "priority": 1,
       "kind": "anichin-unified"
     },
     {
-      "id": "anichin-miniapp",
-      "label": "Anichin MiniApp Mirror",
-      "baseUrl": "https://miniapp.anichin.bio/api",
+      "id": "anichin-primary",
+      "label": "Anichin Primary Backup",
+      "baseUrl": "https://api.anichin.bio",
       "priority": 2,
       "kind": "anichin-unified"
     }

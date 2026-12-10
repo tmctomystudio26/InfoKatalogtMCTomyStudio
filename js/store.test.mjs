@@ -12,6 +12,7 @@ import {
   SANSEKAI_SUPPORTED_PLATFORMS,
   buildDailymotionEmbedUrl,
   buildDailymotionWatchUrl,
+  buildDramaImageProxyUrl,
   buildEpisodeList,
   buildEpisodeRanges,
   buildEpisodeSubtitleCues,
@@ -33,6 +34,7 @@ import {
   getActiveSubtitleCue,
   getNextPrevEpisode,
   getSansekaiCooldownRemainingSec,
+  isPaidOrLockedDrama,
   isSansekaiCooldownActive,
   mergeParallelDracinFeeds,
   normalizeAnichinDramaItem,
@@ -42,6 +44,7 @@ import {
   parseSubtitleText,
   parseSubtitleTimestamp,
   pickBestPlaybackServer,
+  platformSupportsEpisodeComments,
   rankClipIdentifierCandidates,
   rankCrossPlatformDramaMatches,
   rankHealthyApiMirrors,
@@ -53,11 +56,18 @@ import {
   resolveNextMuteState,
   scoreCrossPlatformDramaMatch,
   scoreDailymotionAutoMatch,
+  scoreDracinSearchMatch,
   shouldPreserveFullscreenOnEpisodeChange,
   toggleFavoriteDramaId,
   unwrapHlsJsonPayload,
   upsertWatchHistory,
 } from './dracin-logic.js';
+import {
+  extractYoutubeCommentEntities,
+  isAllowedDramaImageUrl,
+  isLikelyFreeShopeeDrama,
+  parseYoutubeShopeeDramaItems,
+} from '../functions/api/drama-proxy.js';
 import {
   bytesToBase64Url,
   hexToBytes,
@@ -3553,19 +3563,19 @@ test('v54 self-healing mirror circuit-breaker, adaptive JSON schema extractor, f
   const now = 1_700_000_000_000;
   let health = {};
   const initialRank = rankHealthyApiMirrors(DEFAULT_DRACIN_ENDPOINT_CONFIG.mirrors, health, now);
-  assert.equal(initialRank[0].id, 'anichin-primary');
-  assert.equal(initialRank[1].id, 'anichin-miniapp');
+  assert.equal(initialRank[0].id, 'anichin-miniapp');
+  assert.equal(initialRank[1].id, 'anichin-primary');
 
-  // Primary fails -> demoted during cooldown, miniapp becomes #1
-  health = recordMirrorHealth(health, 'anichin-primary', false, now);
+  // MiniApp fails -> demoted during cooldown, primary becomes #1
+  health = recordMirrorHealth(health, 'anichin-miniapp', false, now);
   const failoverRank = rankHealthyApiMirrors(DEFAULT_DRACIN_ENDPOINT_CONFIG.mirrors, health, now + 5000);
-  assert.equal(failoverRank[0].id, 'anichin-miniapp');
-  assert.equal(failoverRank[1].id, 'anichin-primary');
+  assert.equal(failoverRank[0].id, 'anichin-primary');
+  assert.equal(failoverRank[1].id, 'anichin-miniapp');
 
-  // Primary recovers -> restored to #1 priority
-  health = recordMirrorHealth(health, 'anichin-primary', true, now + 30_000);
+  // MiniApp recovers -> restored to #1 priority
+  health = recordMirrorHealth(health, 'anichin-miniapp', true, now + 30_000);
   const recoveredRank = rankHealthyApiMirrors(DEFAULT_DRACIN_ENDPOINT_CONFIG.mirrors, health, now + 30_000);
-  assert.equal(recoveredRank[0].id, 'anichin-primary');
+  assert.equal(recoveredRank[0].id, 'anichin-miniapp');
 
   // 2. Adaptive JSON schema extractor handles standard, renamed keys, deeply nested URLs, and VIP lock
   const vipLocked = extractAdaptiveEpisodePayload({
@@ -4675,6 +4685,145 @@ test('utilities.musicHero.autoPlayOnInteraction normalizes cleanly, survives com
   assert.ok(adminJs.includes('setSiteMusicAutoPlayPolicy'));
   assert.ok(appJs.includes('syncSiteMusicAutoPlayPolicy'));
   assert.ok(toolsJs.includes('syncSiteMusicAutoPlayPolicy'));
+});
+
+test('v126 Drama Pendek upgrades: Shopee Drama 100% free feed, paid/VIP filtering, multi-word search, image proxy SSRF safety, and comment platform gating', () => {
+  // 1. Shopee Drama feed filter strictly keeps free dramas and drops paid/coins/teaser items
+  assert.equal(isLikelyFreeShopeeDrama('Shopee Drama Gratis Full Episode: Istri CEO Rahasia'), true);
+  assert.equal(isLikelyFreeShopeeDrama('Nonton Berbayar Unlock Coins VIP Only'), false);
+  assert.equal(isLikelyFreeShopeeDrama('Cara Nonton Shopee Drama di Aplikasi'), false);
+
+  const mockYtSearch = {
+    contents: {
+      twoColumnSearchResultsRenderer: {
+        primaryContents: {
+          sectionListRenderer: {
+            contents: [
+              {
+                itemSectionRenderer: {
+                  contents: [
+                    {
+                      videoRenderer: {
+                        videoId: '0Ni5fxkVZkE',
+                        title: { runs: [{ text: 'Cinta Rahasia Bos Shopee Drama Full Gratis' }] },
+                        ownerText: { runs: [{ text: 'Shopee Drama ID' }] },
+                        thumbnail: { thumbnails: [{ url: 'https://i.ytimg.com/vi/0Ni5fxkVZkE/hqdefault.jpg' }] },
+                      },
+                    },
+                    {
+                      videoRenderer: {
+                        videoId: 'bad12345678',
+                        title: { runs: [{ text: 'Berbayar Unlock Coins Episode 10' }] },
+                        ownerText: { runs: [{ text: 'Paid Channel' }] },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+  const parsedShopee = parseYoutubeShopeeDramaItems(mockYtSearch);
+  assert.equal(parsedShopee.length, 1);
+  assert.equal(parsedShopee[0].youtubeId, '0Ni5fxkVZkE');
+  assert.equal(parsedShopee[0].platformId, 'shopee');
+  assert.equal(parsedShopee[0].commentsSupported, true);
+
+  // 2. YouTube entity comment extractor parses real viewer comments cleanly
+  const comments = extractYoutubeCommentEntities({
+    frameworkUpdates: {
+      entityBatchUpdate: {
+        mutations: [
+          {
+            payload: {
+              commentEntityPayload: {
+                properties: {
+                  commentId: 'c1',
+                  content: { content: 'Seru banget alurnya! Nunggu episode selanjutnya.' },
+                  publishedTime: '2 jam yang lalu',
+                },
+                author: {
+                  displayName: '@pecinta_drama',
+                  avatarThumbnailUrl: 'https://yt3.ggpht.com/avatar.jpg',
+                },
+                toolbar: { likeCountNotliked: '42' },
+              },
+            },
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0].author, '@pecinta_drama');
+  assert.equal(comments[0].likeCount, '42');
+
+  // 3. Strict SSRF-safe allowlist for drama image proxy
+  assert.equal(isAllowedDramaImageUrl('https://hwztchapter.dramaboxdb.com/cover.jpg'), true);
+  assert.equal(isAllowedDramaImageUrl('https://p16-sign-sg.tiktokcdn.com/obj/cover.webp'), true);
+  assert.equal(isAllowedDramaImageUrl('http://127.0.0.1/admin'), false);
+  assert.equal(isAllowedDramaImageUrl('https://169.254.169.254/latest/meta-data'), false);
+  assert.equal(isAllowedDramaImageUrl('https://localhost:3000/secret.png'), false);
+  assert.ok(buildDramaImageProxyUrl('https://hwztchapter.dramaboxdb.com/cover.jpg').startsWith('/api/drama-proxy?action=image&url='));
+
+  // 4. Paid/coin-locked dramas are excluded everywhere
+  assert.equal(isPaidOrLockedDrama({ title: 'Drama Gratis', isFullFree: true }), false);
+  assert.equal(isPaidOrLockedDrama({ title: 'Unlock Coin Drama', price: 25 }), true);
+  assert.equal(isPaidOrLockedDrama({ title: 'Exclusive Berbayar Only', vipOnly: true }), true);
+
+  // 5. Multi-word search scoring + ignoreGenreOnSearch
+  const sampleCatalog = [
+    {
+      id: 'melolo::101',
+      platformId: 'melolo',
+      platformName: 'Melolo',
+      genre: 'fantasy',
+      genres: ['fantasy'],
+      title: 'Reinkarnasi Sang Pesulap Agung',
+      synopsis: 'Pesulap kuat bereinkarnasi di era modern.',
+      isFullFree: true,
+    },
+    {
+      id: 'paid::202',
+      platformId: 'dramabox',
+      platformName: 'DramaBox',
+      genre: 'ceo',
+      genres: ['ceo'],
+      title: 'Reinkarnasi Pesulap Sakti Berbayar',
+      price: 50,
+    },
+    {
+      id: 'shopee::0Ni5fxkVZkE',
+      platformId: 'shopee',
+      platformName: 'Shopee Drama',
+      genre: 'shopee',
+      genres: ['shopee', 'full-free'],
+      title: 'Kisah Pesulap Hati di Jakarta',
+      youtubeId: '0Ni5fxkVZkE',
+      isFullFree: true,
+    },
+  ];
+  assert.ok(scoreDracinSearchMatch(sampleCatalog[0], 'Reinkarnasi pesulap sakti') > 0);
+  const searchResults = filterDracinCatalog(sampleCatalog, {
+    genreId: 'ceo',
+    query: 'Reinkarnasi pesulap sakti',
+    ignoreGenreOnSearch: true,
+  });
+  assert.equal(searchResults.length, 2);
+  assert.equal(searchResults[0].id, 'melolo::101');
+  assert.equal(searchResults.some((d) => d.id === 'paid::202'), false);
+
+  const shopeeOnly = filterDracinCatalog(sampleCatalog, { genreId: 'shopee' });
+  assert.equal(shopeeOnly.length, 1);
+  assert.equal(shopeeOnly[0].platformId, 'shopee');
+
+  // 6. Real-time episode comment gating: ON for Shopee/YouTube, OFF for native without comments
+  assert.equal(platformSupportsEpisodeComments({ platformId: 'shopee', youtubeId: '0Ni5fxkVZkE' }), true);
+  assert.equal(platformSupportsEpisodeComments({ platformId: 'dramabox', sourceId: '41000116901' }), false);
+  assert.equal(platformSupportsEpisodeComments({ platformId: 'melolo', sourceId: '74912345' }), false);
 });
 
 

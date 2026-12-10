@@ -15,6 +15,8 @@ import {
   DRACIN_GENRES,
   DRACIN_PLAYBACK_SPEEDS,
   DRACIN_SUBTITLE_LANGS,
+  buildDramaImageProxyUrl,
+  buildDracinPosterSvgDataUri,
   buildEpisodeList,
   buildEpisodeRanges,
   clampEpisodeNumber,
@@ -31,17 +33,19 @@ import {
   isIndonesianShortDrama,
   parseServerResolutionHeight,
   pickBestPlaybackServer,
+  platformSupportsEpisodeComments,
   resolveAutoSubtitleLang,
   resolveCleanScreenState,
   resolveNextMuteState,
   shouldPreserveFullscreenOnEpisodeChange,
   toggleFavoriteDramaId,
   upsertWatchHistory,
-} from './dracin-logic.js?v=113';
+} from './dracin-logic.js?v=126';
 import {
   clearDracinFeedCaches,
   fetchAiDramaInsights,
   fetchDramaDetail,
+  fetchEpisodeComments,
   fetchUnifiedDracinCatalog,
   findCrossPlatformDramaMatches,
   getEpisodeSubtitles,
@@ -50,17 +54,17 @@ import {
   prefetchEpisodePlayback,
   resolveEpisodePlayback,
   resolveSansekaiEpisodePlayback,
-} from './dracin.js?v=113';
+} from './dracin.js?v=126';
 import {
   attachClearKeyEme,
   fetchAndDecryptCencMp4,
-} from './dracin-cenc.js?v=113';
+} from './dracin-cenc.js?v=126';
 import {
   computeProgressiveRenderLimit,
   detectLowEndDevice,
   shouldEnableDualVideoPreload,
   shouldUseNativeDomFullscreen,
-} from './perf-guard.js?v=113';
+} from './perf-guard.js?v=126';
 
 const HISTORY_STORAGE_KEY = 'manifestudio_dracin_history_v1';
 const FAVORITES_STORAGE_KEY = 'manifestudio_dracin_favorites_v1';
@@ -75,7 +79,7 @@ function ensureHlsLibrary() {
   if (hlsScriptPromise) return hlsScriptPromise;
   hlsScriptPromise = new Promise((resolve, reject) => {
     const script = document.createElement('script');
-    script.src = './js/vendor/hls.min.js?v=113';
+    script.src = './js/vendor/hls.min.js?v=126';
     script.async = true;
     script.onload = () => resolve(window.Hls || null);
     script.onerror = () => {
@@ -191,6 +195,13 @@ export function createDracinController({ onToast = () => {} } = {}) {
     crossMatchesResult: null,
     crossMatchesError: '',
 
+    // Real-Time Platform Episode Comments (hidden completely when platform doesn't support comments)
+    commentsLoading: false,
+    commentsSupported: false,
+    commentsSourceLabel: '',
+    commentsList: [],
+    commentsError: '',
+
     // Clip / Screenshot AI Identifier state
     clipFile: null,
     clipFileName: '',
@@ -208,6 +219,7 @@ export function createDracinController({ onToast = () => {} } = {}) {
   };
 
   let hostEl = null;
+  let posterFallbackBoundEl = null;
   let swipeHintTimer = null;
   let wheelLockUntil = 0;
   let wheelAccumY = 0;
@@ -495,7 +507,50 @@ export function createDracinController({ onToast = () => {} } = {}) {
           // Ignore
         }
       }
+      const ytFrame = hostEl?.querySelector('#dracin-youtube-iframe');
+      if (ytFrame) {
+        try {
+          ytFrame.hidden = true;
+          ytFrame.removeAttribute('src');
+        } catch {
+          // Ignore
+        }
+      }
     }
+  }
+
+  function bindPosterFallbackListener(targetEl) {
+    if (!targetEl || posterFallbackBoundEl === targetEl) return;
+    posterFallbackBoundEl = targetEl;
+    targetEl.addEventListener(
+      'error',
+      (evt) => {
+        const img = evt?.target;
+        if (!img || img.tagName !== 'IMG') return;
+        const rawUrl = String(img.getAttribute('data-raw-poster') || '').trim();
+        const fallbackSvg = String(img.getAttribute('data-fallback-poster') || '').trim();
+        const step = img.dataset.imgStep || '';
+
+        if (!step && rawUrl && /^https?:\/\//i.test(rawUrl)) {
+          const proxyUrl = buildDramaImageProxyUrl(rawUrl);
+          if (proxyUrl && img.src !== proxyUrl && !img.src.includes('/api/drama-proxy?')) {
+            img.dataset.imgStep = 'proxy';
+            img.src = proxyUrl;
+            return;
+          }
+        }
+        if ((step === '' || step === 'proxy') && rawUrl && /^https?:\/\//i.test(rawUrl) && !/wsrv\.nl|weserv\.nl/i.test(rawUrl)) {
+          img.dataset.imgStep = 'wsrv';
+          img.src = `https://wsrv.nl/?url=${encodeURIComponent(rawUrl.replace(/^https?:\/\//i, ''))}&w=440&output=webp&q=82`;
+          return;
+        }
+        if (fallbackSvg && step !== 'done') {
+          img.dataset.imgStep = 'done';
+          img.src = fallbackSvg;
+        }
+      },
+      true
+    );
   }
 
   function getActiveDrama() {
@@ -960,10 +1015,11 @@ export function createDracinController({ onToast = () => {} } = {}) {
 
   function renderSwipePreviewInnerHtml(slot) {
     const safePoster = slot?.poster ? escapeHtml(slot.poster) : '';
+    const svgFb = escapeHtml(buildDracinPosterSvgDataUri({ title: slot?.title || 'Drama' }));
     return `
       ${
         safePoster
-          ? `<img class="dracin-swipe-preview-bg" src="${safePoster}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
+          ? `<img class="dracin-swipe-preview-bg" src="${safePoster}" data-raw-poster="${safePoster}" data-fallback-poster="${svgFb}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
           : ''
       }
       <div class="dracin-swipe-preview-scrim"></div>
@@ -1402,6 +1458,37 @@ export function createDracinController({ onToast = () => {} } = {}) {
     }
 
     const videoEl = hostEl.querySelector('#dracin-html5-video');
+    const ytFrame = hostEl.querySelector('#dracin-youtube-iframe');
+    const tapLayer = hostEl.querySelector('#dracin-stage-tap-layer');
+
+    if (activeServer.kind === 'youtube') {
+      if (videoEl) {
+        try {
+          videoEl.pause();
+          videoEl.removeAttribute('src');
+        } catch {
+          // Ignore
+        }
+        videoEl.hidden = true;
+      }
+      if (tapLayer) tapLayer.hidden = true;
+      if (ytFrame) {
+        ytFrame.hidden = false;
+        ytFrame.src = activeServer.url;
+      }
+      state.isPlaying = true;
+      setStatusOverlay(false);
+      syncPlayerLiveDom();
+      return;
+    }
+
+    if (ytFrame) {
+      ytFrame.hidden = true;
+      ytFrame.removeAttribute('src');
+    }
+    if (videoEl) videoEl.hidden = false;
+    if (tapLayer) tapLayer.hidden = false;
+
     if (!videoEl) return;
     videoEl.setAttribute('referrerpolicy', 'no-referrer');
 
@@ -1610,6 +1697,120 @@ export function createDracinController({ onToast = () => {} } = {}) {
     if (subMeta) subMeta.textContent = state.subtitleReason;
   }
 
+  function renderCommentsBoxInner(drama) {
+    if (!drama || !state.commentsSupported) return '';
+    const countLabel = state.commentsLoading ? 'Memuat...' : `${state.commentsList.length}`;
+    return `
+      <div class="dracin-comments-head">
+        <div>
+          <strong>💬 ${escapeHtml(state.commentsSourceLabel || 'Komentar Penonton Live')} (${countLabel})</strong>
+          <span class="dracin-toolbar-note">Komentar asli real-time dari penonton episode ini.</span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-secondary btn-xs"
+          id="dracin-refresh-comments-btn"
+          ${state.commentsLoading ? 'disabled' : ''}
+        >
+          ${state.commentsLoading ? 'Memuat...' : '🔄 Muat Ulang'}
+        </button>
+      </div>
+      ${
+        state.commentsLoading
+          ? `<div class="dracin-comments-empty">Mengambil komentar real-time penonton...</div>`
+          : state.commentsError
+          ? `<div class="dracin-comments-empty">${escapeHtml(state.commentsError)}</div>`
+          : state.commentsList.length === 0
+          ? `<div class="dracin-comments-empty">Belum ada komentar publik untuk episode ini.</div>`
+          : `
+        <div class="dracin-comments-list" data-testid="dracin-comments-list">
+          ${state.commentsList
+            .map((c) => {
+              const authorName = String(c.author || 'Penonton').trim();
+              const initial = authorName.replace(/^@/, '').charAt(0).toUpperCase() || 'P';
+              const fbSvg = escapeHtml(buildDracinPosterSvgDataUri({ title: authorName }));
+              return `
+            <article class="dracin-comment-item ${c.isPinned ? 'is-pinned' : ''}">
+              ${
+                c.avatar
+                  ? `<img src="${escapeHtml(c.avatar)}" data-raw-poster="${escapeHtml(c.avatar)}" data-fallback-poster="${fbSvg}" alt="" class="dracin-comment-avatar" loading="lazy" referrerpolicy="no-referrer" />`
+                  : `<div class="dracin-comment-avatar is-initial" aria-hidden="true">${escapeHtml(initial)}</div>`
+              }
+              <div class="dracin-comment-body">
+                <div class="dracin-comment-meta">
+                  <strong>${escapeHtml(authorName)}</strong>
+                  ${c.publishedText ? `<span>${escapeHtml(c.publishedText)}</span>` : ''}
+                  ${c.likeCount ? `<span class="dracin-comment-likes">♥ ${escapeHtml(c.likeCount)}</span>` : ''}
+                  ${c.isPinned ? `<span class="dracin-comment-pin">Disematkan</span>` : ''}
+                </div>
+                <p class="dracin-comment-text">${escapeHtml(c.text || '')}</p>
+              </div>
+            </article>
+          `;
+            })
+            .join('')}
+        </div>
+      `
+      }
+    `;
+  }
+
+  function bindCommentsEvents(container, drama) {
+    if (!container || !drama) return;
+    container.querySelector('#dracin-refresh-comments-btn')?.addEventListener('click', () => {
+      loadCommentsForActiveEpisode(drama, state.currentEpisode, { forceRefresh: true });
+    });
+  }
+
+  async function loadCommentsForActiveEpisode(drama, ep, { forceRefresh = false } = {}) {
+    const supported = platformSupportsEpisodeComments(drama);
+    state.commentsSupported = supported;
+    if (!supported) {
+      state.commentsLoading = false;
+      state.commentsList = [];
+      state.commentsSourceLabel = '';
+      state.commentsError = '';
+      const existing = hostEl?.querySelector('#dracin-comments-box');
+      if (existing) existing.remove();
+      return;
+    }
+
+    const reqDramaId = drama.id;
+    const reqEp = ep;
+    state.commentsLoading = true;
+    state.commentsError = '';
+    const box = hostEl?.querySelector('#dracin-comments-box');
+    if (box) {
+      box.innerHTML = renderCommentsBoxInner(drama);
+    }
+
+    try {
+      const res = await fetchEpisodeComments(drama, ep, { forceRefresh });
+      if (state.view !== 'player' || state.activeDramaId !== reqDramaId || state.currentEpisode !== reqEp) {
+        return;
+      }
+      state.commentsSupported = Boolean(res?.supported);
+      state.commentsList = Array.isArray(res?.comments) ? res.comments : [];
+      state.commentsSourceLabel = res?.sourceLabel || '';
+      state.commentsError = res?.error || '';
+    } catch {
+      if (state.activeDramaId === reqDramaId && state.currentEpisode === reqEp) {
+        state.commentsError = 'Gagal memuat komentar saat ini.';
+      }
+    } finally {
+      if (state.activeDramaId === reqDramaId && state.currentEpisode === reqEp) {
+        state.commentsLoading = false;
+        const targetBox = hostEl?.querySelector('#dracin-comments-box');
+        if (!state.commentsSupported) {
+          if (targetBox) targetBox.remove();
+        } else if (targetBox) {
+          targetBox.innerHTML = renderCommentsBoxInner(drama);
+          bindCommentsEvents(targetBox, drama);
+        }
+      }
+    }
+  }
+
   async function selectEpisode(epNumber, { announce = '', forceRefresh = false, forceRerender = false } = {}) {
     const drama = getActiveDrama();
     if (!drama) return;
@@ -1678,6 +1879,9 @@ export function createDracinController({ onToast = () => {} } = {}) {
       state.apiSubtitles = slot.streamRes.subtitles || [];
       state.subtitleCues = [];
       state.subtitleIsReal = false;
+      state.commentsSupported = platformSupportsEpisodeComments(drama);
+      state.commentsList = [];
+      state.commentsError = '';
       state.triedServerIds = new Set();
       state.streamLocked = false;
       state.resolvingStream = false;
@@ -1698,6 +1902,7 @@ export function createDracinController({ onToast = () => {} } = {}) {
       }
       attemptPlayVideo(standbyVidNow);
       loadSubtitlesForActiveEpisode(drama, safeEp, null, state.apiSubtitles);
+      loadCommentsForActiveEpisode(drama, safeEp);
       triggerNextPreloadOnce();
       return;
     }
@@ -1719,6 +1924,9 @@ export function createDracinController({ onToast = () => {} } = {}) {
     state.apiSubtitles = [];
     state.subtitleCues = [];
     state.subtitleIsReal = false;
+    state.commentsSupported = platformSupportsEpisodeComments(drama);
+    state.commentsList = [];
+    state.commentsError = '';
     state.triedServerIds = new Set();
 
     destroyActiveMediaEngine();
@@ -1788,6 +1996,7 @@ export function createDracinController({ onToast = () => {} } = {}) {
     }
 
     loadSubtitlesForActiveEpisode(getActiveDrama(), safeEp, null, state.apiSubtitles);
+    loadCommentsForActiveEpisode(getActiveDrama(), safeEp, { forceRefresh });
     attachMediaToActiveStage();
   }
 
@@ -2404,11 +2613,12 @@ export function createDracinController({ onToast = () => {} } = {}) {
               <article class="dracin-cross-item">
                 <img
                   src="${escapeHtml(m.drama.poster || m.drama.fallbackPoster)}"
+                  data-raw-poster="${escapeHtml(m.drama.rawPoster || m.drama.poster || '')}"
+                  data-fallback-poster="${escapeHtml(m.drama.fallbackPoster)}"
                   alt="${escapeHtml(m.drama.title)}"
                   class="dracin-cross-poster"
                   loading="lazy"
                   referrerpolicy="no-referrer"
-                  onerror="this.onerror=null;this.src='${escapeHtml(m.drama.fallbackPoster)}'"
                 />
                 <div class="dracin-cross-info">
                   <div class="dracin-cross-title-row">
@@ -2515,9 +2725,12 @@ export function createDracinController({ onToast = () => {} } = {}) {
     const isFav = state.favorites.includes(drama.id);
     const hist = state.history.find((h) => h.dramaId === drama.id);
     const vipUnlocked = Boolean(drama.isVipUnlocked || isFullFreeDrama(drama));
+    const isShopee = drama.platformId === 'shopee';
     const isFyp = Boolean(drama.isTiktokFyp || drama.platformId === 'pinedrama');
-    const isIndo = isIndonesianShortDrama(drama);
-    const topBadgeText = isIndo
+    const isIndo = isIndonesianShortDrama(drama) && !isShopee;
+    const topBadgeText = isShopee
+      ? '🧡 Shopee · 100% Gratis'
+      : isIndo
       ? '🇮🇩 Indo · Gratis'
       : isFyp
       ? '🔥 FYP TikTok Full'
@@ -2527,21 +2740,23 @@ export function createDracinController({ onToast = () => {} } = {}) {
       ? `🔓 VIP Terbuka · ${drama.platformName}`
       : `${drama.platformName} · Gratis`;
     const epBadge = `${drama.totalEpisodes || 65} Ep · Full Gratis`;
+    const badgeCls = isShopee ? 'is-shopee' : isIndo ? 'is-indo' : vipUnlocked ? 'is-full-free' : '';
 
     return `
       <article class="dracin-card" data-dracin-card="${escapeHtml(drama.id)}">
         <button type="button" class="dracin-card-poster-btn" data-dracin-open="${escapeHtml(drama.id)}" aria-label="Tonton ${escapeHtml(drama.title)}">
           <img
             src="${escapeHtml(drama.poster || drama.fallbackPoster)}"
+            data-raw-poster="${escapeHtml(drama.rawPoster || drama.poster || '')}"
+            data-fallback-poster="${escapeHtml(drama.fallbackPoster)}"
             alt="Poster ${escapeHtml(drama.title)}"
             class="dracin-card-poster"
             loading="lazy"
             decoding="async"
             referrerpolicy="no-referrer"
-            onerror="this.onerror=null;this.src='${escapeHtml(drama.fallbackPoster)}'"
           />
           <div class="dracin-card-scrim" aria-hidden="true"></div>
-          <span class="dracin-card-platform ${isIndo ? 'is-indo' : vipUnlocked ? 'is-full-free' : ''}">${escapeHtml(topBadgeText)}</span>
+          <span class="dracin-card-platform ${badgeCls}">${escapeHtml(topBadgeText)}</span>
           <span class="dracin-card-epcount">${escapeHtml(epBadge)}</span>
           ${hist ? `<span class="dracin-card-resume">Lanjut Ep ${hist.episode}</span>` : ''}
         </button>
@@ -2599,9 +2814,11 @@ export function createDracinController({ onToast = () => {} } = {}) {
       platformId: 'all',
       genreId: state.genreId,
       query: state.searchQuery,
+      ignoreGenreOnSearch: true,
     });
     const vipUnlockedCount = state.catalog.filter((d) => d.isVipUnlocked || isFullFreeDrama(d)).length;
     const indoCount = state.catalog.filter((d) => isIndonesianShortDrama(d)).length;
+    const shopeeCount = state.catalog.filter((d) => d.platformId === 'shopee').length;
     const fypCount = state.catalog.filter((d) => d.isTiktokFyp || d.platformId === 'pinedrama').length;
     const recentHistory = state.history.slice(0, 6);
     const platPageInfo = state.platformCatalogs.all || { page: 1, hasMore: true };
@@ -2610,9 +2827,9 @@ export function createDracinController({ onToast = () => {} } = {}) {
       <div class="dracin-discover">
         <div class="dracin-unified-header">
           <div class="dracin-unified-copy">
-            <h2 class="dracin-unified-title">Drama Pendek Terpadu (Indonesia, China & Global · 100% Gratis)</h2>
+            <h2 class="dracin-unified-title">Drama Pendek Terpadu (Shopee Drama, Indonesia, China & Global · 100% Gratis)</h2>
             <p class="dracin-unified-sub" data-testid="dracin-catalog-count">
-              ${filtered.length} drama pendek kualitas aplikasi original · ${indoCount} Drama Indonesia · ${vipUnlockedCount} Full Episode Gratis · ${fypCount} FYP TikTok${
+              ${filtered.length} drama pendek 100% gratis · ${shopeeCount} Shopee Drama · ${indoCount} Drama Indonesia · ${vipUnlockedCount} VIP Terbuka · ${fypCount} FYP TikTok${
                 state.syncingLive ? ' · Menyinkronkan update live...' : ''
               }
             </p>
@@ -2641,7 +2858,7 @@ export function createDracinController({ onToast = () => {} } = {}) {
               id="dracin-search-input"
               class="dracin-search-input"
               value="${escapeHtml(state.searchQuery)}"
-              placeholder="Cari drama pendek Indonesia, China & global (DramaBox, Melolo, PineDrama, GoodShort, FlickReels, ReelShort...)"
+              placeholder="Cari drama pendek (Shopee Drama, DramaBox, Melolo, PineDrama, GoodShort, FlickReels, ReelShort...)"
               aria-label="Cari judul drama pendek"
             />
             ${
@@ -2664,7 +2881,7 @@ export function createDracinController({ onToast = () => {} } = {}) {
               (g) => `
               <button
                 type="button"
-                class="dracin-genre-btn ${g.id === 'indonesia' || g.id === 'full-free' || g.id === 'fyp-tiktok' ? 'is-highlight' : ''} ${state.genreId === g.id ? 'is-active' : ''}"
+                class="dracin-genre-btn ${g.id === 'shopee' ? 'is-shopee' : g.id === 'indonesia' || g.id === 'full-free' || g.id === 'fyp-tiktok' ? 'is-highlight' : ''} ${state.genreId === g.id ? 'is-active' : ''}"
                 data-dracin-genre="${escapeHtml(g.id)}"
               >
                 ${escapeHtml(g.label)}
@@ -2699,16 +2916,19 @@ export function createDracinController({ onToast = () => {} } = {}) {
               <div class="dracin-continue-list">
                 ${recentHistory
                   .map(
-                    (h) => `
+                    (h) => {
+                      const histFallback = escapeHtml(buildDracinPosterSvgDataUri({ title: h.title }));
+                      return `
                   <button type="button" class="dracin-continue-row" data-dracin-resume="${escapeHtml(h.dramaId)}" data-dracin-resume-ep="${h.episode}">
-                    <img src="${escapeHtml(h.poster)}" alt="" class="dracin-continue-thumb" referrerpolicy="no-referrer" />
+                    <img src="${escapeHtml(h.poster || histFallback)}" data-raw-poster="${escapeHtml(h.poster || '')}" data-fallback-poster="${histFallback}" alt="" class="dracin-continue-thumb" referrerpolicy="no-referrer" />
                     <div class="dracin-continue-copy">
                       <strong>${escapeHtml(h.title)}</strong>
                       <span>${escapeHtml(h.platformName)} · Ep ${h.episode} dari ${h.totalEpisodes}</span>
                     </div>
                     <span class="dracin-continue-action">Lanjut →</span>
                   </button>
-                `
+                `;
+                    }
                   )
                   .join('')}
               </div>
@@ -2905,6 +3125,7 @@ export function createDracinController({ onToast = () => {} } = {}) {
       isMobile: typeof navigator !== 'undefined' && /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || ''),
     });
 
+    const isYoutubeMode = activeServer?.kind === 'youtube';
     const mediaSurfaceHtml = `
       <video
         id="dracin-html5-video"
@@ -2915,7 +3136,17 @@ export function createDracinController({ onToast = () => {} } = {}) {
         webkit-playsinline
         preload="auto"
         data-testid="dracin-html5-video"
+        ${isYoutubeMode ? 'hidden' : ''}
       ></video>
+      <iframe
+        id="dracin-youtube-iframe"
+        class="dracin-youtube-frame"
+        title="${escapeHtml(drama.title)}"
+        allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+        allowfullscreen
+        referrerpolicy="strict-origin-when-cross-origin"
+        ${isYoutubeMode && activeServer?.url ? `src="${escapeHtml(activeServer.url)}"` : 'hidden'}
+      ></iframe>
       ${
         allowDualPreloadEl
           ? `<video
@@ -2930,7 +3161,7 @@ export function createDracinController({ onToast = () => {} } = {}) {
       ></video>`
           : ''
       }
-      <div id="dracin-stage-tap-layer" class="dracin-stage-tap-layer" aria-hidden="true"></div>
+      <div id="dracin-stage-tap-layer" class="dracin-stage-tap-layer" aria-hidden="true" ${isYoutubeMode ? 'hidden' : ''}></div>
     `;
 
     const swipeSlots = getAdjacentSwipeInfo(drama);
@@ -3195,6 +3426,13 @@ export function createDracinController({ onToast = () => {} } = {}) {
           <div id="dracin-cross-platform-box" class="dracin-cross-box">
             ${renderCrossPlatformMatchesInner(drama)}
           </div>
+          ${
+            state.commentsSupported
+              ? `<div id="dracin-comments-box" class="dracin-comments-card" data-testid="dracin-comments-box">
+            ${renderCommentsBoxInner(drama)}
+          </div>`
+              : ''
+          }
         </div>
 
         <!-- Right Column: Episode Picker + Drama Info + AI Insights -->
@@ -3317,10 +3555,11 @@ export function createDracinController({ onToast = () => {} } = {}) {
                 <article class="dracin-match-row">
                   <img
                     src="${escapeHtml(m.drama.poster || m.drama.fallbackPoster)}"
+                    data-raw-poster="${escapeHtml(m.drama.rawPoster || m.drama.poster || '')}"
+                    data-fallback-poster="${escapeHtml(m.drama.fallbackPoster)}"
                     alt="${escapeHtml(m.drama.title)}"
                     class="dracin-match-poster"
                     referrerpolicy="no-referrer"
-                    onerror="this.onerror=null;this.src='${escapeHtml(m.drama.fallbackPoster)}'"
                   />
                   <div class="dracin-match-info">
                     <div class="dracin-match-head">
@@ -3384,9 +3623,11 @@ export function createDracinController({ onToast = () => {} } = {}) {
           <div class="dracin-history-list" data-testid="dracin-history-list">
             ${state.history
               .map(
-                (h) => `
+                (h) => {
+                  const histFallback = escapeHtml(buildDracinPosterSvgDataUri({ title: h.title }));
+                  return `
               <article class="dracin-history-item">
-                <img src="${escapeHtml(h.poster)}" alt="" class="dracin-history-poster" referrerpolicy="no-referrer" />
+                <img src="${escapeHtml(h.poster || histFallback)}" data-raw-poster="${escapeHtml(h.poster || '')}" data-fallback-poster="${histFallback}" alt="" class="dracin-history-poster" referrerpolicy="no-referrer" />
                 <div class="dracin-history-copy">
                   <strong>${escapeHtml(h.title)}</strong>
                   <span>${escapeHtml(h.platformName)} · Terakhir di Episode ${h.episode} dari ${h.totalEpisodes}</span>
@@ -3395,7 +3636,8 @@ export function createDracinController({ onToast = () => {} } = {}) {
                   Lanjut Ep ${h.episode}
                 </button>
               </article>
-            `
+            `;
+                }
               )
               .join('')}
           </div>
@@ -3801,7 +4043,14 @@ export function createDracinController({ onToast = () => {} } = {}) {
       e.preventDefault();
       const input = hostEl.querySelector('#dracin-search-input');
       state.searchQuery = String(input?.value || '').trim();
-      refreshLiveCatalog({ query: state.searchQuery, platformId: 'all', page: 1 });
+      state.discoverLimit = 0;
+      const targetPlat = state.genreId === 'shopee' ? 'shopee' : 'all';
+      refreshLiveCatalog({
+        query: state.searchQuery,
+        platformId: targetPlat,
+        page: 1,
+        forceRefresh: Boolean(state.searchQuery),
+      });
     });
 
     hostEl.querySelector('#dracin-search-input')?.addEventListener('input', (e) => {
@@ -3818,9 +4067,10 @@ export function createDracinController({ onToast = () => {} } = {}) {
 
     hostEl.querySelector('#dracin-refresh-live-btn')?.addEventListener('click', () => {
       clearDracinFeedCaches();
+      const targetPlat = state.genreId === 'shopee' ? 'shopee' : 'all';
       refreshLiveCatalog({
         query: state.searchQuery,
-        platformId: 'all',
+        platformId: targetPlat,
         page: 1,
         forceRefresh: true,
       });
@@ -3840,14 +4090,27 @@ export function createDracinController({ onToast = () => {} } = {}) {
 
     hostEl.querySelectorAll('[data-dracin-genre]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.genreId = btn.getAttribute('data-dracin-genre') || 'all';
+        const picked = btn.getAttribute('data-dracin-genre') || 'all';
+        state.genreId = picked;
         state.discoverLimit = 0;
         render();
+        if (picked === 'shopee') {
+          const shopeeCountNow = state.catalog.filter((d) => d.platformId === 'shopee').length;
+          if (shopeeCountNow < 4) {
+            refreshLiveCatalog({ platformId: 'shopee', page: 1, forceRefresh: true, silent: true });
+          }
+        }
       });
     });
 
     hostEl.querySelector('#dracin-retry-feed')?.addEventListener('click', () => {
-      refreshLiveCatalog({ query: state.searchQuery, platformId: 'all', page: 1 });
+      const targetPlat = state.genreId === 'shopee' ? 'shopee' : 'all';
+      refreshLiveCatalog({
+        query: state.searchQuery,
+        platformId: targetPlat,
+        page: 1,
+        forceRefresh: true,
+      });
     });
 
     hostEl.querySelector('#dracin-reset-filters')?.addEventListener('click', () => {
@@ -4071,6 +4334,7 @@ export function createDracinController({ onToast = () => {} } = {}) {
     bindEpisodePickerEvents(hostEl.querySelector('#dracin-side-ep-wrap'));
     bindAiInsightEvents(hostEl.querySelector('#dracin-ai-card-box'), getActiveDrama());
     bindCrossPlatformEvents(hostEl.querySelector('#dracin-cross-platform-box'), getActiveDrama());
+    bindCommentsEvents(hostEl.querySelector('#dracin-comments-box'), getActiveDrama());
 
     const stageEl = hostEl.querySelector('#dracin-player-stage');
     const swipeTrackEl = hostEl.querySelector('#dracin-swipe-track');
@@ -4358,6 +4622,7 @@ export function createDracinController({ onToast = () => {} } = {}) {
   return {
     mount(targetEl) {
       hostEl = targetEl;
+      bindPosterFallbackListener(hostEl);
       bindGlobalListeners();
       // Instant 0ms render with 92+ verified native items!
       render();

@@ -20,6 +20,7 @@ import {
   SANSEKAI_SUPPORTED_PLATFORMS,
   buildDailymotionEmbedUrl,
   buildDailymotionWatchUrl,
+  buildDramaImageProxyUrl,
   extractAdaptiveEpisodePayload,
   extractNunoSectionItems,
   extractNunoWatchPayload,
@@ -33,6 +34,7 @@ import {
   inferGenreFromText,
   inferPlatformFromText,
   isLikelyChineseDramaTitle,
+  isPaidOrLockedDrama,
   mergeParallelDracinFeeds,
   normalizeAnichinDramaItem,
   normalizeDramaMatchText,
@@ -41,6 +43,7 @@ import {
   parseAiDramaIdentification,
   parseSubtitleText,
   pickBestPlaybackServer,
+  platformSupportsEpisodeComments,
   rankClipIdentifierCandidates,
   rankCrossPlatformDramaMatches,
   rankHealthyApiMirrors,
@@ -48,9 +51,10 @@ import {
   resolveAnichinMediaUrl,
   resolveNunoPlatformId,
   scoreCrossPlatformDramaMatch,
+  scoreDracinSearchMatch,
   unwrapHlsJsonPayload,
   unwrapNunoSubtitleUrl,
-} from './dracin-logic.js?v=113';
+} from './dracin-logic.js?v=126';
 
 const API_TIMEOUT_MS = 8500;
 const EPISODE_TIMEOUT_MS = 9000;
@@ -215,6 +219,8 @@ const episodeCache = new Map();
 const inFlightEpisodeMap = new Map();
 const subtitleTextCache = new Map();
 const translationCache = new Map();
+const commentsCache = new Map();
+let homeRefreshWave = 0;
 
 const nunoWatchCache = new Map();
 const nunoMatchCache = new Map();
@@ -520,6 +526,122 @@ function extractItemsArray(json) {
 }
 
 /**
+ * Fetches 100% Free Shopee Drama Indonesia short-drama items via `/api/drama-proxy?action=shopee-feed`.
+ */
+export async function fetchShopeeDramaFeed({ page = 1, query = '', forceRefresh = false } = {}) {
+  const safePage = Math.max(1, Math.round(Number(page) || 1));
+  const cleanQ = String(query || '').trim();
+  const cacheKey = `shopee::p${safePage}::q:${cleanQ.toLowerCase()}`;
+
+  if (!forceRefresh) {
+    if (feedCache.has(cacheKey)) {
+      const cached = feedCache.get(cacheKey);
+      if (Date.now() - cached.ts < 8 * 60_000) return cached.payload;
+    }
+    const sessCached = readSessionCache(cacheKey);
+    if (sessCached && Array.isArray(sessCached.items) && sessCached.items.length > 0) {
+      feedCache.set(cacheKey, { ts: Date.now(), payload: sessCached });
+      return sessCached;
+    }
+  }
+
+  let items = [];
+  let hasMore = false;
+  try {
+    const bust = forceRefresh ? `&_t=${Date.now()}` : '';
+    const url = `/api/drama-proxy?action=shopee-feed&page=${safePage}&q=${encodeURIComponent(cleanQ)}${bust}`;
+    const json = await fetchJsonWithTimeout(url, {}, API_TIMEOUT_MS);
+    const rawList = Array.isArray(json?.items) ? json.items : [];
+    const nowTs = Date.now();
+    items = rawList
+      .filter((it) => it && !isPaidOrLockedDrama(it))
+      .map((it) =>
+        normalizeDracinItem(
+          {
+            ...it,
+            platformId: 'shopee',
+            platformName: 'Shopee Drama',
+            genre: 'shopee',
+            genres: ['shopee', 'full-free', 'indonesia', 'trending'],
+            isFullFree: true,
+            isLiveFresh: true,
+            liveSection: cleanQ ? 'search' : 'latest',
+            fetchedAt: nowTs,
+            commentsSupported: true,
+          },
+          'shopee'
+        )
+      )
+      .filter((it) => it && !isPaidOrLockedDrama(it));
+    hasMore = Boolean(json?.hasMore);
+  } catch {
+    // Handled gracefully by caller
+  }
+
+  const payload = {
+    sourceId: `shopee-p${safePage}`,
+    platformId: 'shopee',
+    label: 'Shopee Drama (100% Gratis)',
+    fallbackPlatformId: 'shopee',
+    items,
+    hasMore,
+  };
+
+  if (items.length > 0) {
+    feedCache.set(cacheKey, { ts: Date.now(), payload });
+    writeSessionCache(cacheKey, payload);
+  }
+  return payload;
+}
+
+/**
+ * Fetches REAL-TIME episode comments for platforms with native comment APIs
+ * (Shopee Drama / YouTube & Dailymotion). Returns `{ supported: false, comments: [] }`
+ * for platforms without public comments — zero fake/mock comments ever generated.
+ */
+export async function fetchEpisodeComments(drama, episodeNumber = 1, { forceRefresh = false } = {}) {
+  if (!platformSupportsEpisodeComments(drama)) {
+    return { supported: false, comments: [], sourceLabel: '' };
+  }
+  const ep = Math.max(1, Math.round(Number(episodeNumber) || 1));
+  const isYt = Boolean(drama?.youtubeId) || drama?.platformId === 'shopee';
+  const source = isYt ? 'shopee' : 'dailymotion';
+  const mediaId = isYt
+    ? String(drama.youtubeId || drama.sourceId || '').trim()
+    : String(drama.dailymotionId || drama.sourceId || '').trim();
+  if (!mediaId) {
+    return { supported: false, comments: [], sourceLabel: '' };
+  }
+
+  const cacheKey = `${source}::${mediaId}::ep${ep}`;
+  if (!forceRefresh && commentsCache.has(cacheKey)) {
+    const cached = commentsCache.get(cacheKey);
+    if (Date.now() - cached.ts < 2 * 60_000) return cached.data;
+  }
+
+  try {
+    const url = `/api/drama-proxy?action=comments&source=${encodeURIComponent(source)}&id=${encodeURIComponent(mediaId)}&limit=25${forceRefresh ? `&_t=${Date.now()}` : ''}`;
+    const json = await fetchJsonWithTimeout(url, {}, API_TIMEOUT_MS);
+    const out = {
+      supported: Boolean(json?.supported),
+      comments: Array.isArray(json?.comments) ? json.comments : [],
+      sourceLabel: String(json?.sourceLabel || (isYt ? 'Komentar Shopee / YouTube Live' : 'Komentar Platform')),
+    };
+    if (out.supported) {
+      commentsCache.set(cacheKey, { ts: Date.now(), data: out });
+    }
+    return out;
+  } catch {
+    return {
+      supported: true,
+      comments: [],
+      sourceLabel: isYt ? 'Komentar Penonton Live' : 'Komentar Platform',
+      error: 'Gagal memuat komentar saat ini.',
+    };
+  }
+}
+
+/**
  * Fetches live drama section or search results from NunoDrama (17 platforms including
  * DramaBox VIP, PineDrama TikTok FYP, Melolo, NetShort, NunoMix Dub Indo, ReelShort,
  * ShortMax, GoodShort, FlickReels, FreeReels, DramaWave, FlexTV, KalosTV, MoboReels,
@@ -610,30 +732,37 @@ export async function fetchNunoPlatformSection(
 /**
  * Fetches real-time catalog items directly from a live platform via self-healing multi-mirror API.
  */
-export async function fetchAnichinPlatformFeed(platformId, { page = 1, query = '' } = {}) {
+export async function fetchAnichinPlatformFeed(
+  platformId,
+  { page = 1, query = '', forceRefresh = false, waveOffset = 0 } = {}
+) {
   const src = String(platformId || '').toLowerCase();
   if (!ANICHIN_UNIFIED_SOURCES.has(src)) {
     return { sourceId: `live-${src}`, platformId: src, items: [], hasMore: false };
   }
 
   const cleanQ = String(query || '').trim();
-  const cacheKey = `${src}::p${page}::q:${cleanQ.toLowerCase()}`;
-  if (feedCache.has(cacheKey)) {
-    const cached = feedCache.get(cacheKey);
-    if (Date.now() - cached.ts < 8 * 60_000) return cached.payload;
-  }
-  const sessCached = readSessionCache(cacheKey);
-  if (sessCached && Array.isArray(sessCached.items) && sessCached.items.length > 0) {
-    feedCache.set(cacheKey, { ts: Date.now(), payload: sessCached });
-    return sessCached;
+  const safePage = Math.max(1, Math.round(Number(page) || 1));
+  const cacheKey = `${src}::p${safePage}::w${waveOffset % 4}::q:${cleanQ.toLowerCase()}`;
+  if (!forceRefresh) {
+    if (feedCache.has(cacheKey)) {
+      const cached = feedCache.get(cacheKey);
+      if (Date.now() - cached.ts < 8 * 60_000) return cached.payload;
+    }
+    const sessCached = readSessionCache(cacheKey);
+    if (sessCached && Array.isArray(sessCached.items) && sessCached.items.length > 0) {
+      feedCache.set(cacheKey, { ts: Date.now(), payload: sessCached });
+      return sessCached;
+    }
   }
 
   const cfg = await loadEndpointConfig();
+  const altEps = PLATFORM_ALT_ENDPOINTS[src] || ['foryou', 'latest', 'trending', 'hotrank'];
+  const rot = altEps.length > 0 ? Math.abs(Number(waveOffset) || 0) % altEps.length : 0;
+  const rotatedEps = rot > 0 ? [...altEps.slice(rot), ...altEps.slice(0, rot)] : altEps;
   const routeTemplates = cleanQ
     ? cfg.routeTemplates?.search || DEFAULT_DRACIN_ENDPOINT_CONFIG.routeTemplates.search
-    : (PLATFORM_ALT_ENDPOINTS[src] || ['foryou', 'trending']).map(
-        (ep) => `/{platform}/${ep}?page={page}&lang=in`
-      );
+    : rotatedEps.map((ep) => `/{platform}/${ep}?page={page}&lang=in`);
 
   let rawItems = [];
   let hasMore = false;
@@ -641,7 +770,7 @@ export async function fetchAnichinPlatformFeed(platformId, { page = 1, query = '
   try {
     const { json } = await fetchFromAdaptiveMirrors(
       routeTemplates,
-      { platform: src, page, query: cleanQ },
+      { platform: src, page: safePage, query: cleanQ },
       {
         timeoutMs: API_TIMEOUT_MS,
         acceptJson: (j) => extractItemsArray(j).length > 0,
@@ -656,9 +785,49 @@ export async function fetchAnichinPlatformFeed(platformId, { page = 1, query = '
     // Handled gracefully by caller fallback
   }
 
+  // Hydrate up to 6 entries lacking title (e.g. melolo/search items return id + cover without title)
+  if (rawItems.length > 0) {
+    const needHydration = rawItems
+      .filter((it) => it && !(it.title || it.bookName || it.name) && (it.id || it.dramaId || it.bookId))
+      .slice(0, 6);
+    if (needHydration.length > 0) {
+      const detailTemplates =
+        cfg.routeTemplates?.detail || DEFAULT_DRACIN_ENDPOINT_CONFIG.routeTemplates.detail;
+      await Promise.allSettled(
+        needHydration.map(async (it) => {
+          const itemId = String(it.id || it.dramaId || it.bookId || '').trim();
+          if (!itemId) return;
+          try {
+            const { json: dJson } = await fetchFromAdaptiveMirrors(
+              detailTemplates,
+              { platform: src, id: itemId },
+              { timeoutMs: 4200 }
+            );
+            const data = dJson?.data || dJson;
+            if (data && (data.title || data.bookName || data.name)) {
+              it.title = data.title || data.bookName || data.name;
+              it.description = it.description || data.description || data.synopsis || '';
+              it.cover = it.cover || data.cover || data.posterImg || '';
+              it.episodes = it.episodes || data.episodeCount || data.totalEpisodes || '';
+            }
+          } catch {
+            // Skip hydration failure cleanly
+          }
+        })
+      );
+    }
+  }
+
+  const nowTs = Date.now();
   const normalized = rawItems
-    .filter((it) => it && (it.title || it.bookName || it.name))
-    .map((it) => normalizeAnichinDramaItem(it, src));
+    .filter((it) => it && (it.title || it.bookName || it.name) && !isPaidOrLockedDrama(it))
+    .map((it) => ({
+      ...normalizeAnichinDramaItem(it, src),
+      isLiveFresh: true,
+      liveSection: cleanQ ? 'search' : rotatedEps[0] || 'latest',
+      fetchedAt: nowTs,
+    }))
+    .filter((it) => it && !isPaidOrLockedDrama(it));
 
   const platformMeta = DRACIN_PLATFORMS.find((p) => p.id === src);
   const payload = {
@@ -865,13 +1034,57 @@ export async function fetchDailymotionFullDramas() {
   };
 }
 
+const SEARCH_SUBQUERY_FILLER = new Set([
+  'drama',
+  'pendek',
+  'sub',
+  'indo',
+  'indonesia',
+  'full',
+  'episode',
+  'eps',
+  'gratis',
+  'china',
+  'dracin',
+  'the',
+  'and',
+  'dan',
+  'yang',
+  'untuk',
+  'dari',
+  'dengan',
+]);
+
+function buildLiveSearchSubQueries(cleanQ = '') {
+  const clean = String(cleanQ || '').trim();
+  if (!clean) return [];
+  const words = clean
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff\s]+/gi, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !SEARCH_SUBQUERY_FILLER.has(w));
+  const out = [clean];
+  if (words.length >= 3) {
+    out.push(`${words[0]} ${words[1]}`);
+  }
+  const byLen = [...new Set(words)]
+    .filter((w) => w.length >= 4)
+    .sort((a, b) => b.length - a.length);
+  for (const tk of byLen.slice(0, 2)) {
+    if (!out.some((x) => x.toLowerCase() === tk)) {
+      out.push(tk);
+    }
+  }
+  return out.slice(0, 4);
+}
+
 /**
- * Master Real-Time Unified Catalog Fetcher (v78):
- * - Polite concurrency wave runner (4 parallel requests max) to eliminate r.jina.ai HTTP 429 drops.
- * - True cache-busting `forceRefresh` ("Perbarui Live") + live-first ordering so brand-new daily
- *   releases immediately appear at #1, #2, #3 ahead of static fallback entries.
- * - Real `?page=N` pagination + verified daily sections (`latest`/`new`/`hot`/`pop`/`completed`/`vip`)
- *   + unlimited Page 3+ multi-keyword discovery waves across all 17 platforms (removes ~612 item cap!).
+ * Master Real-Time Unified Catalog Fetcher (v79):
+ * - Polite concurrency wave runner + Shopee Drama 100% Free integration.
+ * - Multi-word + sub-keyword fallback search across Anichin Live API, Shopee Drama,
+ *   and NunoDrama so full-phrase Indonesian queries always find matching dramas.
+ * - True cache-busting `forceRefresh` + wave rotation ("Perbarui Live") so homepage
+ *   updates with fresh releases instead of showing static cache.
  */
 export async function fetchUnifiedDracinCatalog({
   query = '',
@@ -885,11 +1098,16 @@ export async function fetchUnifiedDracinCatalog({
 
   if (forceRefresh) {
     clearDracinFeedCaches();
+    if (!cleanQ) {
+      homeRefreshWave += 1;
+    }
   }
 
   if (safePlatform === 'sansekai') {
     return fetchSansekaiCatalog({ page: safePage, query: cleanQ });
   }
+
+  const wave = homeRefreshWave;
 
   const withJobCap = (promise, ms = 7200) =>
     Promise.race([
@@ -899,31 +1117,110 @@ export async function fetchUnifiedDracinCatalog({
 
   const taskFactories = [];
 
-  if (safePlatform === 'all') {
+  if (safePlatform === 'shopee') {
+    taskFactories.push(() =>
+      withJobCap(
+        fetchShopeeDramaFeed({
+          page: cleanQ ? safePage : safePage + wave,
+          query: cleanQ,
+          forceRefresh,
+        }),
+        6500
+      )
+    );
+  } else if (safePlatform === 'all') {
     if (cleanQ) {
-      for (const pid of NUNO_SEARCH_PRIORITY_PLATFORMS.slice(0, 12)) {
+      const subQueries = buildLiveSearchSubQueries(cleanQ);
+      // 1) Shopee Drama free search (fast first-party proxy)
+      taskFactories.push(() =>
+        withJobCap(fetchShopeeDramaFeed({ page: 1, query: cleanQ, forceRefresh }), 5500)
+      );
+      // 2) Anichin direct multi-platform live search (fast JSON mirrors)
+      const anichinSearchEngines = [
+        'dramabox',
+        'pinedrama',
+        'melolo',
+        'netshort',
+        'reelshort',
+        'shortmax',
+        'goodshort',
+        'flickreels',
+        'freereels',
+        'dramawave',
+        'dramabite',
+        'playlet',
+        'stardusttv',
+        'starshort',
+        'dramaboxv2',
+      ];
+      for (const pid of anichinSearchEngines) {
+        taskFactories.push(() =>
+          withJobCap(
+            fetchAnichinPlatformFeed(pid, { page: safePage, query: cleanQ, forceRefresh }),
+            5500
+          )
+        );
+      }
+      // 3) Sub-query expansion across top engines so multi-word queries ("Reinkarnasi pesulap sakti")
+      //    still surface matching live dramas from each token!
+      if (subQueries.length > 1) {
+        for (const subQ of subQueries.slice(1, 3)) {
+          for (const pid of ['dramabox', 'pinedrama', 'melolo', 'netshort']) {
+            taskFactories.push(() =>
+              withJobCap(
+                fetchAnichinPlatformFeed(pid, { page: 1, query: subQ, forceRefresh }),
+                5000
+              )
+            );
+          }
+          taskFactories.push(() =>
+            withJobCap(fetchShopeeDramaFeed({ page: 1, query: subQ, forceRefresh }), 4500)
+          );
+        }
+      }
+      // 4) NunoDrama priority live search
+      for (const pid of NUNO_SEARCH_PRIORITY_PLATFORMS.slice(0, 8)) {
         taskFactories.push(() =>
           withJobCap(
             fetchNunoPlatformSection(pid, 'search', {
               query: cleanQ,
-              timeoutMs: 6500,
+              timeoutMs: 6200,
               forceRefresh,
             }),
-            7000
+            6600
           )
         );
       }
-      for (const pid of ['dramabox', 'melolo', 'netshort', 'reelshort', 'shortmax']) {
-        taskFactories.push(() =>
-          withJobCap(fetchAnichinPlatformFeed(pid, { page: safePage, query: cleanQ }), 5500)
-        );
+      if (subQueries.length > 1) {
+        const keyTok = subQueries[subQueries.length - 1];
+        for (const pid of ['dramabox', 'melolo', 'pinedrama']) {
+          taskFactories.push(() =>
+            withJobCap(
+              fetchNunoPlatformSection(pid, 'search', {
+                query: keyTok,
+                timeoutMs: 5500,
+                forceRefresh,
+              }),
+              6000
+            )
+          );
+        }
       }
     } else if (safePage === 1) {
-      for (const entry of NUNO_DAILY_LATEST_SECTIONS) {
+      // Shopee Drama live feed in homepage
+      taskFactories.push(() =>
+        withJobCap(fetchShopeeDramaFeed({ page: 1 + wave, forceRefresh }), 5500)
+      );
+      const secRot = wave % NUNO_DAILY_LATEST_SECTIONS.length;
+      const orderedNuno = [
+        ...NUNO_DAILY_LATEST_SECTIONS.slice(secRot),
+        ...NUNO_DAILY_LATEST_SECTIONS.slice(0, secRot),
+      ];
+      for (const entry of orderedNuno) {
         taskFactories.push(() =>
           withJobCap(
             fetchNunoPlatformSection(entry.platform, entry.section, {
-              page: entry.page || 1,
+              page: (entry.page || 1) + (entry.page ? wave : 0),
               timeoutMs: 6800,
               forceRefresh,
             }),
@@ -931,10 +1228,27 @@ export async function fetchUnifiedDracinCatalog({
           )
         );
       }
-      for (const pid of FLAGSHIP_HOME_PLATFORMS) {
-        taskFactories.push(() => withJobCap(fetchAnichinPlatformFeed(pid, { page: 1 }), 5500));
+      const platRot = wave % FLAGSHIP_HOME_PLATFORMS.length;
+      const orderedAnichin = [
+        ...FLAGSHIP_HOME_PLATFORMS.slice(platRot),
+        ...FLAGSHIP_HOME_PLATFORMS.slice(0, platRot),
+      ];
+      for (const pid of orderedAnichin) {
+        taskFactories.push(() =>
+          withJobCap(
+            fetchAnichinPlatformFeed(pid, {
+              page: 1 + (wave % 3),
+              forceRefresh,
+              waveOffset: wave,
+            }),
+            5500
+          )
+        );
       }
     } else if (safePage === 2) {
+      taskFactories.push(() =>
+        withJobCap(fetchShopeeDramaFeed({ page: 2 + wave, forceRefresh }), 5500)
+      );
       for (const entry of NUNO_PAGE2_SECTIONS) {
         taskFactories.push(() =>
           withJobCap(
@@ -947,7 +1261,6 @@ export async function fetchUnifiedDracinCatalog({
           )
         );
       }
-      // Live Indonesian short-drama expansion wave (Melolo, GoodShort, FlickReels)
       const indoLiveSearches = [
         { platform: 'melolo', query: 'dimas' },
         { platform: 'goodshort', query: 'raka' },
@@ -966,11 +1279,18 @@ export async function fetchUnifiedDracinCatalog({
         );
       }
       for (const pid of FLAGSHIP_HOME_PLATFORMS) {
-        taskFactories.push(() => withJobCap(fetchAnichinPlatformFeed(pid, { page: 2 }), 5500));
+        taskFactories.push(() =>
+          withJobCap(
+            fetchAnichinPlatformFeed(pid, { page: 2, forceRefresh, waveOffset: wave }),
+            5500
+          )
+        );
       }
     } else {
       // Page 3+ Unlimited Live Discovery Wave:
-      // 1) True server pagination (?page=N) on flagship feeds
+      taskFactories.push(() =>
+        withJobCap(fetchShopeeDramaFeed({ page: safePage + wave, forceRefresh }), 5500)
+      );
       const paginatedPlatforms = ['dramabox', 'melolo', 'reelshort', 'shortmax', 'flextv', 'stardust'];
       for (const pid of paginatedPlatforms) {
         taskFactories.push(() =>
@@ -984,8 +1304,7 @@ export async function fetchUnifiedDracinCatalog({
           )
         );
       }
-      // 2) Rotating multi-keyword live search across 17 platforms so catalog scales to thousands
-      const waveOffset = safePage - 3;
+      const waveOffset = safePage - 3 + wave;
       const kw1 = LIVE_DISCOVERY_KEYWORDS[(waveOffset * 2) % LIVE_DISCOVERY_KEYWORDS.length];
       const kw2 = LIVE_DISCOVERY_KEYWORDS[(waveOffset * 2 + 1) % LIVE_DISCOVERY_KEYWORDS.length];
       const startPlatIdx = (waveOffset * 5) % NUNO_SEARCH_PRIORITY_PLATFORMS.length;
@@ -1014,7 +1333,9 @@ export async function fetchUnifiedDracinCatalog({
         );
       }
       for (const pid of FLAGSHIP_HOME_PLATFORMS) {
-        taskFactories.push(() => withJobCap(fetchAnichinPlatformFeed(pid, { page: safePage }), 5500));
+        taskFactories.push(() =>
+          withJobCap(fetchAnichinPlatformFeed(pid, { page: safePage, waveOffset: wave }), 5500)
+        );
       }
     }
   } else {
@@ -1050,7 +1371,15 @@ export async function fetchUnifiedDracinCatalog({
     }
     if (ANICHIN_UNIFIED_SOURCES.has(safePlatform)) {
       taskFactories.push(() =>
-        withJobCap(fetchAnichinPlatformFeed(safePlatform, { page: safePage, query: cleanQ }), 5500)
+        withJobCap(
+          fetchAnichinPlatformFeed(safePlatform, {
+            page: safePage,
+            query: cleanQ,
+            forceRefresh,
+            waveOffset: wave,
+          }),
+          5500
+        )
       );
     }
     if (SANSEKAI_SUPPORTED_PLATFORMS.has(safePlatform)) {
@@ -1060,7 +1389,7 @@ export async function fetchUnifiedDracinCatalog({
     }
   }
 
-  const settled = await runWithConcurrency(taskFactories, 4);
+  const settled = await runWithConcurrency(taskFactories, cleanQ ? 6 : 4);
   const buckets = [];
   const activeSources = [];
 
@@ -1071,13 +1400,31 @@ export async function fetchUnifiedDracinCatalog({
     }
   }
 
-  // Live-first merge so brand-new daily releases ALWAYS appear at #1, #2, #3 ahead of static fallback!
+  // On forceRefresh at page 1, drop stale warm cache and promote fresh live feeds + Shopee Drama directly!
   const baseline = cleanQ
     ? CURATED_DRACIN_CATALOG
-    : safePage > 1
-    ? []
+    : safePage > 1 || forceRefresh
+    ? forceRefresh
+      ? CURATED_DRACIN_CATALOG
+      : []
     : getWarmDracinCatalog();
-  const merged = mergeParallelDracinFeeds(buckets, baseline, { liveFirst: true });
+  let merged = mergeParallelDracinFeeds(buckets, baseline, { liveFirst: true });
+
+  if (cleanQ) {
+    // Rank relevant live matches & partial keyword hits first ahead of loosely fetched items
+    const matched = [];
+    const others = [];
+    for (const item of merged) {
+      const s = scoreDracinSearchMatch(item, cleanQ);
+      if (s > 0) {
+        matched.push({ item, score: s + (item.isLiveFresh ? 25 : 0) });
+      } else {
+        others.push(item);
+      }
+    }
+    matched.sort((a, b) => b.score - a.score);
+    merged = [...matched.map((m) => m.item), ...others];
+  }
 
   if (!cleanQ && safePage === 1 && merged.length > 0) {
     persistWarmDracinCatalog(merged);
@@ -1289,6 +1636,22 @@ async function fetchSansekaiRawDetail(platformId, id, { forceRefresh = false } =
 export async function fetchDramaDetail(drama) {
   if (!drama || !drama.sourceId) return null;
 
+  if (drama.platformId === 'shopee' || drama.youtubeId) {
+    return {
+      title: drama.title,
+      poster: drama.poster,
+      synopsis: drama.synopsis,
+      totalEpisodes: Math.max(1, Number(drama.totalEpisodes) || 1),
+      episodes: Array.from({ length: Math.max(1, Number(drama.totalEpisodes) || 1) }, (_, idx) => ({
+        number: idx + 1,
+        title: `Episode ${idx + 1}`,
+        videoUrl: '',
+        locked: false,
+      })),
+      tags: drama.genres || ['shopee', 'full-free'],
+    };
+  }
+
   const key = `${drama.apiProvider || drama.platformId}::${drama.platformId}::${drama.sourceId}`;
   if (detailCache.has(key)) return detailCache.get(key);
 
@@ -1404,7 +1767,13 @@ export async function fetchDramaDetail(drama) {
         number: Number(ep.episodeNumber || ep.number || idx + 1),
         title: String(ep.episodeTitle || ep.title || `Episode ${idx + 1}`),
         videoUrl: resolveAnichinMediaUrl(ep.videoUrl || ep.playUrl || ''),
-        locked: false,
+        locked: Boolean(
+          ep.locked ||
+            ep.isLocked ||
+            ep.isVip ||
+            ep.vipOnly ||
+            (!ep.videoUrl && !ep.playUrl && Number(ep.price || ep.coin || 0) > 0)
+        ),
       })),
       tags: Array.isArray(data.categoryNames)
         ? data.categoryNames
@@ -1655,22 +2024,39 @@ export async function resolveEpisodePlayback(
       servers.push(srv);
     };
 
-    // 1. Primary Native VIP-Unlocked Stream Resolver: NunoDrama 17-Platform Watch Engine
-    try {
-      const nunoRes = await fetchNunoWatchEpisode(drama, ep, { forceRefresh });
-      if (nunoRes && Array.isArray(nunoRes.servers) && nunoRes.servers.length > 0) {
-        for (const srv of nunoRes.servers) {
-          pushUniqueServer(srv);
-        }
-        if (Array.isArray(nunoRes.subtitles) && nunoRes.subtitles.length > 0) {
-          subtitles = nunoRes.subtitles;
-        }
-        if (nunoRes.totalEpisodes > 0) {
-          discoveredTotalEpisodes = nunoRes.totalEpisodes;
-        }
+    // 0. Shopee Drama / YouTube Native Embed (100% Free Instant Stream + Real Comments)
+    if (drama?.platformId === 'shopee' || drama?.youtubeId) {
+      const ytId = String(drama.youtubeId || drama.sourceId || '').trim();
+      if (/^[a-zA-Z0-9_-]{11}$/.test(ytId)) {
+        servers.push({
+          id: 'yt-embed-hd',
+          label: 'Shopee Drama HD (100% Gratis)',
+          kind: 'youtube',
+          youtubeId: ytId,
+          url: `https://www.youtube-nocookie.com/embed/${ytId}?rel=0&modestbranding=1&playsinline=1&autoplay=1`,
+          qualityLabel: 'HD',
+        });
       }
-    } catch (err) {
-      rawError = err;
+    }
+
+    // 1. Primary Native VIP-Unlocked Stream Resolver: NunoDrama 17-Platform Watch Engine
+    if (servers.length === 0) {
+      try {
+        const nunoRes = await fetchNunoWatchEpisode(drama, ep, { forceRefresh });
+        if (nunoRes && Array.isArray(nunoRes.servers) && nunoRes.servers.length > 0) {
+          for (const srv of nunoRes.servers) {
+            pushUniqueServer(srv);
+          }
+          if (Array.isArray(nunoRes.subtitles) && nunoRes.subtitles.length > 0) {
+            subtitles = nunoRes.subtitles;
+          }
+          if (nunoRes.totalEpisodes > 0) {
+            discoveredTotalEpisodes = nunoRes.totalEpisodes;
+          }
+        }
+      } catch (err) {
+        rawError = err;
+      }
     }
 
     // 2. Secondary Native Stream Resolver: Multi-mirror Anichin Direct Platform API

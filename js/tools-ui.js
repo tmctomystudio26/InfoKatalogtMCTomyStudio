@@ -63,7 +63,7 @@ const loadMusicMods = () =>
         _musicMods = { music, logic };
         return _musicMods;
       });
-const loadDracinMod = () => (_dracinMod ? Promise.resolve(_dracinMod) : import('./dracin-ui.js?v=113').then((m) => (_dracinMod = m)));
+const loadDracinMod = () => (_dracinMod ? Promise.resolve(_dracinMod) : import('./dracin-ui.js?v=126').then((m) => (_dracinMod = m)));
 const loadAudioEditorMod = () => (_audioEditorMod ? Promise.resolve(_audioEditorMod) : import('./audio-editor-ui.js?v=113').then((m) => (_audioEditorMod = m)));
 const loadManifestAiMod = () => (_manifestAiMod ? Promise.resolve(_manifestAiMod) : import('./manifest-ai-ui.js?v=113').then((m) => (_manifestAiMod = m)));
 const loadPlagiarismMod = () => (_plagiarismMod ? Promise.resolve(_plagiarismMod) : import('./plagiarism-ui.js?v=113').then((m) => (_plagiarismMod = m)));
