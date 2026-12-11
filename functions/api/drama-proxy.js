@@ -269,33 +269,62 @@ export function parseYoutubeShopeeDramaItems(payload, { sourceTag = 'Shopee Dram
 }
 
 async function queryYoutubeWebSearch(query, timeoutMs = 4800) {
-  const res = await fetchWithTimeout(
-    'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': USER_AGENT_WEB,
-        Origin: 'https://www.youtube.com',
-        Referer: 'https://www.youtube.com/',
-        'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
-      },
-      body: JSON.stringify({
-        context: {
-          client: {
-            clientName: 'WEB',
-            clientVersion: YT_WEB_CLIENT_VERSION,
-            hl: 'id',
-            gl: 'ID',
-          },
+  try {
+    const res = await fetchWithTimeout(
+      'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': USER_AGENT_WEB,
+          Origin: 'https://www.youtube.com',
+          Referer: 'https://www.youtube.com/',
+          'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
         },
-        query,
-      }),
-    },
-    timeoutMs
-  );
-  if (!res.ok) return null;
-  return res.json();
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'WEB',
+              clientVersion: YT_WEB_CLIENT_VERSION,
+              hl: 'id',
+              gl: 'ID',
+            },
+          },
+          query,
+        }),
+      },
+      timeoutMs
+    );
+    if (res.ok) {
+      const json = await res.json().catch(() => null);
+      if (json) return json;
+    }
+  } catch {
+    // Fall through to HTML search fallback
+  }
+
+  try {
+    const htmlRes = await fetchWithTimeout(
+      `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=id&gl=ID`,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent': USER_AGENT_WEB,
+          'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+        },
+      },
+      timeoutMs
+    );
+    if (!htmlRes.ok) return null;
+    const html = await htmlRes.text();
+    const match = html.match(/var\s+ytInitialData\s*=\s*(\{.+?\})\s*;\s*(?:<\/script>|var\s)/s);
+    if (match?.[1]) {
+      return JSON.parse(match[1]);
+    }
+  } catch {
+    // Ignore HTML parse failures
+  }
+  return null;
 }
 
 async function handleShopeeFeedAction(url) {

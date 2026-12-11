@@ -134,13 +134,26 @@ export const DRACIN_API_SOURCES = [
  * Generates an inline SVG poster data URI (zero external broken image risk!)
  * when an upstream API poster fails to load or for offline resilience.
  */
+function stripLoneSurrogates(str = '') {
+  return String(str || '').replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:[^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/g,
+    (m) => (m.length === 2 ? m[0] : '')
+  );
+}
+
 export function buildDracinPosterSvgDataUri({
   title = 'Drama Pendek',
   genreLabel = 'Romantis',
   accent = '#e11d48',
   accent2 = '#1e1b4b',
 } = {}) {
-  const initial = String(title || 'D').trim().charAt(0).toUpperCase() || 'D';
+  const safeTitle = stripLoneSurrogates(title).trim();
+  const alphaMatch = safeTitle.match(/[A-Za-z0-9\u4e00-\u9fff]/u);
+  const initial = (alphaMatch ? alphaMatch[0] : 'D')
+    .toUpperCase()
+    .replace(/[<>&"']/g, '');
+  const safeAccent = String(accent || '#e11d48').replace(/[^#a-zA-Z0-9(),.% -]/g, '') || '#e11d48';
+  const safeAccent2 = String(accent2 || '#1e1b4b').replace(/[^#a-zA-Z0-9(),.% -]/g, '') || '#1e1b4b';
   const isHistorical = /kerajaan|kolosal|fantasi|wuxia|anichin/i.test(String(genreLabel || ''));
   const motif = isHistorical
     ? `<circle cx="180" cy="185" r="78" fill="#fde68a" fill-opacity="0.16" />
@@ -150,18 +163,18 @@ export function buildDracinPosterSvgDataUri({
     : `<rect x="46" y="128" width="66" height="240" rx="8" fill="#ffffff" fill-opacity="0.06" />
        <rect x="132" y="88" width="96" height="280" rx="10" fill="#ffffff" fill-opacity="0.09" />
        <rect x="246" y="156" width="68" height="212" rx="8" fill="#ffffff" fill-opacity="0.06" />
-       <circle cx="180" cy="188" r="72" fill="${accent}" fill-opacity="0.22" />`;
+       <circle cx="180" cy="188" r="72" fill="${safeAccent}" fill-opacity="0.22" />`;
 
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 540">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="${accent2}" />
+      <stop offset="0%" stop-color="${safeAccent2}" />
       <stop offset="52%" stop-color="#0f172a" />
-      <stop offset="100%" stop-color="${accent}" stop-opacity="0.82" />
+      <stop offset="100%" stop-color="${safeAccent}" stop-opacity="0.82" />
     </linearGradient>
     <radialGradient id="glow" cx="72%" cy="24%" r="58%">
-      <stop offset="0%" stop-color="${accent}" stop-opacity="0.52" />
-      <stop offset="100%" stop-color="${accent}" stop-opacity="0" />
+      <stop offset="0%" stop-color="${safeAccent}" stop-opacity="0.52" />
+      <stop offset="100%" stop-color="${safeAccent}" stop-opacity="0" />
     </radialGradient>
     <linearGradient id="scrim" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#020617" stop-opacity="0.12" />
@@ -172,11 +185,11 @@ export function buildDracinPosterSvgDataUri({
   <rect width="360" height="540" fill="url(#bg)" />
   <rect width="360" height="540" fill="url(#glow)" />
   ${motif}
-  <circle cx="180" cy="196" r="34" fill="#020617" fill-opacity="0.45" stroke="#ffffff" stroke-opacity="0.24" stroke-width="2" />
+  <circle cx="180" cy="196" r="34" fill="#020617" fill-opacity="0.45" stroke="#ffffff" fill-opacity="0" stroke-opacity="0.24" stroke-width="2" />
   <text x="180" y="209" text-anchor="middle" fill="#ffffff" fill-opacity="0.88" font-family="system-ui,sans-serif" font-size="30" font-weight="800">${initial}</text>
   <rect width="360" height="540" fill="url(#scrim)" />
 </svg>`;
-  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(stripLoneSurrogates(svg))}`;
 }
 
 /**
@@ -690,6 +703,174 @@ export const CURATED_DRACIN_CATALOG = [
     cast: ['Tang San', 'Xiao Wu', 'Dai Mubai'],
     synopsis:
       'Adaptasi epik aksi kultivasi Tiongkok bergaya Anichin: pendekar muda membangkitkan roh bela diri kembar dan menembus ujian Dewa Laut bersama tujuh sekawan.',
+  },
+  {
+    id: 'shopee::6-_DD6tmcog',
+    sourceId: '6-_DD6tmcog',
+    youtubeId: '6-_DD6tmcog',
+    title: 'Istri Bos Datang Untuk Magang (Shopee Drama)',
+    altTitle: 'Shopee Drama 100% Gratis · Sub Indo',
+    platformId: 'shopee',
+    platformName: 'Shopee Drama',
+    genre: 'shopee',
+    genres: ['shopee', 'full-free', 'indonesia', 'ceo', 'trending'],
+    totalEpisodes: 60,
+    isFullFree: true,
+    isVipUnlocked: true,
+    commentsSupported: true,
+    poster: 'https://i.ytimg.com/vi/6-_DD6tmcog/hqdefault.jpg',
+    year: 2026,
+    rating: 9.7,
+    viewsLabel: '6,8 Jt',
+    hasIndonesianDub: false,
+    originalAudio: 'Indonesia / Sub Indo',
+    accent: '#ee4d2d',
+    accent2: '#7c2d12',
+    searchQuery: 'shopee drama istri bos magang sub indo gratis',
+    keywords: ['shopee', 'shopee drama', 'istri bos', 'magang', 'ceo', 'romantis', 'gratis'],
+    cast: ['Rania', 'Bagas', 'Laras'],
+    synopsis:
+      'Shopee Drama 100% Gratis: Istri sang CEO turun menyamar menjadi anak magang di perusahaan suaminya sendiri demi membongkar fitnah rekan kerja.',
+  },
+  {
+    id: 'shopee::db3pSJwPXE8',
+    sourceId: 'db3pSJwPXE8',
+    youtubeId: 'db3pSJwPXE8',
+    title: 'Kompilasi Cinta Dara & Arya (Shopee Drama)',
+    altTitle: 'Shopee Drama Indonesia Full Gratis',
+    platformId: 'shopee',
+    platformName: 'Shopee Drama',
+    genre: 'shopee',
+    genres: ['shopee', 'full-free', 'indonesia', 'trending'],
+    totalEpisodes: 45,
+    isFullFree: true,
+    isVipUnlocked: true,
+    commentsSupported: true,
+    poster: 'https://i.ytimg.com/vi/db3pSJwPXE8/hqdefault.jpg',
+    year: 2026,
+    rating: 9.6,
+    viewsLabel: '5,4 Jt',
+    hasIndonesianDub: true,
+    originalAudio: 'Bahasa Indonesia',
+    accent: '#ee4d2d',
+    accent2: '#9a3412',
+    searchQuery: 'shopee drama dara dan arya full episode gratis',
+    keywords: ['shopee', 'shopee drama', 'dara', 'arya', 'drama indonesia', 'gratis'],
+    cast: ['Dara', 'Arya'],
+    synopsis:
+      'Kompilasi lengkap kisah cinta Dara dan Arya versi Shopee Drama Indonesia yang dapat ditonton penuh secara gratis tanpa koin maupun langganan.',
+  },
+  {
+    id: 'shopee::4eeZ39n9a5c',
+    sourceId: '4eeZ39n9a5c',
+    youtubeId: '4eeZ39n9a5c',
+    title: 'Satu Ucapan Kurir Selamatkan Perusahaan Triliunan',
+    altTitle: 'Shopee Drama · CEO & Kurir Penasihat',
+    platformId: 'shopee',
+    platformName: 'Shopee Drama',
+    genre: 'shopee',
+    genres: ['shopee', 'full-free', 'indonesia', 'revenge', 'trending'],
+    totalEpisodes: 52,
+    isFullFree: true,
+    isVipUnlocked: true,
+    commentsSupported: true,
+    poster: 'https://i.ytimg.com/vi/4eeZ39n9a5c/hqdefault.jpg',
+    year: 2026,
+    rating: 9.5,
+    viewsLabel: '4,9 Jt',
+    hasIndonesianDub: false,
+    originalAudio: 'Indonesia / Sub Indo',
+    accent: '#ee4d2d',
+    accent2: '#431407',
+    searchQuery: 'shopee drama kurir penyelamat perusahaan ceo',
+    keywords: ['shopee', 'shopee drama', 'kurir', 'ceo', 'perusahaan', 'triliunan', 'gratis'],
+    cast: ['Raka', 'Evelyn'],
+    synopsis:
+      'Seorang kurir paket sederhana memberikan satu saran penting yang menyelamatkan perusahaan dari kerugian triliunan hingga sang CEO wanita memohonnya menjadi penasihat.',
+  },
+  {
+    id: 'shopee::8kdPnC-rsIY',
+    sourceId: '8kdPnC-rsIY',
+    youtubeId: '8kdPnC-rsIY',
+    title: 'Mantan Istri Rebut Kembali Kerajaannya (Full Gratis)',
+    altTitle: 'Shopee Drama · Balas Dendam Pewaris',
+    platformId: 'shopee',
+    platformName: 'Shopee Drama',
+    genre: 'shopee',
+    genres: ['shopee', 'full-free', 'indonesia', 'revenge'],
+    totalEpisodes: 68,
+    isFullFree: true,
+    isVipUnlocked: true,
+    commentsSupported: true,
+    poster: 'https://i.ytimg.com/vi/8kdPnC-rsIY/hqdefault.jpg',
+    year: 2026,
+    rating: 9.7,
+    viewsLabel: '8,1 Jt',
+    hasIndonesianDub: false,
+    originalAudio: 'Indonesia / Sub Indo',
+    accent: '#ee4d2d',
+    accent2: '#7c2d12',
+    searchQuery: 'shopee drama mantan istri rebut kembali kerajaannya',
+    keywords: ['shopee', 'shopee drama', 'mantan istri', 'balas dendam', 'pewaris', 'gratis'],
+    cast: ['Nadia', 'Darren'],
+    synopsis:
+      'Setelah diceraikan karena fitnah keluarga mertua, mantan istri bangkit merebut kembali takhta kerajaan bisnis keluarganya dari awal hingga tamat gratis.',
+  },
+  {
+    id: 'shopee::C602prWc4Iw',
+    sourceId: 'C602prWc4Iw',
+    youtubeId: 'C602prWc4Iw',
+    title: 'Dewa Perang Menyamar Pengemis Tolong CEO Wanita',
+    altTitle: 'Shopee Drama · Aksi & Romansa',
+    platformId: 'shopee',
+    platformName: 'Shopee Drama',
+    genre: 'shopee',
+    genres: ['shopee', 'full-free', 'indonesia', 'ceo'],
+    totalEpisodes: 55,
+    isFullFree: true,
+    isVipUnlocked: true,
+    commentsSupported: true,
+    poster: 'https://i.ytimg.com/vi/C602prWc4Iw/hqdefault.jpg',
+    year: 2026,
+    rating: 9.6,
+    viewsLabel: '7,2 Jt',
+    hasIndonesianDub: false,
+    originalAudio: 'Indonesia / Sub Indo',
+    accent: '#ee4d2d',
+    accent2: '#9a3412',
+    searchQuery: 'shopee drama dewa perang pengemis tolong ceo wanita',
+    keywords: ['shopee', 'shopee drama', 'dewa perang', 'pengemis', 'ceo wanita', 'gratis'],
+    cast: ['Reyhan', 'Clarissa'],
+    synopsis:
+      'CEO wanita yang sedang diburu musuh bisnis ditolong seorang pengemis misterius yang ternyata adalah Dewa Perang legendaris.',
+  },
+  {
+    id: 'shopee::0Ni5fxkVZkE',
+    sourceId: '0Ni5fxkVZkE',
+    youtubeId: '0Ni5fxkVZkE',
+    title: 'Cinta Rahasia Keluarga (Shopee Drama Full Gratis)',
+    altTitle: 'Shopee Drama · Kisah Keluarga & Rahasia',
+    platformId: 'shopee',
+    platformName: 'Shopee Drama',
+    genre: 'shopee',
+    genres: ['shopee', 'full-free', 'indonesia', 'trending'],
+    totalEpisodes: 40,
+    isFullFree: true,
+    isVipUnlocked: true,
+    commentsSupported: true,
+    poster: 'https://i.ytimg.com/vi/0Ni5fxkVZkE/hqdefault.jpg',
+    year: 2026,
+    rating: 9.5,
+    viewsLabel: '4,2 Jt',
+    hasIndonesianDub: false,
+    originalAudio: 'Indonesia / Sub Indo',
+    accent: '#ee4d2d',
+    accent2: '#7c2d12',
+    searchQuery: 'shopee drama cinta rahasia keluarga gratis sub indo',
+    keywords: ['shopee', 'shopee drama', 'cinta rahasia', 'keluarga', 'gratis'],
+    cast: ['Arman', 'Bunga'],
+    synopsis:
+      'Serial pendek gratis bertema pengorbanan ayah dan rahasia keluarga lengkap dengan dukungan komentar penonton langsung tiap episode.',
   },
 ];
 

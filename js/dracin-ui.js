@@ -40,7 +40,7 @@ import {
   shouldPreserveFullscreenOnEpisodeChange,
   toggleFavoriteDramaId,
   upsertWatchHistory,
-} from './dracin-logic.js?v=126';
+} from './dracin-logic.js?v=127';
 import {
   clearDracinFeedCaches,
   fetchAiDramaInsights,
@@ -54,7 +54,7 @@ import {
   prefetchEpisodePlayback,
   resolveEpisodePlayback,
   resolveSansekaiEpisodePlayback,
-} from './dracin.js?v=126';
+} from './dracin.js?v=127';
 import {
   attachClearKeyEme,
   fetchAndDecryptCencMp4,

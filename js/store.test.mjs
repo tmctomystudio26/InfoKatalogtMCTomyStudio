@@ -38,6 +38,7 @@ import {
   isSansekaiCooldownActive,
   mergeParallelDracinFeeds,
   normalizeAnichinDramaItem,
+  normalizeDracinItem,
   normalizeDramaMatchText,
   normalizeSansekaiUrl,
   parseAiDramaIdentification,
@@ -4824,6 +4825,20 @@ test('v126 Drama Pendek upgrades: Shopee Drama 100% free feed, paid/VIP filterin
   assert.equal(platformSupportsEpisodeComments({ platformId: 'shopee', youtubeId: '0Ni5fxkVZkE' }), true);
   assert.equal(platformSupportsEpisodeComments({ platformId: 'dramabox', sourceId: '41000116901' }), false);
   assert.equal(platformSupportsEpisodeComments({ platformId: 'melolo', sourceId: '74912345' }), false);
+
+  // 7. Surrogate/emoji titles (like 🔥 ISTRI BOS...) must never crash buildDracinPosterSvgDataUri or normalizeDracinItem
+  const emojiItem = normalizeDracinItem(
+    {
+      id: 'shopee::6-_DD6tmcog',
+      title: '🔥 ISTRI BOS DATANG UNTUK MAGANG | DRAMA CHINA FULL EPISODE',
+      platformId: 'shopee',
+      youtubeId: '6-_DD6tmcog',
+      cover: 'https://i.ytimg.com/vi/6-_DD6tmcog/hq720.jpg',
+    },
+    'shopee'
+  );
+  assert.equal(emojiItem.platformId, 'shopee');
+  assert.ok(emojiItem.fallbackPoster.startsWith('data:image/svg+xml;charset=UTF-8,'));
 });
 
 

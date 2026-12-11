@@ -54,7 +54,7 @@ import {
   scoreDracinSearchMatch,
   unwrapHlsJsonPayload,
   unwrapNunoSubtitleUrl,
-} from './dracin-logic.js?v=126';
+} from './dracin-logic.js?v=127';
 
 const API_TIMEOUT_MS = 8500;
 const EPISODE_TIMEOUT_MS = 9000;
@@ -553,10 +553,11 @@ export async function fetchShopeeDramaFeed({ page = 1, query = '', forceRefresh 
     const json = await fetchJsonWithTimeout(url, {}, API_TIMEOUT_MS);
     const rawList = Array.isArray(json?.items) ? json.items : [];
     const nowTs = Date.now();
-    items = rawList
-      .filter((it) => it && !isPaidOrLockedDrama(it))
-      .map((it) =>
-        normalizeDracinItem(
+    const parsedItems = [];
+    for (const it of rawList) {
+      if (!it || isPaidOrLockedDrama(it)) continue;
+      try {
+        const normalized = normalizeDracinItem(
           {
             ...it,
             platformId: 'shopee',
@@ -570,9 +571,15 @@ export async function fetchShopeeDramaFeed({ page = 1, query = '', forceRefresh 
             commentsSupported: true,
           },
           'shopee'
-        )
-      )
-      .filter((it) => it && !isPaidOrLockedDrama(it));
+        );
+        if (normalized && !isPaidOrLockedDrama(normalized)) {
+          parsedItems.push(normalized);
+        }
+      } catch {
+        // Skip single malformed upstream record without discarding the entire Shopee feed
+      }
+    }
+    items = parsedItems;
     hasMore = Boolean(json?.hasMore);
   } catch {
     // Handled gracefully by caller
