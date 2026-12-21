@@ -139,16 +139,53 @@ function hasTiooMediaContent(data, routePath) {
   return Boolean(data.status || data.result || data.data || data.url);
 }
 
-async function fetchTiooWithFailover(routePath, encodedUrl, timeoutMs = 11000) {
-  const settled = await Promise.allSettled(
+async function raceFirstValidCandidates(tasks, { minGoodCount = 1, graceMs = 950, isGood = (v) => Boolean(v) } = {}) {
+  if (!Array.isArray(tasks) || tasks.length === 0) return [];
+  return new Promise((resolve) => {
+    const results = [];
+    let settled = 0;
+    let resolved = false;
+    let graceTimer = null;
+
+    const finish = () => {
+      if (resolved) return;
+      resolved = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      resolve(results);
+    };
+
+    tasks.forEach((p, idx) => {
+      Promise.resolve(p)
+        .then((val) => {
+          if (isGood(val)) {
+            results.push({ idx, value: val });
+            if (results.length >= minGoodCount && !graceTimer && !resolved) {
+              graceTimer = setTimeout(finish, graceMs);
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          settled += 1;
+          if (settled === tasks.length) finish();
+        });
+    });
+  });
+}
+
+async function fetchTiooWithFailover(routePath, encodedUrl, timeoutMs = 6800) {
+  // Return immediately once the fastest healthy Tioo mirror responds instead of waiting for all 4!
+  const hits = await raceFirstValidCandidates(
     TIOO_BACKENDS.map((host) =>
       fetchJsonWithTimeout(`${host}/${routePath}?url=${encodedUrl}`, timeoutMs)
-    )
+    ),
+    {
+      minGoodCount: 1,
+      graceMs: routePath === 'youtube' ? 850 : 350,
+      isGood: (val) => hasTiooMediaContent(val, routePath),
+    }
   );
-  const valid = settled
-    .filter((r) => r.status === 'fulfilled' && hasTiooMediaContent(r.value, routePath))
-    .map((r) => r.value);
-
+  const valid = hits.map((h) => h.value);
   if (valid.length === 0) return null;
 
   if (routePath === 'youtube') {
@@ -247,30 +284,51 @@ export async function fetchMediaDownload(rawUrl, onProgress = () => {}) {
   if (platform === 'tiktok') {
     emitProgress(35, 'Menghubungi server TikTok untuk Video HD, Foto & Audio MP3...', 'fetching');
 
-    const [tiooVal, tikwmSettled, cobaltVidSettled, cobaltAudSettled] = await Promise.allSettled([
-      fetchTiooWithFailover('ttdl', encoded, 10000),
-      fetchJsonWithTimeout(`https://www.tikwm.com/api/?url=${encoded}&hd=1`, 9500),
-      fetchCobaltMedia(cleanUrl, { videoQuality: '1080' }, 10500),
-      fetchCobaltMedia(cleanUrl, { downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' }, 10500),
-    ]);
+    const fastHits = await raceFirstValidCandidates(
+      [
+        fetchJsonWithTimeout(`https://www.tikwm.com/api/?url=${encoded}&hd=1`, 6500).then((v) => ({
+          kind: 'tikwm',
+          data: v,
+        })),
+        fetchTiooWithFailover('ttdl', encoded, 6500).then((v) => ({ kind: 'tioo', data: v })),
+        fetchCobaltMedia(cleanUrl, { videoQuality: '1080' }, 7000).then((v) => ({
+          kind: 'cobaltVid',
+          data: v,
+        })),
+        fetchCobaltMedia(
+          cleanUrl,
+          { downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' },
+          7000
+        ).then((v) => ({ kind: 'cobaltAud', data: v })),
+      ],
+      {
+        minGoodCount: 1,
+        graceMs: 900,
+        isGood: (item) => {
+          if (!item?.data) return false;
+          if (item.kind === 'cobaltAud') return Boolean(item.data.url);
+          const n = normalizeDownloaderResult(item.data, 'tiktok', cleanUrl);
+          return Boolean(n && (n.links?.length > 0 || n.photos?.length > 0));
+        },
+      }
+    );
 
     emitProgress(68, 'Mengonversi & menggabungkan aliran Video MP4 dan Audio MP3...', 'converting');
 
+    const byKind = new Map(fastHits.map((h) => [h.value.kind, h.value.data]));
     const candidates = [];
-    if (tikwmSettled.status === 'fulfilled' && tikwmSettled.value) {
-      const n = normalizeDownloaderResult(tikwmSettled.value, 'tiktok', cleanUrl);
+    if (byKind.has('tikwm')) {
+      const n = normalizeDownloaderResult(byKind.get('tikwm'), 'tiktok', cleanUrl);
       if (n) candidates.push(n);
     }
-    if (tiooVal.status === 'fulfilled' && tiooVal.value) {
-      const n = normalizeDownloaderResult(tiooVal.value, 'tiktok', cleanUrl);
+    if (byKind.has('tioo')) {
+      const n = normalizeDownloaderResult(byKind.get('tioo'), 'tiktok', cleanUrl);
       if (n) candidates.push(n);
     }
-    if (cobaltVidSettled.status === 'fulfilled' && cobaltVidSettled.value) {
+    if (byKind.has('cobaltVid')) {
       const rawCo = {
-        ...cobaltVidSettled.value,
-        ...(cobaltAudSettled.status === 'fulfilled' && cobaltAudSettled.value?.url
-          ? { audioUrl: cobaltAudSettled.value.url }
-          : {}),
+        ...byKind.get('cobaltVid'),
+        ...(byKind.get('cobaltAud')?.url ? { audioUrl: byKind.get('cobaltAud').url } : {}),
       };
       const n = normalizeDownloaderResult(rawCo, 'tiktok', cleanUrl);
       if (n) candidates.push(n);
@@ -318,17 +376,48 @@ export async function fetchMediaDownload(rawUrl, onProgress = () => {}) {
 
     emitProgress(32, 'Mengambil stream Video MP4 & mengonversi Audio MP3 YouTube...', 'fetching');
 
-    const [oembedRes, cobaltVideoRes, cobaltAudioRes, tiooRes, ummyRes] = await Promise.allSettled([
-      fetchJsonWithTimeout(`https://www.youtube.com/oembed?url=${encoded}&format=json`, 6000),
-      fetchCobaltMedia(cleanUrl, { videoQuality: '720' }, 12000),
-      fetchCobaltMedia(
-        cleanUrl,
-        { downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' },
-        12000
-      ),
-      fetchTiooWithFailover('youtube', encoded, 11500),
-      fetchJsonWithTimeout(`https://api.siputzx.my.id/api/d/ummy?url=${encoded}`, 13000),
-    ]);
+    const ytHits = await raceFirstValidCandidates(
+      [
+        fetchJsonWithTimeout(`https://www.youtube.com/oembed?url=${encoded}&format=json`, 4500).then(
+          (v) => ({ kind: 'oembed', data: v })
+        ),
+        fetchCobaltMedia(cleanUrl, { videoQuality: '720' }, 7200).then((v) => ({
+          kind: 'cobaltVideo',
+          data: v,
+        })),
+        fetchCobaltMedia(
+          cleanUrl,
+          { downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' },
+          7200
+        ).then((v) => ({ kind: 'cobaltAudio', data: v })),
+        fetchTiooWithFailover('youtube', encoded, 7000).then((v) => ({ kind: 'tioo', data: v })),
+      ],
+      {
+        minGoodCount: 2,
+        graceMs: 1100,
+        isGood: (item) => {
+          if (!item?.data) return false;
+          if (item.kind === 'oembed') return false;
+          if (item.kind === 'cobaltVideo' || item.kind === 'cobaltAudio') return Boolean(item.data.url);
+          if (item.kind === 'tioo') return Boolean(item.data.mp4 || item.data.mp3);
+          return false;
+        },
+      }
+    );
+    const ytMap = new Map(ytHits.map((h) => [h.value.kind, h.value.data]));
+    const oembedRes = ytMap.has('oembed')
+      ? { status: 'fulfilled', value: ytMap.get('oembed') }
+      : { status: 'rejected' };
+    const cobaltVideoRes = ytMap.has('cobaltVideo')
+      ? { status: 'fulfilled', value: ytMap.get('cobaltVideo') }
+      : { status: 'rejected' };
+    const cobaltAudioRes = ytMap.has('cobaltAudio')
+      ? { status: 'fulfilled', value: ytMap.get('cobaltAudio') }
+      : { status: 'rejected' };
+    const tiooRes = ytMap.has('tioo')
+      ? { status: 'fulfilled', value: ytMap.get('tioo') }
+      : { status: 'rejected' };
+    const ummyRes = { status: 'rejected' };
 
     emitProgress(66, 'Memeriksa kelengkapan format MP4 & MP3...', 'converting');
 
@@ -431,27 +520,48 @@ export async function fetchMediaDownload(rawUrl, onProgress = () => {}) {
   if (platform === 'facebook') {
     emitProgress(38, 'Menghubungi server Facebook untuk Video HD, Foto & Audio...', 'fetching');
 
-    const [cobaltVidRes, cobaltAudRes, tiooFbRes, dcFbRes] = await Promise.allSettled([
-      fetchCobaltMedia(cleanUrl, { videoQuality: '1080' }, 12000),
-      fetchCobaltMedia(cleanUrl, { downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' }, 12000),
-      fetchTiooWithFailover('fbdown', encoded, 11000),
-      fetchJsonWithTimeout(`https://apis.davidcyriltech.my.id/facebook?url=${encoded}`, 11000),
-    ]);
+    const fbHits = await raceFirstValidCandidates(
+      [
+        fetchCobaltMedia(cleanUrl, { videoQuality: '1080' }, 7200).then((v) => ({
+          kind: 'cobaltVid',
+          data: v,
+        })),
+        fetchCobaltMedia(
+          cleanUrl,
+          { downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' },
+          7200
+        ).then((v) => ({ kind: 'cobaltAud', data: v })),
+        fetchTiooWithFailover('fbdown', encoded, 7000).then((v) => ({ kind: 'tioo', data: v })),
+        fetchJsonWithTimeout(
+          `https://apis.davidcyriltech.my.id/facebook?url=${encoded}`,
+          6800
+        ).then((v) => ({ kind: 'dc', data: v })),
+      ],
+      {
+        minGoodCount: 1,
+        graceMs: 900,
+        isGood: (item) => {
+          if (!item?.data) return false;
+          if (item.kind === 'cobaltAud') return Boolean(item.data.url);
+          const n = normalizeDownloaderResult(item.data, 'facebook', cleanUrl);
+          return Boolean(n && (n.links?.length > 0 || n.photos?.length > 0));
+        },
+      }
+    );
 
     emitProgress(78, 'Mengonversi & menyusun opsi kualitas HD/SD Facebook...', 'converting');
 
+    const fbMap = new Map(fbHits.map((h) => [h.value.kind, h.value.data]));
+    const cobaltAudRes = fbMap.has('cobaltAud')
+      ? { status: 'fulfilled', value: fbMap.get('cobaltAud') }
+      : { status: 'rejected' };
+
     const candidates = [];
-    if (cobaltVidRes.status === 'fulfilled' && cobaltVidRes.value) {
-      const n = normalizeDownloaderResult(cobaltVidRes.value, 'facebook', cleanUrl);
-      if (n) candidates.push(n);
-    }
-    if (dcFbRes.status === 'fulfilled' && dcFbRes.value) {
-      const n = normalizeDownloaderResult(dcFbRes.value, 'facebook', cleanUrl);
-      if (n) candidates.push(n);
-    }
-    if (tiooFbRes.status === 'fulfilled' && tiooFbRes.value) {
-      const n = normalizeDownloaderResult(tiooFbRes.value, 'facebook', cleanUrl);
-      if (n) candidates.push(n);
+    for (const key of ['cobaltVid', 'dc', 'tioo']) {
+      if (fbMap.has(key)) {
+        const n = normalizeDownloaderResult(fbMap.get(key), 'facebook', cleanUrl);
+        if (n) candidates.push(n);
+      }
     }
 
     const merged = mergeCandidateResults(candidates);
@@ -477,20 +587,47 @@ export async function fetchMediaDownload(rawUrl, onProgress = () => {}) {
   if (platform === 'instagram') {
     emitProgress(35, 'Mengambil Foto, Slide Carousel, Reels, Story & Caption IG...', 'fetching');
 
-    const [sssSettled, ummyIgSettled, cobaltSettled, cobaltAudSettled, tiooSettled] = await Promise.allSettled([
-      fetchJsonWithTimeout(`https://api.siputzx.my.id/api/d/sssinstagram?url=${encoded}`, 14000),
-      fetchJsonWithTimeout(`https://api.siputzx.my.id/api/d/ummy?url=${encoded}`, 14000),
-      fetchCobaltMedia(cleanUrl, { videoQuality: '1080' }, 11500),
-      fetchCobaltMedia(cleanUrl, { downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' }, 11500),
-      fetchTiooWithFailover('igdl', encoded, 11000),
-    ]);
+    // Prioritize fast healthy mirrors (Cobalt, Tioo, DavidCyril); skip slow 503 siputzx mirrors in primary wave!
+    const igHits = await raceFirstValidCandidates(
+      [
+        fetchCobaltMedia(cleanUrl, { videoQuality: '1080' }, 7200).then((v) => ({
+          kind: 'cobalt',
+          data: v,
+        })),
+        fetchCobaltMedia(
+          cleanUrl,
+          { downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' },
+          7200
+        ).then((v) => ({ kind: 'cobaltAud', data: v })),
+        fetchTiooWithFailover('igdl', encoded, 6800).then((v) => ({ kind: 'tioo', data: v })),
+        fetchJsonWithTimeout(
+          `https://apis.davidcyriltech.my.id/instagram?url=${encoded}`,
+          6800
+        ).then((v) => ({ kind: 'dc', data: v })),
+      ],
+      {
+        minGoodCount: 1,
+        graceMs: 950,
+        isGood: (item) => {
+          if (!item?.data) return false;
+          if (item.kind === 'cobaltAud') return Boolean(item.data.url);
+          const n = normalizeDownloaderResult(item.data, 'instagram', cleanUrl);
+          return Boolean(n && (n.links?.length > 0 || n.photos?.length > 0));
+        },
+      }
+    );
 
     emitProgress(72, 'Mengonversi hasil media & merapikan caption...', 'converting');
 
+    const igMap = new Map(igHits.map((h) => [h.value.kind, h.value.data]));
+    const cobaltAudSettled = igMap.has('cobaltAud')
+      ? { status: 'fulfilled', value: igMap.get('cobaltAud') }
+      : { status: 'rejected' };
+
     const candidates = [];
-    for (const settled of [sssSettled, ummyIgSettled, cobaltSettled, tiooSettled]) {
-      if (settled.status === 'fulfilled' && settled.value) {
-        const norm = normalizeDownloaderResult(settled.value, 'instagram', cleanUrl);
+    for (const key of ['cobalt', 'tioo', 'dc']) {
+      if (igMap.has(key)) {
+        const norm = normalizeDownloaderResult(igMap.get(key), 'instagram', cleanUrl);
         if (norm) candidates.push(norm);
       }
     }
@@ -505,18 +642,24 @@ export async function fetchMediaDownload(rawUrl, onProgress = () => {}) {
       best = mergeCandidateResults(candidates);
     } else {
       emitProgress(86, 'Mencoba server cadangan Instagram...', 'fetching');
-      const [fastdlSettled, igramSettled, dcIgSettled] = await Promise.allSettled([
-        fetchJsonWithTimeout(`https://api.siputzx.my.id/api/d/fastdl?url=${encoded}`, 11000),
-        fetchJsonWithTimeout(`https://api.siputzx.my.id/api/d/igram?url=${encoded}`, 11000),
-        fetchJsonWithTimeout(`https://apis.davidcyriltech.my.id/instagram?url=${encoded}`, 11000),
-      ]);
-      const fbCandidates = [];
-      for (const settled of [fastdlSettled, igramSettled, dcIgSettled]) {
-        if (settled.status === 'fulfilled' && settled.value) {
-          const norm = normalizeDownloaderResult(settled.value, 'instagram', cleanUrl);
-          if (norm) fbCandidates.push(norm);
+      const fbHits = await raceFirstValidCandidates(
+        [
+          fetchJsonWithTimeout(`https://api.siputzx.my.id/api/d/sssinstagram?url=${encoded}`, 6500),
+          fetchJsonWithTimeout(`https://api.siputzx.my.id/api/d/fastdl?url=${encoded}`, 6500),
+          fetchJsonWithTimeout(`https://api.siputzx.my.id/api/d/igram?url=${encoded}`, 6500),
+        ],
+        {
+          minGoodCount: 1,
+          graceMs: 400,
+          isGood: (v) => {
+            const norm = normalizeDownloaderResult(v, 'instagram', cleanUrl);
+            return Boolean(norm && (norm.links?.length > 0 || norm.photos?.length > 0));
+          },
         }
-      }
+      );
+      const fbCandidates = fbHits
+        .map((h) => normalizeDownloaderResult(h.value, 'instagram', cleanUrl))
+        .filter(Boolean);
       if (fbCandidates.length > 0) {
         best = mergeCandidateResults(fbCandidates);
       }

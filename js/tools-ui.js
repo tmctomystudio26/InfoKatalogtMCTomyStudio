@@ -52,23 +52,23 @@ let _donateMod = null;
 
 const loadGlobeMod = () => (_globeMod ? Promise.resolve(_globeMod) : import('./globe.js?v=113').then((m) => (_globeMod = m)));
 const loadSpeedtestMod = () => (_speedtestMod ? Promise.resolve(_speedtestMod) : import('./speedtest.js?v=113').then((m) => (_speedtestMod = m)));
-const loadDownloaderMod = () => (_downloaderMod ? Promise.resolve(_downloaderMod) : import('./downloader.js?v=113').then((m) => (_downloaderMod = m)));
-const loadCompressorMod = () => (_compressorMod ? Promise.resolve(_compressorMod) : import('./compressor.js?v=113').then((m) => (_compressorMod = m)));
-const loadConverterMod = () => (_converterMod ? Promise.resolve(_converterMod) : import('./converter.js?v=113').then((m) => (_converterMod = m)));
+const loadDownloaderMod = () => (_downloaderMod ? Promise.resolve(_downloaderMod) : import('./downloader.js?v=128').then((m) => (_downloaderMod = m)));
+const loadCompressorMod = () => (_compressorMod ? Promise.resolve(_compressorMod) : import('./compressor.js?v=128').then((m) => (_compressorMod = m)));
+const loadConverterMod = () => (_converterMod ? Promise.resolve(_converterMod) : import('./converter.js?v=128').then((m) => (_converterMod = m)));
 const loadSongFinderMod = () => (_songFinderMod ? Promise.resolve(_songFinderMod) : import('./song-finder.js?v=113').then((m) => (_songFinderMod = m)));
 const loadMusicMods = () =>
   _musicMods
     ? Promise.resolve(_musicMods)
-    : Promise.all([import('./music.js?v=125'), import('./music-logic.js?v=125')]).then(([music, logic]) => {
+    : Promise.all([import('./music.js?v=128'), import('./music-logic.js?v=128')]).then(([music, logic]) => {
         _musicMods = { music, logic };
         return _musicMods;
       });
-const loadDracinMod = () => (_dracinMod ? Promise.resolve(_dracinMod) : import('./dracin-ui.js?v=127').then((m) => (_dracinMod = m)));
+const loadDracinMod = () => (_dracinMod ? Promise.resolve(_dracinMod) : import('./dracin-ui.js?v=128').then((m) => (_dracinMod = m)));
 const loadAudioEditorMod = () => (_audioEditorMod ? Promise.resolve(_audioEditorMod) : import('./audio-editor-ui.js?v=113').then((m) => (_audioEditorMod = m)));
 const loadManifestAiMod = () => (_manifestAiMod ? Promise.resolve(_manifestAiMod) : import('./manifest-ai-ui.js?v=113').then((m) => (_manifestAiMod = m)));
 const loadPlagiarismMod = () => (_plagiarismMod ? Promise.resolve(_plagiarismMod) : import('./plagiarism-ui.js?v=113').then((m) => (_plagiarismMod = m)));
 const loadNovelMod = () => (_novelMod ? Promise.resolve(_novelMod) : import('./novel-ui.js?v=113').then((m) => (_novelMod = m)));
-const loadCallerIdMod = () => (_callerIdMod ? Promise.resolve(_callerIdMod) : import('./callerid-ui.js?v=113').then((m) => (_callerIdMod = m)));
+const loadCallerIdMod = () => (_callerIdMod ? Promise.resolve(_callerIdMod) : import('./callerid-ui.js?v=128').then((m) => (_callerIdMod = m)));
 const loadShortlinkMod = () => (_shortlinkMod ? Promise.resolve(_shortlinkMod) : import('./shortlink-ui.js?v=113').then((m) => (_shortlinkMod = m)));
 const loadDonateMod = () => (_donateMod ? Promise.resolve(_donateMod) : import('./donate-ui.js?v=113').then((m) => (_donateMod = m)));
 
@@ -500,6 +500,7 @@ export function createToolsHubController({
     musicCategoryDrawerOpen: false,
     musicSelectedPlaylistId: '',
     musicStagePlaylistPickerOpen: false,
+    musicEqOpen: false,
     musicRowPlaylistPickerId: '',
     musicEditingPlaylistId: '',
     musicPlaylistFeedback: '',
@@ -3257,6 +3258,36 @@ export function createToolsHubController({
     return _musicMods?.music?.MUSIC_PRESET_CATEGORIES || [];
   }
 
+  function getMusicEqBands() {
+    return (
+      _musicMods?.logic?.EQ_BANDS || [
+        { id: 'bass', freq: 60, label: '60Hz', name: 'Sub Bass' },
+        { id: 'lowMid', freq: 230, label: '230Hz', name: 'Bass' },
+        { id: 'mid', freq: 910, label: '910Hz', name: 'Vokal' },
+        { id: 'highMid', freq: 3600, label: '3.6kHz', name: 'Treble Mid' },
+        { id: 'treble', freq: 14000, label: '14kHz', name: 'Treble' },
+      ]
+    );
+  }
+
+  function getMusicEqPresets() {
+    return _musicMods?.logic?.EQ_PRESETS || [{ id: 'flat', label: 'Normal', gains: [0, 0, 0, 0, 0] }];
+  }
+
+  function getActiveLyricIdx(lines, timeSec) {
+    if (_musicMods?.logic?.findActiveLyricIndex) {
+      return _musicMods.logic.findActiveLyricIndex(lines, timeSec);
+    }
+    return -1;
+  }
+
+  function getSourceBadgeMeta(activeEngine, streamSource, verifiedMatch) {
+    if (_musicMods?.logic?.getAudioSourceBadgeMeta) {
+      return _musicMods.logic.getAudioSourceBadgeMeta(activeEngine, streamSource, verifiedMatch);
+    }
+    return { label: 'Audio BG', tone: 'bg', title: 'Audio latar belakang' };
+  }
+
   function getRepeatLabel(mode) {
     if (mode === 'one') return 'Ulang 1 Lagu';
     if (mode === 'off') return 'Ulang Mati';
@@ -3478,6 +3509,14 @@ export function createToolsHubController({
       : mState.currentTrack
       ? 'Dijeda'
       : 'Siap Putar';
+    const eqState = mState.eqState || { enabled: false, presetId: 'flat', gains: [0, 0, 0, 0, 0] };
+    const eqBands = getMusicEqBands();
+    const eqPresets = getMusicEqPresets();
+    const lyricsState = mState.lyricsState || { loading: false, ok: false, synced: false, lines: [], sourceLabel: '' };
+    const activeLyricIdx = lyricsState.synced ? getActiveLyricIdx(lyricsState.lines, cur) : -1;
+    const sourceBadge = getSourceBadgeMeta(mState.activeEngine, mState.streamSource, mState.verifiedMatch !== false);
+    const safeVideoId = /^[a-zA-Z0-9_-]{11}$/.test(String(active?.videoId || '')) ? String(active.videoId) : '';
+    const showVideoPreview = Boolean(mState.videoPreviewEnabled && safeVideoId);
 
     return `
       <div class="ytm-stage-card ${mState.isPlaying ? 'is-playing' : ''}" id="music-hub-stage-slot">
@@ -3526,6 +3565,40 @@ export function createToolsHubController({
             </button>
             <button
               type="button"
+              id="music-hub-lyrics-btn"
+              class="ytm-chip-btn ${mState.lyricsEnabled ? 'is-active' : ''}"
+              data-music-control="true"
+              aria-pressed="${Boolean(mState.lyricsEnabled)}"
+              title="Tampilkan atau sembunyikan lirik real-time"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+              <span>${mState.lyricsEnabled ? 'Lirik ON' : 'Lirik'}</span>
+            </button>
+            <button
+              type="button"
+              id="music-hub-video-btn"
+              class="ytm-chip-btn ${mState.videoPreviewEnabled ? 'is-active' : ''}"
+              data-music-control="true"
+              aria-pressed="${Boolean(mState.videoPreviewEnabled)}"
+              title="Tampilkan atau matikan pratinjau video resmi YouTube Music"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="m17 10 5-3v10l-5-3"/></svg>
+              <span>${mState.videoPreviewEnabled ? 'Video ON' : 'Video'}</span>
+            </button>
+            <button
+              type="button"
+              id="music-hub-eq-btn"
+              class="ytm-chip-btn ${toolState.musicEqOpen || eqState.enabled ? 'is-active' : ''}"
+              data-music-control="true"
+              aria-expanded="${Boolean(toolState.musicEqOpen)}"
+              aria-controls="music-hub-eq-panel"
+              title="Atur Equalizer 5-band audio"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+              <span>${eqState.enabled ? 'EQ ON' : 'EQ'}</span>
+            </button>
+            <button
+              type="button"
               id="music-hub-random-viral-btn"
               class="ytm-chip-btn"
               data-music-control="true"
@@ -3536,17 +3609,42 @@ export function createToolsHubController({
           </div>
         </div>
 
-        <div class="ytm-artwork-showcase">
-          <div class="ytm-art-frame ${mState.isPlaying ? 'is-playing' : ''}">
-            ${
-              active?.artwork
-                ? `<img src="${escapeHtml(active.artwork)}" alt="${escapeHtml(active.title)}" width="240" height="240" class="ytm-art-img" onerror="this.src='${escapeHtml(active.artworkFallback || '')}'" />`
-                : `<span class="ytm-art-fallback" aria-hidden="true">♪</span>`
-            }
-            <div class="ytm-eq-pill" aria-hidden="true">
-              <span></span><span></span><span></span><span></span>
-            </div>
-          </div>
+        <div class="ytm-artwork-showcase ${showVideoPreview ? 'has-video-preview' : ''}">
+          ${
+            showVideoPreview
+              ? `<div class="ytm-video-preview-wrap" id="music-hub-video-preview">
+                  <iframe
+                    src="https://www.youtube-nocookie.com/embed/${escapeHtml(safeVideoId)}?rel=0&amp;modestbranding=1&amp;playsinline=1&amp;mute=1&amp;autoplay=1"
+                    title="Pratinjau Video ${escapeHtml(active?.title || 'YouTube Music')}"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowfullscreen
+                    loading="lazy"
+                    referrerpolicy="strict-origin-when-cross-origin"
+                    class="ytm-video-preview-iframe"
+                  ></iframe>
+                  <div class="ytm-video-preview-bar">
+                    <span>Preview video bisu · Audio tetap jalan di latar belakang</span>
+                    <div class="ytm-video-preview-actions">
+                      ${
+                        active?.watchUrl
+                          ? `<a href="${escapeHtml(active.watchUrl)}" target="_blank" rel="noopener noreferrer" class="ytm-watch-pill">Buka di YT ↗</a>`
+                          : ''
+                      }
+                      <button type="button" id="music-hub-video-close-btn" class="ytm-chip-btn" data-music-control="true">Matikan Video</button>
+                    </div>
+                  </div>
+                </div>`
+              : `<div class="ytm-art-frame ${mState.isPlaying ? 'is-playing' : ''}">
+                  ${
+                    active?.artwork
+                      ? `<img src="${escapeHtml(active.artwork)}" alt="${escapeHtml(active.title)}" width="240" height="240" class="ytm-art-img" onerror="this.src='${escapeHtml(active.artworkFallback || '')}'" />`
+                      : `<span class="ytm-art-fallback" aria-hidden="true">♪</span>`
+                  }
+                  <div class="ytm-eq-pill" aria-hidden="true">
+                    <span></span><span></span><span></span><span></span>
+                  </div>
+                </div>`
+          }
 
           <div class="ytm-track-header">
             <div class="ytm-track-titles">
@@ -3559,6 +3657,7 @@ export function createToolsHubController({
             </div>
             <div class="ytm-track-badges">
               <span class="ytm-queue-pill mono-num">${posNum} / ${totalNum}</span>
+              <span class="ytm-source-pill is-${escapeHtml(sourceBadge.tone)}" title="${escapeHtml(sourceBadge.title)}">${escapeHtml(sourceBadge.label)}</span>
               ${queueLabel ? `<span class="ytm-queue-pill is-mode">${escapeHtml(queueLabel)}</span>` : ''}
               ${
                 active?.watchUrl
@@ -3790,6 +3889,100 @@ export function createToolsHubController({
                   </div>
                 `;
               })()
+            : ''
+        }
+
+        ${
+          toolState.musicEqOpen
+            ? `<section class="ytm-eq-panel" id="music-hub-eq-panel" aria-label="Equalizer Audio 5-Band" data-music-control="true">
+                <div class="ytm-eq-panel-head">
+                  <div class="ytm-eq-title-group">
+                    <strong>Equalizer Audio 5-Band</strong>
+                    <span class="ytm-eq-preset-label">${escapeHtml(eqState.presetId === 'custom' ? 'Kustom' : (eqPresets.find((p) => p.id === eqState.presetId)?.label || 'Normal'))}</span>
+                  </div>
+                  <div class="ytm-eq-head-actions">
+                    <button type="button" id="music-hub-eq-toggle" class="ytm-chip-btn ${eqState.enabled ? 'is-active' : ''}" data-music-control="true" aria-pressed="${Boolean(eqState.enabled)}">
+                      ${eqState.enabled ? 'Aktif' : 'Nonaktif'}
+                    </button>
+                    <button type="button" id="music-hub-eq-reset-btn" class="ytm-chip-btn" data-music-control="true">Reset</button>
+                    <button type="button" id="music-hub-eq-close-btn" class="ytm-row-action-btn" data-music-control="true" aria-label="Tutup panel Equalizer">✕</button>
+                  </div>
+                </div>
+                <div class="ytm-eq-presets" role="group" aria-label="Preset Equalizer">
+                  ${eqPresets
+                    .map(
+                      (p) => `<button type="button" class="ytm-eq-preset-btn ${eqState.presetId === p.id && eqState.enabled ? 'is-active' : ''}" data-hub-eq-preset="${escapeHtml(p.id)}" data-music-control="true">${escapeHtml(p.label)}</button>`
+                    )
+                    .join('')}
+                </div>
+                <div class="ytm-eq-bands">
+                  ${eqBands
+                    .map((band, i) => {
+                      const val = Number(eqState.gains?.[i] ?? 0);
+                      const valText = `${val > 0 ? '+' : ''}${val.toFixed(1).replace('.0', '')} dB`;
+                      return `
+                        <div class="ytm-eq-band-col">
+                          <span class="ytm-eq-band-val mono-num" data-hub-eq-val="${i}">${escapeHtml(valText)}</span>
+                          <div class="ytm-eq-slider-wrap">
+                            <input
+                              type="range"
+                              class="ytm-eq-slider"
+                              data-hub-eq-band="${i}"
+                              data-music-control="true"
+                              min="-12"
+                              max="12"
+                              step="0.5"
+                              value="${val}"
+                              aria-label="Frekuensi ${escapeHtml(band.label)} (${escapeHtml(band.name)})"
+                            />
+                          </div>
+                          <span class="ytm-eq-band-freq">${escapeHtml(band.label)}</span>
+                          <span class="ytm-eq-band-name">${escapeHtml(band.name)}</span>
+                        </div>
+                      `;
+                    })
+                    .join('')}
+                </div>
+                ${
+                  mState.eqSupported === false
+                    ? `<p class="ytm-eq-note" role="status">Equalizer berlaku penuh pada stream Audio BG Terverifikasi &amp; proxy. Sumber audio eksternal saat ini membatasi pemrosesan EQ browser.</p>`
+                    : `<p class="ytm-eq-note">Perubahan frekuensi berlaku langsung pada lagu yang sedang diputar tanpa menghentikan pemutaran latar belakang.</p>`
+                }
+              </section>`
+            : ''
+        }
+
+        ${
+          mState.lyricsEnabled
+            ? `<section class="ytm-lyrics-panel" id="music-hub-lyrics-panel" aria-label="Lirik Lagu Real-Time" data-music-control="true">
+                <div class="ytm-lyrics-head">
+                  <div class="ytm-lyrics-title-group">
+                    <strong>Lirik Real-Time</strong>
+                    <span class="ytm-lyrics-source">${escapeHtml(lyricsState.sourceLabel || 'YouTube Music')}</span>
+                  </div>
+                  <div class="ytm-lyrics-actions">
+                    <button type="button" id="music-hub-lyrics-refresh-btn" class="ytm-chip-btn" data-music-control="true" title="Muat ulang lirik lagu">Muat Ulang</button>
+                    <button type="button" id="music-hub-lyrics-close-btn" class="ytm-chip-btn" data-music-control="true">Matikan</button>
+                  </div>
+                </div>
+                <div class="ytm-lyrics-scroll" id="music-hub-lyrics-scroll">
+                  ${
+                    lyricsState.loading
+                      ? `<div class="ytm-lyrics-empty">Mengambil lirik resmi dari YouTube Music...</div>`
+                      : !lyricsState.ok || !Array.isArray(lyricsState.lines) || lyricsState.lines.length === 0
+                      ? `<div class="ytm-lyrics-empty">${escapeHtml(lyricsState.error || 'Lirik resmi belum tersedia untuk lagu ini.')}</div>`
+                      : lyricsState.lines
+                          .map((line, idx) => {
+                            const hasTime = lyricsState.synced && Number.isFinite(Number(line?.timeSec));
+                            const isActive = hasTime && idx === activeLyricIdx;
+                            return hasTime
+                              ? `<button type="button" class="ytm-lyric-line is-synced ${isActive ? 'is-active' : ''}" data-hub-lyric-seek="${Number(line.timeSec)}" data-lyric-idx="${idx}" data-music-control="true">${escapeHtml(line.text)}</button>`
+                              : `<p class="ytm-lyric-line" data-lyric-idx="${idx}">${escapeHtml(line.text)}</p>`;
+                          })
+                          .join('')
+                  }
+                </div>
+              </section>`
             : ''
         }
 
@@ -4217,6 +4410,26 @@ export function createToolsHubController({
     }
     if (curEl) curEl.textContent = formatAudioTime(cur);
     if (durEl) durEl.textContent = formatAudioTime(dur);
+
+    if (mState.lyricsEnabled && mState.lyricsState?.synced && Array.isArray(mState.lyricsState.lines)) {
+      const scrollBox = rootEl.querySelector('#music-hub-lyrics-scroll');
+      if (scrollBox) {
+        const nextIdx = getActiveLyricIdx(mState.lyricsState.lines, cur);
+        const prevActive = scrollBox.querySelector('.ytm-lyric-line.is-active');
+        const prevIdx = prevActive ? Number(prevActive.getAttribute('data-lyric-idx')) : -1;
+        if (nextIdx !== prevIdx) {
+          prevActive?.classList.remove('is-active');
+          if (nextIdx >= 0) {
+            const targetEl = scrollBox.querySelector(`[data-lyric-idx="${nextIdx}"]`);
+            if (targetEl) {
+              targetEl.classList.add('is-active');
+              const targetTop = targetEl.offsetTop - scrollBox.clientHeight / 2 + targetEl.clientHeight / 2;
+              scrollBox.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+            }
+          }
+        }
+      }
+    }
   }
 
   function refreshMusicHubPanels(ctrl) {
@@ -4352,6 +4565,76 @@ export function createToolsHubController({
     rootEl.querySelector('#music-hub-random-viral-btn')?.addEventListener('click', (e) => {
       e.stopPropagation();
       ctrl.playNext({ reason: 'any-button-click' });
+    });
+
+    rootEl.querySelector('#music-hub-lyrics-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const on = ctrl.toggleLyrics?.();
+      onToast(on ? 'Lirik real-time diaktifkan.' : 'Lirik dimatikan.');
+    });
+    rootEl.querySelector('#music-hub-lyrics-close-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      ctrl.setLyricsEnabled?.(false);
+    });
+    rootEl.querySelector('#music-hub-lyrics-refresh-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      ctrl.refreshLyrics?.();
+    });
+    rootEl.querySelectorAll('[data-hub-lyric-seek]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const sec = Number(btn.getAttribute('data-hub-lyric-seek'));
+        if (Number.isFinite(sec) && sec >= 0) {
+          ctrl.seekToSeconds?.(sec);
+        }
+      });
+    });
+
+    rootEl.querySelector('#music-hub-video-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const on = ctrl.toggleVideoPreview?.();
+      onToast(on ? 'Preview video YT Music diaktifkan (bisu agar audio latar tidak bentrok).' : 'Preview video dimatikan.');
+    });
+    rootEl.querySelector('#music-hub-video-close-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      ctrl.setVideoPreviewEnabled?.(false);
+    });
+
+    rootEl.querySelector('#music-hub-eq-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toolState.musicEqOpen = !toolState.musicEqOpen;
+      refreshMusicHubPanels(ctrl);
+    });
+    rootEl.querySelector('#music-hub-eq-close-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toolState.musicEqOpen = false;
+      refreshMusicHubPanels(ctrl);
+    });
+    rootEl.querySelector('#music-hub-eq-toggle')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const on = ctrl.setEqEnabled?.(!(ctrl.getState().eqState?.enabled));
+      onToast(on ? 'Equalizer 5-band diaktifkan.' : 'Equalizer dinonaktifkan.');
+    });
+    rootEl.querySelector('#music-hub-eq-reset-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      ctrl.resetEq?.();
+      onToast('Equalizer dikembalikan ke Normal (0 dB).');
+    });
+    rootEl.querySelectorAll('[data-hub-eq-preset]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const presetId = btn.getAttribute('data-hub-eq-preset');
+        if (presetId) ctrl.setEqPreset?.(presetId);
+      });
+    });
+    rootEl.querySelectorAll('[data-hub-eq-band]').forEach((slider) => {
+      slider.addEventListener('input', () => {
+        const idx = Number(slider.getAttribute('data-hub-eq-band'));
+        const val = Number(slider.value);
+        ctrl.setEqBandGain?.(idx, val);
+        const valEl = rootEl.querySelector(`[data-hub-eq-val="${idx}"]`);
+        if (valEl) valEl.textContent = `${val > 0 ? '+' : ''}${val.toFixed(1).replace('.0', '')} dB`;
+      });
     });
 
     rootEl.querySelector('#music-hub-watchlater-btn')?.addEventListener('click', (e) => {
@@ -5722,11 +6005,25 @@ export function createToolsHubController({
             const stageWrap = rootEl.querySelector('.music-hub-stage-wrap');
             const catSlot = rootEl.querySelector('#music-hub-category-slot');
             const queueWrap = rootEl.querySelector('#music-hub-queue-wrap');
+            const interactingWithEqSlider = Boolean(activeEl?.matches?.('[data-hub-eq-band]'));
+            if (kind === 'eq' && interactingWithEqSlider) {
+              const presetLabelEl = rootEl.querySelector('.ytm-eq-preset-label');
+              if (presetLabelEl) presetLabelEl.textContent = 'Kustom';
+              rootEl.querySelectorAll('[data-hub-eq-preset].is-active').forEach((b) => b.classList.remove('is-active'));
+              const toggleBtn = rootEl.querySelector('#music-hub-eq-toggle');
+              if (toggleBtn && nextState.eqState?.enabled) {
+                toggleBtn.classList.add('is-active');
+                toggleBtn.textContent = 'Aktif';
+                toggleBtn.setAttribute('aria-pressed', 'true');
+              }
+              return;
+            }
             if (
               stageWrap &&
               kind !== 'trends' &&
               !isHubSeeking &&
               !typingInStagePicker &&
+              !interactingWithEqSlider &&
               activeEl?.id !== 'music-hub-volume-slider'
             ) {
               stageWrap.innerHTML = buildMusicHubStageHtml(nextState);

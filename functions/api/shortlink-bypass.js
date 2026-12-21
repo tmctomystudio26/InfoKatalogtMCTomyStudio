@@ -1352,6 +1352,53 @@ async function queryUnshortenMe(targetUrl, timeoutMs = FAST_API_TIMEOUT_MS) {
   }
 }
 
+async function queryBypassVipApi(targetUrl, timeoutMs = FAST_API_TIMEOUT_MS) {
+  const started = Date.now();
+  try {
+    const res = await fetchJsonSafe(
+      `https://api.bypass.vip/bypass?url=${encodeURIComponent(targetUrl)}`,
+      timeoutMs
+    );
+    const candidate = String(
+      res.json?.result ||
+        res.json?.destination ||
+        res.json?.url ||
+        res.json?.data?.result ||
+        ''
+    ).trim();
+    const isSuccess =
+      res.ok &&
+      candidate &&
+      /^https?:\/\//i.test(candidate) &&
+      res.json?.status !== 'error' &&
+      !isBogusBypassCandidate(candidate, targetUrl) &&
+      normalizeHost(new URL(candidate).hostname) !== normalizeHost(new URL(targetUrl).hostname);
+    const check = isSuccess ? isPublicSafeUrl(candidate) : { safe: false };
+    return {
+      engineId: 'bypass-vip-api',
+      name: 'Bypass.VIP Fast API',
+      category: 'public-api',
+      ok: Boolean(isSuccess && check.safe),
+      resolvedUrl: isSuccess && check.safe ? check.url : '',
+      latencyMs: Date.now() - started,
+      note:
+        isSuccess && check.safe
+          ? 'Berhasil ditembus lewat Bypass.VIP'
+          : 'Tidak dapat ditembus mesin Bypass.VIP',
+    };
+  } catch {
+    return {
+      engineId: 'bypass-vip-api',
+      name: 'Bypass.VIP Fast API',
+      category: 'public-api',
+      ok: false,
+      resolvedUrl: '',
+      latencyMs: Date.now() - started,
+      note: 'Mesin sedang sibuk',
+    };
+  }
+}
+
 async function queryJinaReaderFallback(targetUrl) {
   const started = Date.now();
   try {
@@ -1423,6 +1470,7 @@ async function runStageEngines(targetUrl, deadlineMs = Date.now() + 14000) {
   const nativePromise = queryNativeServiceSolver(targetUrl);
   const trwPromise = queryTrwBypassApi(targetUrl, timeoutMs);
   const bypassXPromise = queryBypassXApi(targetUrl, timeoutMs);
+  const bypassVipPromise = queryBypassVipApi(targetUrl, timeoutMs);
   const unMePromise = queryUnshortenMe(targetUrl, FAST_API_TIMEOUT_MS);
 
   // Wait for Edge Tracer first: if Edge already advanced cleanly OR already resolved past a multi-hop
@@ -1442,7 +1490,7 @@ async function runStageEngines(targetUrl, deadlineMs = Date.now() + 14000) {
       edgeTrace.resolvedUrl !== targetUrl
   );
 
-  const [nativeRes, trwRes, bypassXRes, unMeRes] =
+  const [nativeRes, trwRes, bypassXRes, bypassVipRes, unMeRes] =
     edgeAlreadyClean || edgeFoundNextStage
       ? await Promise.all([
         raceWithGrace(nativePromise, FAST_RACE_GRACE_MS, {
@@ -1469,6 +1517,14 @@ async function runStageEngines(targetUrl, deadlineMs = Date.now() + 14000) {
           resolvedUrl: '',
           note: 'Sudah diselesaikan Edge Tracer',
         }),
+        raceWithGrace(bypassVipPromise, FAST_RACE_GRACE_MS, {
+          engineId: 'bypass-vip-api',
+          name: 'Bypass.VIP Fast API',
+          category: 'public-api',
+          ok: false,
+          resolvedUrl: '',
+          note: 'Sudah diselesaikan Edge Tracer',
+        }),
         raceWithGrace(unMePromise, FAST_RACE_GRACE_MS, {
           engineId: 'unshorten-me',
           name: 'Unshorten.me Public API',
@@ -1478,7 +1534,7 @@ async function runStageEngines(targetUrl, deadlineMs = Date.now() + 14000) {
           note: 'Sudah diselesaikan Edge Tracer',
         }),
       ])
-    : await Promise.all([nativePromise, trwPromise, bypassXPromise, unMePromise]);
+    : await Promise.all([nativePromise, trwPromise, bypassXPromise, bypassVipPromise, unMePromise]);
 
   const engines = [
     {
@@ -1498,6 +1554,7 @@ async function runStageEngines(targetUrl, deadlineMs = Date.now() + 14000) {
     nativeRes,
     trwRes,
     bypassXRes,
+    bypassVipRes,
     unMeRes,
   ];
 

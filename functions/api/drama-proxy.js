@@ -14,18 +14,18 @@ const YT_WEB_CLIENT_VERSION = '2.20261101.00.00';
 
 const SHOPEE_DISCOVERY_QUERIES = [
   'short drama shopee full episode sub indo',
-  'ShopeeDrama sub indo full',
-  'Shopee Indonesia drama pendek episode',
-  'short drama sub indo full gratis',
-  'drama pendek china full episode sub indo terbaru',
-  'Shopee Video short drama cinta sub indo',
+  'ShopeeDrama Indonesia full episode',
+  'drama pendek shopee cinta ceo sub indo',
+  'drama china pendek full episode sub indo dub indo',
+  'Shopee Video short drama full gratis',
+  'kompilasi drama pendek shopee sub indo',
 ];
 
 const NON_DRAMA_OR_PAID_RE =
-  /\b(?:cara\s+(?:daftar|nonton|akses|pakai|mengaktifkan|dapat)|daftar shopee|shopee affiliate|affiliate program|penghasil uang|dapat(?:kan)? koin|koin shopee|shopee paylater|spaylater|tutorial shopee|bongkar rahasia|apa itu fitur|belanja instant|flash sale|unboxing|review produk|kode promo|voucher gratis ongkir|trailer saja|teaser only|berbayar|beli koin|unlock\s+coins?|isi saldo|vip only|subscribers only)\b/i;
+  /\b(?:cara\s+(?:daftar|nonton|akses|pakai|mengaktifkan|dapat)|daftar shopee|shopee affiliate|affiliate program|penghasil uang|dapat(?:kan)? koin|koin shopee|shopee paylater|spaylater|tutorial shopee|bongkar rahasia|apa itu fitur|belanja instant|flash sale|unboxing|review produk|review aplikasi|keuntungannya|dibanding platform|kode promo|voucher gratis ongkir|trailer saja|teaser only|berbayar|beli koin|unlock\s+coins?|isi saldo|vip only|subscribers only|drakor|drama korea|korean drama|welcome to waikiki|running man|k-drama|kdrama)\b/i;
 
 const DRAMA_SIGNAL_RE =
-  /\b(?:drama|dracin|short\s*drama|mini\s*drama|episode|eps\.?|ep\s*\d+|full\s*movie|sub\s*indo|indosub|dub\s*indo|cerita\s*cinta|ceo|reinkarnasi|presdir|menantu|pengantin|tabib|dewa\s*perang|kerajaan|istri|suami|balas\s*dendam|miliarder|pewaris|bos|cinta|nikah)\b/i;
+  /\b(?:drama|dracin|short\s*drama|mini\s*drama|shopee\s*drama|episode|eps\.?|ep\s*\d+|full\s*movie|sub\s*indo|indosub|dub\s*indo|cerita\s*cinta|ceo|reinkarnasi|presdir|menantu|pengantin|tabib|dewa\s*perang|kerajaan|istri|suami|balas\s*dendam|miliarder|pewaris|bos|cinta|nikah)\b/i;
 
 const ALLOWED_IMAGE_HOST_SUFFIXES = [
   '.tiktokcdn.com',
@@ -192,6 +192,12 @@ export function isLikelyFreeShopeeDrama(item) {
     !/tutorial|affiliate|paylater|koin|belanja\s*instant/i.test(title);
   if (isOfficialShopeeDrama) return true;
   if (!DRAMA_SIGNAL_RE.test(hay)) return false;
+  // Require short-drama / dracin / full episode / compilation signal for non-official channels
+  const hasShortDramaContext =
+    /shopee|short\s*drama|mini\s*drama|dracin|drama\s*china|drama\s*pendek|kompilasi|compilation|dub\s*indo|full\s*ep(?:isode)?/i.test(
+      hay
+    );
+  if (!hasShortDramaContext) return false;
   // Require episode/compilation duration >= 3 minutes for non-official drama uploads
   if (dur > 0 && dur < 180) return false;
   return true;
@@ -373,6 +379,7 @@ async function handleShopeeFeedAction(url) {
       page,
       query: q,
       updatedAt: Date.now(),
+      hasMore: merged.length >= 6 && page < 6,
       items: merged,
     },
     200,

@@ -21,7 +21,7 @@ import {
   transcodeAudioWithWebAudioAndLame,
   transcodeWithFfmpeg,
   verifyPlayableMediaBlob,
-} from './media-engine.js?v=113';
+} from './media-engine.js?v=128';
 import {
   buildFaithfulHtmlFromRichModel,
   buildFaithfulPdfFromRenderedPages,

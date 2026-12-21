@@ -116,10 +116,8 @@ export function buildFfmpegVideoCompressArgs(
   const safeW = Math.max(2, Math.round(Number(targetWidth) / 2) * 2);
   const safeH = Math.max(2, Math.round(Number(targetHeight) / 2) * 2);
 
-  const scaleFilter =
-    methodId === 'ai-hybrid-super' || methodId === 'ultra-perceptual-avif'
-      ? `scale=w='min(iw,${safeW})':h='min(ih,${safeH})':force_original_aspect_ratio=decrease:flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2`
-      : `scale=w='min(iw,${safeW})':h='min(ih,${safeH})':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`;
+  // Use fast_bilinear inside browser single-thread WASM to avoid severe CPU slowdown from Lanczos on large HD videos
+  const scaleFilter = `scale=w='min(iw,${safeW})':h='min(ih,${safeH})':force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2`;
 
   return [
     '-i',
@@ -134,6 +132,8 @@ export function buildFfmpegVideoCompressArgs(
     'libx264',
     '-preset',
     'ultrafast',
+    '-tune',
+    'zerolatency',
     '-crf',
     String(crf),
     '-maxrate',
@@ -464,12 +464,12 @@ export async function transcodeAudioWithWebAudioAndLame({
       if (encoded.length > 0) {
         mp3Chunks.push(new Uint8Array(encoded));
       }
-      if ((i / blockSize) % 40 === 0) {
+      if ((i / blockSize) % 160 === 0) {
         const ratio = i / Math.max(1, totalSamples);
         onProgress({
           phase: 'lame-encode',
           percent: Math.min(92, Math.max(35, Math.round(35 + ratio * 57))),
-          label: `Mengodekan frame MPEG-1 Layer III (.mp3) ${Math.round(ratio * 100)}%...`,
+          label: `Mengodekan MP3 ${Math.round(ratio * 100)}% (pemrosesan lokal cepat)...`,
         });
         await new Promise((r) => setTimeout(r, 0));
       }
@@ -505,10 +505,19 @@ export async function transcodeAudioWithWebAudioAndLame({
 /**
  * Real video compression via FFmpeg WASM (H.264 + AAC faststart), with MediaRecorder fallback.
  */
-export async function compressVideoWithRealEngine(file, plan, onProgress = () => {}) {
+export async function compressVideoWithRealEngine(file, plan, onProgress = () => {}, options = {}) {
   const rawBuffer = await file.arrayBuffer();
   const extMatch = String(file.name || '').match(/\.([a-z0-9]+)$/i);
   const srcExt = extMatch ? extMatch[1].toLowerCase() : 'mp4';
+  const startedAt = Date.now();
+  const signal = options?.signal || null;
+
+  const formatElapsed = () => {
+    const s = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  };
 
   try {
     const ffmpeg = await getFfmpegEngine(onProgress);
@@ -516,22 +525,45 @@ export async function compressVideoWithRealEngine(file, plan, onProgress = () =>
     const inName = `comp_in_${uid}.${srcExt}`;
     const outName = `comp_out_${uid}.mp4`;
 
+    let lastPct = 46;
+    let lastProgressAt = Date.now();
+
     const progressHandler = ({ progress }) => {
       const p = Number(progress);
       if (Number.isFinite(p) && p >= 0 && p <= 1) {
-        const pct = Math.min(94, Math.max(46, Math.round(46 + p * 48)));
+        lastPct = Math.min(94, Math.max(46, Math.round(46 + p * 48)));
+        lastProgressAt = Date.now();
         onProgress({
           phase: 'ffmpeg-compress',
-          percent: pct,
-          label: `Mengompresi frame video H.264 (${Math.round(p * 100)}%)...`,
+          percent: lastPct,
+          label: `Mengompresi video H.264 (${Math.round(p * 100)}% · ${formatElapsed()})...`,
         });
       }
     };
 
+    const heartbeatTimer = setInterval(() => {
+      if (signal?.aborted) {
+        try {
+          ffmpeg.terminate?.();
+        } catch {
+          // Ignore terminate error
+        }
+        return;
+      }
+      if (Date.now() - lastProgressAt >= 2800) {
+        const sizeNote = file.size > 20 * 1024 * 1024 ? ' · file besar diproses lokal oleh CPU perangkat' : '';
+        onProgress({
+          phase: 'ffmpeg-compress',
+          percent: Math.min(93, lastPct),
+          label: `Sedang memproses frame video (${formatElapsed()})${sizeNote}...`,
+        });
+      }
+    }, 2200);
+
     ffmpeg.on('progress', progressHandler);
     try {
       await ffmpeg.writeFile(inName, new Uint8Array(rawBuffer));
-      let args = buildFfmpegVideoCompressArgs(inName, outName, {
+      const args = buildFfmpegVideoCompressArgs(inName, outName, {
         methodId: plan.methodId,
         targetWidth: plan.targetWidth,
         targetHeight: plan.targetHeight,
@@ -540,28 +572,34 @@ export async function compressVideoWithRealEngine(file, plan, onProgress = () =>
         tighterPass: false,
       });
 
-      let exitCode = await ffmpeg.exec(args);
+      const exitCode = await ffmpeg.exec(args);
       if (exitCode !== 0) {
         throw new Error(`FFmpeg video compression gagal (kode ${exitCode})`);
       }
 
       let outBytes = await ffmpeg.readFile(outName);
-      if (outBytes instanceof Uint8Array && outBytes.byteLength >= file.size) {
+      // Only attempt a 2nd tighter pass for SMALL clips (<= 8 MB) so large videos NEVER stall twice as long!
+      if (
+        outBytes instanceof Uint8Array &&
+        outBytes.byteLength >= file.size &&
+        file.size <= 8 * 1024 * 1024 &&
+        !signal?.aborted
+      ) {
         onProgress({
           phase: 'ffmpeg-compress-pass2',
-          percent: 78,
-          label: 'Video sudah padat — menjalankan optimasi bitrate lanjutan...',
+          percent: 82,
+          label: `Video sudah padat — optimasi cepat tahap 2 (${formatElapsed()})...`,
         });
-        args = buildFfmpegVideoCompressArgs(inName, outName, {
+        const pass2Args = buildFfmpegVideoCompressArgs(inName, outName, {
           methodId: plan.methodId,
           targetWidth: plan.targetWidth,
           targetHeight: plan.targetHeight,
-          targetVideoMbps: Math.max(1.2, (plan.aiMaxVideoMbps || plan.targetVideoMbps || 4) * 0.6),
+          targetVideoMbps: Math.max(1.0, (plan.aiMaxVideoMbps || plan.targetVideoMbps || 4) * 0.6),
           overrideCrf: plan.aiVideoCrf || null,
           tighterPass: true,
         });
-        exitCode = await ffmpeg.exec(args);
-        if (exitCode === 0) {
+        const pass2Exit = await ffmpeg.exec(pass2Args);
+        if (pass2Exit === 0) {
           const pass2Bytes = await ffmpeg.readFile(outName);
           if (pass2Bytes instanceof Uint8Array && pass2Bytes.byteLength > 256 && pass2Bytes.byteLength < outBytes.byteLength) {
             outBytes = pass2Bytes;
@@ -582,9 +620,10 @@ export async function compressVideoWithRealEngine(file, plan, onProgress = () =>
       return {
         blob: finalBlob,
         ext: 'mp4',
-        engineLabel: 'FFmpeg WebAssembly H.264 / AAC Real Transcoder',
+        engineLabel: `FFmpeg WASM H.264 Cepat (${formatElapsed()})`,
       };
     } finally {
+      clearInterval(heartbeatTimer);
       ffmpeg.off('progress', progressHandler);
       try {
         await ffmpeg.deleteFile(inName);

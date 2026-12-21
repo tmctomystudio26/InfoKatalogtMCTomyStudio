@@ -20,8 +20,8 @@ import {
   toggleBlockedNumber,
   upsertCheckHistory,
   upsertCommunityTag,
-} from './phone-logic.js?v=113';
-import { runCollaborativePhoneLookup } from './phone-engine.js?v=113';
+} from './phone-logic.js?v=128';
+import { runCollaborativePhoneLookup } from './phone-engine.js?v=128';
 
 const VAULT_STORAGE_KEY = 'manifestudio_callerid_vault_v1';
 
@@ -340,6 +340,14 @@ export function createCallerIdController({ onToast = () => {} } = {}) {
           </div>
 
           <p class="cid-verdict-summary">${escapeHtml(summary.verdictSummary)}</p>
+          ${
+            summary.verificationTierLabel
+              ? `<div class="cid-accuracy-note is-${escapeHtml(summary.verificationTier || 'unindexed_private')}" data-testid="callerid-accuracy-note">
+                  <strong>Sumber Verifikasi: ${escapeHtml(summary.verificationTierLabel)}</strong>
+                  ${summary.sourceTransparencyNote ? `<span>${escapeHtml(summary.sourceTransparencyNote)}</span>` : ''}
+                </div>`
+              : ''
+          }
 
           ${
             officialMatch

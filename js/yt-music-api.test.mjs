@@ -6,16 +6,25 @@ import {
   isAllowedAudioProxyUrl,
   mergeYtAndYtmSearchItems,
   parseFlexibleDurationSeconds,
+  parseSyncedLrcLines,
   parseYoutubeWebSearchItems,
   parseYtmInnerTubeItems,
   scoreAudioCandidateMatch,
 } from '../functions/api/yt-music.js';
 import {
+  EQ_BANDS,
+  EQ_PRESETS,
   buildDailyFreshTrackPool,
+  clampEqGainDb,
+  findActiveLyricIndex,
+  getAudioSourceBadgeMeta,
   getLocalDateKey,
   isBlockedAudioWrapperUrl,
+  isCorsSafeForWebAudioEq,
   isHlsAudioStreamUrl,
+  normalizeEqState,
   parseDurationSeconds,
+  parseSyncedLrc,
   resolveEffectiveAutoClickPlay,
   resolveSiteMusicAutoPlayPolicy,
   serializeAutoClickPlayPreference,
@@ -447,5 +456,63 @@ test('Admin music autoPlayOnInteraction policy overrides stale visitor defaults 
     }),
     false
   );
+});
+
+test('scoreAudioCandidateMatch strictly rejects third-party pipe-credited covers and mismatched durations', () => {
+  const coverScore = scoreAudioCandidateMatch(
+    { title: 'Evaluasi', artist: 'Hindia', duration: 231 },
+    { title: 'Evaluasi - Hindia | Arif Project', artist: 'Arif Project', duration: 196 }
+  );
+  assert.equal(coverScore, 0, `Expected 0 for pipe-credited cover, got ${coverScore}`);
+
+  const karaokeScore = scoreAudioCandidateMatch(
+    { title: 'Evaluasi', artist: 'Hindia', duration: 231 },
+    { title: 'Evaluasi Karaoke Instrumental', artist: 'Karaoke Channel', duration: 231 }
+  );
+  assert.equal(karaokeScore, 0, `Expected 0 for karaoke candidate, got ${karaokeScore}`);
+
+  const exactScore = scoreAudioCandidateMatch(
+    { title: 'Evaluasi', artist: 'Hindia', duration: 231 },
+    { title: 'Evaluasi', artist: 'Hindia', duration: 231 }
+  );
+  assert.ok(exactScore >= 70, `Expected high score for exact official track, got ${exactScore}`);
+});
+
+test('synced LRC parsers and findActiveLyricIndex work consistently on server and client', () => {
+  const sample = `[00:12.50] Baris pertama\n[00:20.00] Baris kedua\n[01:05.25] Baris ketiga`;
+  const serverLines = parseSyncedLrcLines(sample);
+  const clientLines = parseSyncedLrc(sample);
+  assert.deepEqual(serverLines, clientLines);
+  assert.equal(serverLines.length, 3);
+  assert.equal(serverLines[0].timeSec, 12.5);
+  assert.equal(serverLines[2].timeSec, 65.25);
+
+  assert.equal(findActiveLyricIndex(clientLines, 5), -1);
+  assert.equal(findActiveLyricIndex(clientLines, 12.5), 0);
+  assert.equal(findActiveLyricIndex(clientLines, 24), 1);
+  assert.equal(findActiveLyricIndex(clientLines, 90), 2);
+});
+
+test('5-band Equalizer helpers, CORS safety check, and audio source badge metadata behave correctly', () => {
+  assert.equal(EQ_BANDS.length, 5);
+  assert.ok(EQ_PRESETS.some((p) => p.id === 'bass'));
+  assert.equal(clampEqGainDb(25), 12);
+  assert.equal(clampEqGainDb(-25), -12);
+  assert.equal(clampEqGainDb(3.3), 3.5);
+  assert.equal(clampEqGainDb('bad'), 0);
+
+  const customState = normalizeEqState({ enabled: true, presetId: 'custom', gains: [5, 2, 0, -1, 4] });
+  assert.equal(customState.enabled, true);
+  assert.equal(customState.presetId, 'custom');
+  assert.deepEqual(customState.gains, [5, 2, 0, -1, 4]);
+
+  assert.equal(isCorsSafeForWebAudioEq('/api/yt-music?action=sc-media&u=abc', 'https://manifestudio.my.id'), true);
+  assert.equal(isCorsSafeForWebAudioEq('https://api.audius.co/v1/tracks/6xM2m/stream', 'https://manifestudio.my.id'), true);
+  assert.equal(isCorsSafeForWebAudioEq('https://rr1---sn.googlevideo.com/videoplayback', 'https://manifestudio.my.id'), false);
+
+  assert.equal(getAudioSourceBadgeMeta('yt-iframe', '', true).tone, 'native');
+  assert.equal(getAudioSourceBadgeMeta('audio', 'youtube-edge', true).tone, 'native');
+  assert.equal(getAudioSourceBadgeMeta('audio', 'soundcloud-mp3', true).tone, 'bg');
+  assert.equal(getAudioSourceBadgeMeta('audio', 'audius', false).tone, 'warn');
 });
 

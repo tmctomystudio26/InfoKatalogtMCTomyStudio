@@ -12,12 +12,15 @@
 
 import { shouldAllowAutoMusicTrigger } from './perf-guard.js?v=125';
 import {
+  EQ_BANDS,
+  EQ_PRESETS,
   MIN_FULL_TRACK_SECONDS,
   MUSIC_LIBRARY_STORAGE_KEY,
   addTrackToPlaylist,
   buildAudiusLookupQueries,
   buildCleanAudioLookupQuery,
   buildDailyFreshTrackPool,
+  clampEqGainDb,
   clampMusicFabPosition,
   computeSafeResumeSeconds,
   createUserPlaylist,
@@ -27,6 +30,7 @@ import {
   filterFullLengthTracks,
   filterPresetCategoryTracks,
   formatAudioTime,
+  getEqPresetGains,
   getLoadingProgressMeta,
   getLocalDateKey,
   getPopoverAnchorClasses,
@@ -34,6 +38,7 @@ import {
   getValidCachedStreamUrl,
   hasPendingSeekSettled,
   isBlockedAudioWrapperUrl,
+  isCorsSafeForWebAudioEq,
   isHlsAudioStreamUrl,
   isInstantAudioPreviewUrl,
   isMobileTouchPlatform,
@@ -42,6 +47,7 @@ import {
   isTrackInWatchLater,
   mergeRealtimeTrendCategories,
   needsCorsAnonymousAudio,
+  normalizeEqState,
   normalizeItunesTrack,
   normalizeMusicLibraryState,
   normalizeRepeatMode,
@@ -71,7 +77,7 @@ import {
   shouldStopSilentHoldAndPauseNotification,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=125';
+} from './music-logic.js?v=128';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -84,6 +90,9 @@ const MUSIC_STREAM_CACHE_KEY = 'manifestudio_music_stream_cache_v4';
 const MUSIC_DAILY_CHART_CACHE_KEY = 'manifestudio_music_daily_chart_v1';
 const MUSIC_HEADSET_MODE_KEY = 'manifestudio_music_headset_v1';
 const MUSIC_FAB_HIDDEN_KEY = 'manifestudio_music_fab_hidden_v1';
+const MUSIC_EQ_STORAGE_KEY = 'manifestudio_music_eq_v1';
+const MUSIC_LYRICS_ENABLED_KEY = 'manifestudio_music_lyrics_enabled_v1';
+const MUSIC_VIDEO_PREVIEW_KEY = 'manifestudio_music_video_preview_v1';
 
 // Same-origin Cloudflare Pages Edge API for YouTube Music Search, Daily Charts, and Background-Safe Audio Streams
 const YT_MUSIC_API_BASE = '/api/yt-music';
@@ -1223,6 +1232,10 @@ async function resolveEdgeAudioStream(track, timeoutMs = 7500) {
       if (Number(json?.duration) >= MIN_FULL_TRACK_SECONDS && (!track.duration || track.duration < MIN_FULL_TRACK_SECONDS)) {
         track.duration = Math.round(Number(json.duration));
       }
+      track.streamSource = String(json?.source || '');
+      track.matchedTitle = String(json?.matchedTitle || '');
+      track.matchedArtist = String(json?.matchedArtist || '');
+      track.verifiedMatch = Boolean(json?.verifiedMatch);
       return streamUrl;
     }
   } catch {
@@ -1601,6 +1614,45 @@ export function initMusicPlayer() {
   let lastAutoNextAt = 0;
   let lastFocusTransitionAt = 0;
   let autoResumeAttempts = 0;
+  let stallRecoverTimer = null;
+  let screenWakeLock = null;
+
+  // Equalizer (Web Audio 5-band BiquadFilterNode chain)
+  let eqState = normalizeEqState({ enabled: false, presetId: 'flat' });
+  try {
+    const savedEq = localStorage.getItem(MUSIC_EQ_STORAGE_KEY);
+    if (savedEq) eqState = normalizeEqState(JSON.parse(savedEq));
+  } catch {
+    eqState = normalizeEqState({ enabled: false, presetId: 'flat' });
+  }
+  let eqAudioCtx = null;
+  let eqSourceNode = null;
+  let eqFilterNodes = [];
+
+  // Lyrics & Video Preview user preferences (independently toggleable)
+  let lyricsEnabled = false;
+  let videoPreviewEnabled = false;
+  try {
+    lyricsEnabled = localStorage.getItem(MUSIC_LYRICS_ENABLED_KEY) === 'true';
+    videoPreviewEnabled = localStorage.getItem(MUSIC_VIDEO_PREVIEW_KEY) === 'true';
+  } catch {
+    lyricsEnabled = false;
+    videoPreviewEnabled = false;
+  }
+  const lyricsCache = new Map();
+  let lyricsFetchSerial = 0;
+  let lyricsState = {
+    trackId: '',
+    videoId: '',
+    loading: false,
+    ok: false,
+    synced: false,
+    source: 'none',
+    sourceLabel: '',
+    lines: [],
+    plainText: '',
+    error: '',
+  };
 
   const isDesktopBrowser =
     typeof navigator !== 'undefined'
@@ -1719,10 +1771,172 @@ export function initMusicPlayer() {
     }
   }
 
+  function saveEqState() {
+    try {
+      localStorage.setItem(MUSIC_EQ_STORAGE_KEY, JSON.stringify(eqState));
+    } catch {
+      // Ignore storage quota
+    }
+  }
+
+  function applyEqGainsToNodes() {
+    if (!eqFilterNodes || eqFilterNodes.length !== EQ_BANDS.length) return;
+    const isActive = Boolean(eqState.enabled);
+    for (let i = 0; i < EQ_BANDS.length; i += 1) {
+      const targetGain = isActive ? clampEqGainDb(eqState.gains[i]) : 0;
+      try {
+        eqFilterNodes[i].gain.value = targetGain;
+      } catch {
+        // Ignore AudioParam error
+      }
+    }
+  }
+
+  function ensureEqGraphAttached() {
+    if (typeof window === 'undefined') return false;
+    if (eqSourceNode && eqAudioCtx) {
+      if (eqAudioCtx.state === 'suspended') {
+        eqAudioCtx.resume().catch(() => {});
+      }
+      applyEqGainsToNodes();
+      return true;
+    }
+    if (!eqState.enabled) return false;
+    if (activeEngine !== 'audio-el') return false;
+    const currentSrc = activeAudioSourceUrl || audio.currentSrc || audio.src || '';
+    if (!isCorsSafeForWebAudioEq(currentSrc, window.location?.origin || '')) {
+      return false;
+    }
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return false;
+      eqAudioCtx = new AudioCtx();
+      eqSourceNode = eqAudioCtx.createMediaElementSource(audio);
+      eqFilterNodes = EQ_BANDS.map((band) => {
+        const f = eqAudioCtx.createBiquadFilter();
+        f.type = band.type;
+        f.frequency.value = band.freq;
+        f.Q.value = band.q || 1.0;
+        f.gain.value = 0;
+        return f;
+      });
+      let prev = eqSourceNode;
+      for (const node of eqFilterNodes) {
+        prev.connect(node);
+        prev = node;
+      }
+      prev.connect(eqAudioCtx.destination);
+      if (eqAudioCtx.state === 'suspended') {
+        eqAudioCtx.resume().catch(() => {});
+      }
+      applyEqGainsToNodes();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function getEqSupportedForCurrentSource() {
+    if (activeEngine !== 'audio-el') return false;
+    const src = activeAudioSourceUrl || audio.currentSrc || audio.src || '';
+    if (!src) return true; // Ready once an audio stream attaches
+    return isCorsSafeForWebAudioEq(src, typeof window !== 'undefined' ? window.location?.origin || '' : '');
+  }
+
+  async function acquireWakeLockIfPossible() {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.wakeLock || typeof document === 'undefined' || document.hidden) return;
+      if (screenWakeLock && !screenWakeLock.released) return;
+      screenWakeLock = await navigator.wakeLock.request('screen');
+      screenWakeLock.addEventListener?.('release', () => {
+        screenWakeLock = null;
+      });
+    } catch {
+      // Optional API; fail silently when unsupported or denied
+    }
+  }
+
+  function releaseWakeLock() {
+    try {
+      if (screenWakeLock && !screenWakeLock.released) {
+        screenWakeLock.release().catch(() => {});
+      }
+    } catch {
+      // Ignore
+    }
+    screenWakeLock = null;
+  }
+
+  async function fetchLyricsForTrack(track, { force = false } = {}) {
+    if (!track || (!track.videoId && !track.title)) return;
+    const cacheKey = track.videoId || `${track.title}::${track.artist}`;
+    if (!force && lyricsCache.has(cacheKey)) {
+      lyricsState = { ...lyricsCache.get(cacheKey), trackId: track.id, videoId: track.videoId || '', loading: false };
+      notifySubscribers('lyrics');
+      return;
+    }
+    const mySerial = ++lyricsFetchSerial;
+    lyricsState = {
+      trackId: track.id,
+      videoId: track.videoId || '',
+      loading: true,
+      ok: false,
+      synced: false,
+      source: 'none',
+      sourceLabel: 'Mengambil lirik real-time...',
+      lines: [],
+      plainText: '',
+      error: '',
+    };
+    notifySubscribers('lyrics');
+    try {
+      const params = new URLSearchParams({ action: 'lyrics' });
+      if (track.videoId) params.set('videoId', track.videoId);
+      if (track.title) params.set('title', String(track.title).slice(0, 140));
+      if (track.artist) params.set('artist', String(track.artist).slice(0, 90));
+      if (Number(track.duration) > 0) params.set('duration', String(Math.round(Number(track.duration))));
+      const json = await fetchJsonTimeout(`${YT_MUSIC_API_BASE}?${params.toString()}`, 8500);
+      if (mySerial !== lyricsFetchSerial) return;
+      const result = {
+        trackId: track.id,
+        videoId: track.videoId || '',
+        loading: false,
+        ok: Boolean(json?.ok && Array.isArray(json?.lines) && json.lines.length > 0),
+        synced: Boolean(json?.synced),
+        source: String(json?.source || 'none'),
+        sourceLabel: String(json?.sourceLabel || (json?.ok ? 'YouTube Music' : 'Lirik belum tersedia')),
+        lines: Array.isArray(json?.lines) ? json.lines : [],
+        plainText: String(json?.plainText || ''),
+        error: json?.ok ? '' : 'Lirik resmi belum tersedia untuk lagu ini.',
+      };
+      lyricsCache.set(cacheKey, result);
+      lyricsState = result;
+      notifySubscribers('lyrics');
+    } catch {
+      if (mySerial !== lyricsFetchSerial) return;
+      lyricsState = {
+        trackId: track.id,
+        videoId: track.videoId || '',
+        loading: false,
+        ok: false,
+        synced: false,
+        source: 'none',
+        sourceLabel: 'Gagal memuat lirik',
+        lines: [],
+        plainText: '',
+        error: 'Koneksi lirik sedang sibuk. Coba muat ulang.',
+      };
+      notifySubscribers('lyrics');
+    }
+  }
+
   function configureAudioCors(url) {
-    if (needsCorsAnonymousAudio(url)) {
+    if (
+      needsCorsAnonymousAudio(url) ||
+      (eqState.enabled && isCorsSafeForWebAudioEq(url, typeof window !== 'undefined' ? window.location?.origin || '' : ''))
+    ) {
       audio.crossOrigin = 'anonymous';
-    } else {
+    } else if (!eqSourceNode) {
       audio.removeAttribute('crossorigin');
     }
   }
@@ -2174,6 +2388,15 @@ export function initMusicPlayer() {
       canPrev: playHistory.length > 1 || activeList.length > 1,
       watchLater: musicLibrary.watchLater,
       playlists: musicLibrary.playlists,
+      eqState: { ...eqState, gains: [...eqState.gains] },
+      eqSupported: getEqSupportedForCurrentSource(),
+      lyricsEnabled,
+      videoPreviewEnabled,
+      lyricsState,
+      streamSource: currentTrack?.streamSource || '',
+      matchedTitle: currentTrack?.matchedTitle || '',
+      matchedArtist: currentTrack?.matchedArtist || '',
+      verifiedMatch: currentTrack?.verifiedMatch !== false,
     };
   }
 
@@ -2419,9 +2642,6 @@ export function initMusicPlayer() {
           ) {
             handoffToBackgroundSafeAudio('bg-watchdog-upgrade');
           }
-        } else if (!isSilentHold) {
-          // Ensure silent-hold bridge remains active while yt-iframe plays in foreground
-          startSilentHoldForBackgroundTransition({ force: true });
         }
         return;
       }
@@ -2539,18 +2759,21 @@ export function initMusicPlayer() {
   function syncMediaSession(track) {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !track) return;
     try {
+      const artUrl = track.artwork || track.artworkFallback || '';
+      const artwork = artUrl
+        ? [
+            { src: artUrl, sizes: '256x256', type: 'image/jpeg' },
+            { src: artUrl, sizes: '480x360', type: 'image/jpeg' },
+            { src: artUrl, sizes: '512x512', type: 'image/jpeg' },
+          ]
+        : [];
       navigator.mediaSession.metadata = new MediaMetadata({
         title: track.title,
         artist: track.artist,
         album: `${track.genre || 'Viral Indonesia'} · Manifestudio YT Music`,
-        artwork: [
-          {
-            src: track.artwork || track.artworkFallback,
-            sizes: '480x360',
-            type: 'image/jpeg',
-          },
-        ],
+        artwork,
       });
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
       navigator.mediaSession.setActionHandler('play', () => controller.play());
       navigator.mediaSession.setActionHandler('pause', () => controller.pause());
       navigator.mediaSession.setActionHandler('nexttrack', () => controller.playNext({ userInitiated: true }));
@@ -3091,6 +3314,13 @@ export function initMusicPlayer() {
     pushHistory(track);
     syncMediaSession(track);
     ensureBackgroundAudioKeepAlive();
+    acquireWakeLockIfPossible();
+    if (eqState.enabled) {
+      ensureEqGraphAttached();
+    }
+    if (lyricsEnabled) {
+      fetchLyricsForTrack(track);
+    }
     saveMusicSession({
       explicitPaused: false,
       wasPlaying: true,
@@ -4289,6 +4519,94 @@ export function initMusicPlayer() {
       return next.pipHeadsetMode;
     },
 
+    setEqEnabled(enabled) {
+      eqState = { ...eqState, enabled: Boolean(enabled) };
+      saveEqState();
+      if (eqState.enabled) {
+        ensureEqGraphAttached();
+      } else {
+        applyEqGainsToNodes();
+      }
+      notifySubscribers('eq');
+      return eqState.enabled;
+    },
+
+    setEqPreset(presetId) {
+      const validPreset = EQ_PRESETS.some((p) => p.id === presetId) ? presetId : 'flat';
+      eqState = {
+        ...eqState,
+        enabled: true,
+        presetId: validPreset,
+        gains: getEqPresetGains(validPreset),
+      };
+      saveEqState();
+      ensureEqGraphAttached();
+      applyEqGainsToNodes();
+      notifySubscribers('eq');
+      return { ...eqState };
+    },
+
+    setEqBandGain(index, gainDb) {
+      const idx = Number(index);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= EQ_BANDS.length) return;
+      const nextGains = [...eqState.gains];
+      nextGains[idx] = clampEqGainDb(gainDb);
+      eqState = { ...eqState, enabled: true, presetId: 'custom', gains: nextGains };
+      saveEqState();
+      ensureEqGraphAttached();
+      applyEqGainsToNodes();
+      notifySubscribers('eq');
+    },
+
+    resetEq() {
+      eqState = { ...eqState, presetId: 'flat', gains: getEqPresetGains('flat') };
+      saveEqState();
+      applyEqGainsToNodes();
+      notifySubscribers('eq');
+    },
+
+    setLyricsEnabled(enabled) {
+      lyricsEnabled = Boolean(enabled);
+      try {
+        localStorage.setItem(MUSIC_LYRICS_ENABLED_KEY, String(lyricsEnabled));
+      } catch {
+        // Ignore
+      }
+      const previewTrack = currentTrack || tracks[0] || null;
+      if (lyricsEnabled && previewTrack && lyricsState.trackId !== previewTrack.id) {
+        fetchLyricsForTrack(previewTrack);
+      }
+      notifySubscribers('lyrics');
+      return lyricsEnabled;
+    },
+
+    toggleLyrics() {
+      return this.setLyricsEnabled(!lyricsEnabled);
+    },
+
+    refreshLyrics() {
+      const target = currentTrack || tracks[0] || null;
+      if (target) {
+        return fetchLyricsForTrack(target, { force: true });
+      }
+      return Promise.resolve();
+    },
+
+    setVideoPreviewEnabled(enabled) {
+      videoPreviewEnabled = Boolean(enabled);
+      try {
+        localStorage.setItem(MUSIC_VIDEO_PREVIEW_KEY, String(videoPreviewEnabled));
+      } catch {
+        // Ignore
+      }
+      notifySubscribers('video-preview');
+      return videoPreviewEnabled;
+    },
+
+    toggleVideoPreview() {
+      return this.setVideoPreviewEnabled(!videoPreviewEnabled);
+    },
+
     dismissFab() {
       fabDismissed = true;
       isOpen = false;
@@ -4564,8 +4882,20 @@ export function initMusicPlayer() {
       isPlaying = false;
       isLoading = false;
       stopTimeTicker();
+      releaseWakeLock();
+      if (stallRecoverTimer) {
+        clearTimeout(stallRecoverTimer);
+        stallRecoverTimer = null;
+      }
       if (silentAudioCtx && silentAudioCtx.state === 'running') {
         silentAudioCtx.suspend().catch(() => {});
+      }
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'paused';
+        } catch {
+          // Ignore
+        }
       }
       saveMusicSession({
         explicitPaused: true,
@@ -5130,7 +5460,7 @@ export function initMusicPlayer() {
     const isHiddenNow = typeof document !== 'undefined' && (document.hidden || !document.hasFocus?.());
     // Whenever user did NOT click Pause (explicitPaused === false) and audio stopped transiently
     // due to screen lock, tab switch, or app exit, auto-resume cleanly & keep watchdog alive!
-    if (!explicitPaused && !audio.ended && audio.src && (isHiddenNow || recentlyTransitioned || isLoading || autoResumeAttempts < 12)) {
+    if (!explicitPaused && !audio.ended && audio.src && (isHiddenNow || recentlyTransitioned || isLoading) && autoResumeAttempts < 3) {
       autoResumeAttempts += 1;
       ensureBackgroundAudioKeepAlive();
       startBackgroundWatchdog();
@@ -5148,9 +5478,8 @@ export function initMusicPlayer() {
           notifySubscribers('pause');
         }
       });
-      setTimeout(attemptResume, 180);
-      setTimeout(attemptResume, 560);
-      setTimeout(attemptResume, 1250);
+      setTimeout(attemptResume, 350);
+      setTimeout(attemptResume, 1100);
       return;
     }
     isPlaying = false;
@@ -5165,12 +5494,52 @@ export function initMusicPlayer() {
     triggerSeamlessAutoNext('ended');
   });
 
+  const scheduleLongTrackStallRecovery = () => {
+    if (stallRecoverTimer) clearTimeout(stallRecoverTimer);
+    stallRecoverTimer = setTimeout(async () => {
+      stallRecoverTimer = null;
+      if (explicitPaused || !isPlaying || activeEngine !== 'audio-el' || isSilentHold || !currentTrack) return;
+      // Only refresh if audio genuinely appears stuck in waiting/paused state
+      if (audio.readyState < 3 || audio.paused) {
+        const resumeSec = getResumeSecondsForTrack(currentTrack);
+        const refreshed = await resolveBackgroundStreamForTrack(currentTrack, {
+          allowAltYt: true,
+          bypassCache: true,
+          priority: true,
+        }).catch(() => '');
+        if (refreshed && !explicitPaused && activeEngine === 'audio-el' && currentTrack) {
+          executePlaybackNow(currentTrack, { startSeconds: resumeSec });
+        }
+      }
+    }, 12000);
+  };
+
+  audio.addEventListener('playing', () => {
+    if (stallRecoverTimer) {
+      clearTimeout(stallRecoverTimer);
+      stallRecoverTimer = null;
+    }
+    autoResumeAttempts = 0;
+    if (currentTrack) {
+      syncMediaSession(currentTrack);
+    }
+    if (eqState.enabled) {
+      ensureEqGraphAttached();
+    }
+  });
+
+  audio.addEventListener('waiting', () => {
+    if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el' || explicitPaused) return;
+    scheduleLongTrackStallRecovery();
+  });
+
   audio.addEventListener('stalled', () => {
     if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el' || explicitPaused) return;
     ensureBackgroundAudioKeepAlive();
     if (audio.paused && isPlaying) {
       audio.play().catch(() => {});
     }
+    scheduleLongTrackStallRecovery();
   });
 
   audio.addEventListener('error', async () => {
@@ -5265,9 +5634,6 @@ export function initMusicPlayer() {
 
       ensureBackgroundAudioKeepAlive();
       if (activeEngine === 'yt-iframe') {
-        if (!pipHeadsetMode) {
-          applyPipHeadsetTransition('auto-pip-background');
-        }
         if (isDesktopBrowser) {
           // On desktop/laptop browsers, YT IFrame keeps playing natively when minimized, tab-switched, or blurred.
           // Only silently upgrade to <audio> if a verified streamUrl resolves; NEVER pause or swap away from YT IFrame!

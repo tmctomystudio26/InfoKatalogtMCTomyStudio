@@ -158,6 +158,13 @@ export const VERIFIED_OFFICIAL_DIRECTORY = [
   { id: 'off-telkomsel', name: 'Call Center Telkomsel (188)', category: 'Operator Seluler', numbers: ['188', '08071811811'], short: 'Layanan Pelanggan Resmi Telkomsel', website: 'https://telkomsel.com' },
   { id: 'off-indosat', name: 'Indosat IM3 / Tri Care (185)', category: 'Operator Seluler', numbers: ['185', '02130003000'], short: 'Layanan Pelanggan Resmi Indosat', website: 'https://indosat.com' },
   { id: 'off-xl', name: 'XL Axiata Care (817)', category: 'Operator Seluler', numbers: ['817', '02157959817'], short: 'Layanan Pelanggan Resmi XL', website: 'https://xl.co.id' },
+  { id: 'off-permata', name: 'PermataTel 1500111', category: 'Perbankan', numbers: ['1500111', '0211500111'], short: 'Call Center Resmi PermataBank', website: 'https://permatabank.com' },
+  { id: 'off-jenius', name: 'SMBCI / Jenius Help 1500365', category: 'Perbankan Digital', numbers: ['1500365', '0211500365'], short: 'Call Center Resmi Jenius BTPN/SMBC', website: 'https://jenius.com' },
+  { id: 'off-telkom', name: 'Telkom / IndiHome 188 / 147', category: 'Internet & Utilitas', numbers: ['147', '021147'], short: 'Contact Center Resmi Telkom Indonesia', website: 'https://telkom.co.id' },
+  { id: 'off-bpom', name: 'HALOBPOM 1500533', category: 'Pemerintah & Kesehatan', numbers: ['1500533', '0211500533'], short: 'Layanan Resmi Badan POM RI', website: 'https://pom.go.id' },
+  { id: 'off-dukcapil', name: 'Halo Dukcapil 1500537', category: 'Pemerintah', numbers: ['1500537', '0211500537'], short: 'Layanan Resmi Ditjen Dukcapil Kemendagri', website: 'https://dukcapil.kemendagri.go.id' },
+  { id: 'off-kominfo', name: 'Aduan Komdigi 159', category: 'Pemerintah', numbers: ['159', '021159'], short: 'Call Center Resmi Kementerian Komdigi RI', website: 'https://komdigi.go.id' },
+  { id: 'off-traveloka', name: 'Traveloka Customer Care', category: 'Travel & Tiket', numbers: ['08041500308'], short: 'Layanan Resmi Traveloka Indonesia', website: 'https://traveloka.com' },
   { id: 'off-112', name: 'Darurat Nasional 112', category: 'Darurat', numbers: ['112'], short: 'Panggilan Darurat Terpadu Bebas Pulsa', website: 'https://layanan112.kominfo.go.id' },
   { id: 'off-110', name: 'Polri Call Center 110', category: 'Darurat & Kepolisian', numbers: ['110'], short: 'Layanan Darurat Kepolisian RI', website: 'https://polri.go.id' },
   { id: 'off-119', name: 'Ambulans & Kemenkes PSC 119', category: 'Darurat Medis', numbers: ['119', '1500567'], short: 'Layanan Gawat Darurat Medis', website: 'https://kemkes.go.id' },
@@ -771,11 +778,40 @@ export function aggregateCallerIntelligence({
 
   tags.sort((a, b) => b.count - a.count);
 
+  let verificationTier = 'unindexed_private';
+  let verificationTierLabel = 'Format & Operator Nyata (Nama Pribadi Tidak Publik)';
+  let sourceTransparencyNote =
+    'Tidak ditemukan laporan pada basis data spam publik (CallShield/GitHub/Wikidata/Komunitas). Demi akurasi, sistem tidak mengarang nama pemilik nomor pribadi — cek silang via WhatsApp atau laporan resmi aduannomor.id (Komdigi).';
+
+  if (officialMatch) {
+    verificationTier = 'official_verified';
+    verificationTierLabel = 'Terverifikasi Direktori Resmi';
+    sourceTransparencyNote = `Cocok tepat dengan direktori resmi terverifikasi (${officialMatch.website || 'Instansi Resmi'}).`;
+  } else if (callShieldMatch?.found) {
+    verificationTier = 'public_spam_db';
+    verificationTierLabel = 'Terdata di Basis Data Spam Publik';
+    sourceTransparencyNote = 'Ditemukan langsung pada repositori laporan spam terbuka CallShield GitHub.';
+  } else if (wikidataMatch?.label) {
+    verificationTier = 'public_entity';
+    verificationTierLabel = 'Terdata di Wikidata Publik';
+    sourceTransparencyNote = `Cocok dengan entitas publik Wikidata: ${wikidataMatch.label}.`;
+  } else if ((communityTags || []).length > 0 || isBlockedLocally) {
+    verificationTier = 'local_community';
+    verificationTierLabel = 'Berdasarkan Catatan Komunitas Lokal';
+    sourceTransparencyNote = 'Status dipengaruhi oleh tag/blokir yang tersimpan di perangkat ini.';
+  } else if (parsed?.countryIso === 'ID' && parsed?.valid) {
+    sourceTransparencyNote =
+      'Prefix operator & format dihitung nyata dari standar penomoran ITU-T E.164 & HLR Indonesia (libphonenumber-js). Nomor HP pribadi tidak dipublikasikan di database terbuka — untuk verifikasi pemilik/rekening gunakan aduannomor.id & cekrekening.id.';
+  }
+
   return {
     verdictKey,
     verdictLabel,
     verdictTone,
     verdictSummary,
+    verificationTier,
+    verificationTierLabel,
+    sourceTransparencyNote,
     riskScore,
     trustScore,
     tags,

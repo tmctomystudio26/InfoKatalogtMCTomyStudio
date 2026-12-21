@@ -2837,6 +2837,14 @@ export function createDracinController({ onToast = () => {} } = {}) {
           <div class="dracin-header-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <button
               type="button"
+              class="btn btn-secondary btn-sm dracin-shopee-quick-btn ${state.genreId === 'shopee' ? 'is-active' : ''}"
+              id="dracin-quick-shopee-btn"
+              data-dracin-genre="shopee"
+            >
+              🛍️ Shopee Drama (${shopeeCount})
+            </button>
+            <button
+              type="button"
               class="btn btn-primary btn-sm"
               id="dracin-launch-fyp-btn"
               data-testid="dracin-launch-fyp-btn"
@@ -4096,8 +4104,8 @@ export function createDracinController({ onToast = () => {} } = {}) {
         render();
         if (picked === 'shopee') {
           const shopeeCountNow = state.catalog.filter((d) => d.platformId === 'shopee').length;
-          if (shopeeCountNow < 4) {
-            refreshLiveCatalog({ platformId: 'shopee', page: 1, forceRefresh: true, silent: true });
+          if (shopeeCountNow < 12) {
+            refreshLiveCatalog({ platformId: 'shopee', page: 1, forceRefresh: true, silent: shopeeCountNow >= 4 });
           }
         }
       });
@@ -4128,10 +4136,11 @@ export function createDracinController({ onToast = () => {} } = {}) {
     });
 
     hostEl.querySelector('#dracin-load-more-btn')?.addEventListener('click', () => {
-      const info = state.platformCatalogs.all || { page: 1 };
+      const targetPlat = state.genreId === 'shopee' ? 'shopee' : 'all';
+      const info = state.platformCatalogs[targetPlat] || state.platformCatalogs.all || { page: 1 };
       refreshLiveCatalog({
         query: state.searchQuery,
-        platformId: 'all',
+        platformId: targetPlat,
         page: (info.page || 1) + 1,
         append: true,
       });

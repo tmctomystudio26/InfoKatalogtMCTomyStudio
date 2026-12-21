@@ -1876,5 +1876,135 @@ export function shouldAutoPlayOnFabOpen({
   return Boolean(isOpen && !isPlaying && !isLoading && !explicitPaused && !hasCurrentTrack);
 }
 
+/**
+ * 5-band Equalizer configuration for YT Music Web Audio BiquadFilterNode chain.
+ */
+export const EQ_BANDS = [
+  { id: 'bass', freq: 60, label: '60Hz', name: 'Sub Bass', type: 'lowshelf', q: 0.7 },
+  { id: 'lowMid', freq: 230, label: '230Hz', name: 'Bass', type: 'peaking', q: 1.0 },
+  { id: 'mid', freq: 910, label: '910Hz', name: 'Vokal / Mid', type: 'peaking', q: 1.0 },
+  { id: 'highMid', freq: 3600, label: '3.6kHz', name: 'Treble Mid', type: 'peaking', q: 1.0 },
+  { id: 'treble', freq: 14000, label: '14kHz', name: 'Air / Treble', type: 'highshelf', q: 0.7 },
+];
 
+export const EQ_PRESETS = [
+  { id: 'flat', label: 'Normal', gains: [0, 0, 0, 0, 0] },
+  { id: 'bass', label: 'Bass Boost', gains: [6, 4.5, 0, 1, 1.5] },
+  { id: 'vocal', label: 'Vokal Jernih', gains: [-2, -1, 4, 3.5, 1.5] },
+  { id: 'pop', label: 'Pop', gains: [1.5, 3, 2, 3, 1.5] },
+  { id: 'rock', label: 'Rock', gains: [4.5, 2, -1, 3, 4.5] },
+  { id: 'electronic', label: 'EDM / DJ', gains: [5.5, 3.5, 0, 2.5, 5] },
+  { id: 'jazz', label: 'Jazz / Akustik', gains: [3, 1.5, 0.5, 2, 3] },
+  { id: 'treble', label: 'Treble Boost', gains: [-1, 0, 1.5, 4.5, 6] },
+];
 
+export function clampEqGainDb(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-12, Math.min(12, Math.round(n * 2) / 2));
+}
+
+export function getEqPresetGains(presetId) {
+  const found = EQ_PRESETS.find((p) => p.id === presetId) || EQ_PRESETS[0];
+  return found.gains.map(clampEqGainDb);
+}
+
+export function normalizeEqState(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const enabled = Boolean(src.enabled);
+  const presetId =
+    src.presetId === 'custom' || EQ_PRESETS.some((p) => p.id === src.presetId) ? src.presetId : 'flat';
+  const gains =
+    Array.isArray(src.gains) && src.gains.length === EQ_BANDS.length
+      ? src.gains.map(clampEqGainDb)
+      : getEqPresetGains(presetId);
+  return { enabled, presetId, gains };
+}
+
+/**
+ * Checks whether an audio element URL is same-origin (proxied) so attaching
+ * Web Audio MediaElementAudioSourceNode will never mute playback via CORS taint.
+ */
+export function isCorsSafeForWebAudioEq(streamUrl, currentOrigin = '') {
+  const raw = String(streamUrl || '').trim();
+  if (!raw) return false;
+  if (raw.startsWith('/api/yt-music')) return true;
+  if (raw.startsWith('blob:') || raw.startsWith('data:')) return true;
+  try {
+    const parsed = new URL(raw, currentOrigin || 'https://manifestudio.my.id');
+    if (currentOrigin && parsed.origin === currentOrigin) return true;
+    if (parsed.pathname.startsWith('/api/yt-music')) return true;
+    if (parsed.hostname === 'api.audius.co' || parsed.hostname.endsWith('.audius.co')) return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Parses standard synced LRC text into ordered { timeSec, text } cues.
+ */
+export function parseSyncedLrc(lrcText) {
+  const lines = [];
+  const rawLines = String(lrcText || '').split(/\r?\n/);
+  const tagRe = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+  for (const raw of rawLines) {
+    const matches = [...raw.matchAll(tagRe)];
+    if (matches.length === 0) continue;
+    const text = raw.replace(tagRe, '').trim();
+    if (!text) continue;
+    for (const m of matches) {
+      const min = Number(m[1]) || 0;
+      const sec = Number(m[2]) || 0;
+      const fracRaw = String(m[3] || '0');
+      const frac = Number(fracRaw) / Math.pow(10, fracRaw.length);
+      lines.push({
+        timeSec: Math.round((min * 60 + sec + frac) * 100) / 100,
+        text,
+      });
+    }
+  }
+  lines.sort((a, b) => a.timeSec - b.timeSec);
+  return lines;
+}
+
+/**
+ * Finds the active lyric line index for the current playback position.
+ */
+export function findActiveLyricIndex(lines, currentTimeSec) {
+  if (!Array.isArray(lines) || lines.length === 0) return -1;
+  const t = Number(currentTimeSec);
+  if (!Number.isFinite(t) || t < 0) return -1;
+  let active = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const cue = Number(lines[i]?.timeSec);
+    if (!Number.isFinite(cue)) continue;
+    if (cue <= t + 0.15) active = i;
+    else break;
+  }
+  return active;
+}
+
+/**
+ * Formats a concise, honest badge describing which audio source is playing.
+ */
+export function getAudioSourceBadgeMeta(activeEngine, streamSource = '', verifiedMatch = true) {
+  if (activeEngine === 'yt-iframe') {
+    return { label: 'YouTube Asli', tone: 'native', title: 'Diputar langsung dari pemutar YouTube asli' };
+  }
+  const src = String(streamSource || '').toLowerCase();
+  if (src === 'youtube-edge') {
+    return { label: 'Audio Asli YT', tone: 'native', title: 'Aliran audio langsung dari YouTube' };
+  }
+  if (src === 'soundcloud-mp3' || src === 'soundcloud-hls') {
+    return verifiedMatch
+      ? { label: 'Audio BG Terverifikasi', tone: 'bg', title: 'Stream audio latar belakang terverifikasi cocok judul & durasi' }
+      : { label: 'Audio Alternatif', tone: 'warn', title: 'Menggunakan sumber audio alternatif untuk pemutaran latar belakang' };
+  }
+  if (src === 'audius') {
+    return verifiedMatch
+      ? { label: 'Audio BG Terverifikasi', tone: 'bg', title: 'Stream audio Audius terverifikasi cocok judul & durasi' }
+      : { label: 'Audio Alternatif', tone: 'warn', title: 'Menggunakan sumber audio alternatif Audius' };
+  }
+  return { label: 'Audio Latar Belakang', tone: 'bg', title: 'Audio latar belakang aktif' };
+}

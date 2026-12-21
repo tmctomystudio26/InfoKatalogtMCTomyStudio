@@ -3287,7 +3287,8 @@ test('v49 AI Hybrid Super-Compressor & Ultra Perceptual AVIF/WebP planner, PSNR 
   });
   const crfIdx = ffArgs.indexOf('-crf');
   assert.equal(ffArgs[crfIdx + 1], '24');
-  assert.ok(ffArgs.some((arg) => arg.includes('flags=lanczos')));
+  assert.ok(ffArgs.some((arg) => arg.includes('flags=fast_bilinear')));
+  assert.ok(ffArgs.includes('-tune') && ffArgs.includes('zerolatency'));
 });
 
 test('v51 Drama China (Dracin) unifies 15+ short-drama platforms, parallel APIs, free episode jump, auto-ID subtitles, history, and AI clip matcher', () => {
