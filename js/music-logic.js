@@ -2008,3 +2008,117 @@ export function getAudioSourceBadgeMeta(activeEngine, streamSource = '', verifie
   }
   return { label: 'Audio Latar Belakang', tone: 'bg', title: 'Audio latar belakang aktif' };
 }
+
+/**
+ * Builds a muted, chromeless YouTube embed URL configured for JS API time/state sync.
+ */
+export function buildSyncedVideoPreviewUrl(videoId, { startSeconds = 0, autoplay = false, origin = '' } = {}) {
+  const cleanId = String(videoId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(cleanId)) return '';
+  const startSec = Math.max(0, Math.floor(Number(startSeconds) || 0));
+  const params = new URLSearchParams({
+    enablejsapi: '1',
+    controls: '0',
+    disablekb: '1',
+    fs: '0',
+    iv_load_policy: '3',
+    modestbranding: '1',
+    playsinline: '1',
+    rel: '0',
+    mute: '1',
+    autoplay: autoplay ? '1' : '0',
+  });
+  if (startSec > 0) params.set('start', String(startSec));
+  const cleanOrigin = String(origin || '').trim();
+  if (/^https?:\/\//i.test(cleanOrigin)) {
+    params.set('origin', cleanOrigin);
+  }
+  return `https://www.youtube-nocookie.com/embed/${cleanId}?${params.toString()}`;
+}
+
+/**
+ * Formats a YouTube IFrame JS API command payload for postMessage.
+ */
+export function buildYtIframeCommand(func, args = []) {
+  return JSON.stringify({
+    event: 'command',
+    func: String(func || ''),
+    args: Array.isArray(args) ? args : [],
+  });
+}
+
+/**
+ * Safely parses infoDelivery / onStateChange postMessage payloads from YouTube embeds.
+ */
+export function parseYtIframePostMessage(rawData) {
+  let payload = rawData;
+  if (typeof rawData === 'string') {
+    try {
+      payload = JSON.parse(rawData);
+    } catch {
+      return null;
+    }
+  }
+  if (!payload || typeof payload !== 'object') return null;
+  if (payload.event === 'infoDelivery' && payload.info && typeof payload.info === 'object') {
+    const out = {};
+    if (typeof payload.info.currentTime === 'number' && Number.isFinite(payload.info.currentTime)) {
+      out.currentTime = payload.info.currentTime;
+    }
+    if (typeof payload.info.playerState === 'number' && Number.isFinite(payload.info.playerState)) {
+      out.playerState = payload.info.playerState;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+  if (payload.event === 'onStateChange' && typeof payload.info === 'number' && Number.isFinite(payload.info)) {
+    return { playerState: payload.info };
+  }
+  if (payload.event === 'initialDelivery' && payload.info && typeof payload.info === 'object') {
+    const out = { ready: true };
+    if (typeof payload.info.currentTime === 'number' && Number.isFinite(payload.info.currentTime)) {
+      out.currentTime = payload.info.currentTime;
+    }
+    if (typeof payload.info.playerState === 'number' && Number.isFinite(payload.info.playerState)) {
+      out.playerState = payload.info.playerState;
+    }
+    return out;
+  }
+  return null;
+}
+
+/**
+ * Decides whether the muted video preview iframe should hard-seek or play/pause to stay locked with audio.
+ */
+export function computeVideoPreviewSyncActions({
+  audioTime = 0,
+  audioPlaying = false,
+  previewTime = null,
+  previewPlayerState = null,
+  lastSeekSyncAtMs = 0,
+  nowMs = 0,
+  force = false,
+  toleranceSec = 1.5,
+  cooldownMs = 1800,
+} = {}) {
+  const actions = [];
+  const targetSec = Math.max(0, Number(audioTime) || 0);
+  const canSeekByCooldown = force || nowMs - lastSeekSyncAtMs >= cooldownMs;
+  const hasPreviewTime = typeof previewTime === 'number' && Number.isFinite(previewTime);
+  const driftSec = hasPreviewTime ? Math.abs(previewTime - targetSec) : 0;
+
+  if (force || (hasPreviewTime && driftSec > toleranceSec && canSeekByCooldown)) {
+    actions.push({ func: 'seekTo', args: [Math.round(targetSec * 100) / 100, true] });
+  }
+
+  // YT player states: -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued
+  if (audioPlaying) {
+    if (previewPlayerState !== 1 && previewPlayerState !== 3) {
+      actions.push({ func: 'playVideo', args: [] });
+    }
+  } else if (previewPlayerState === 1 || previewPlayerState === 3) {
+    actions.push({ func: 'pauseVideo', args: [] });
+  }
+
+  return actions;
+}
+

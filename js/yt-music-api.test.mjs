@@ -15,7 +15,10 @@ import {
   EQ_BANDS,
   EQ_PRESETS,
   buildDailyFreshTrackPool,
+  buildSyncedVideoPreviewUrl,
+  buildYtIframeCommand,
   clampEqGainDb,
+  computeVideoPreviewSyncActions,
   findActiveLyricIndex,
   getAudioSourceBadgeMeta,
   getLocalDateKey,
@@ -25,6 +28,7 @@ import {
   normalizeEqState,
   parseDurationSeconds,
   parseSyncedLrc,
+  parseYtIframePostMessage,
   resolveEffectiveAutoClickPlay,
   resolveSiteMusicAutoPlayPolicy,
   serializeAutoClickPlayPreference,
@@ -514,5 +518,63 @@ test('5-band Equalizer helpers, CORS safety check, and audio source badge metada
   assert.equal(getAudioSourceBadgeMeta('audio', 'youtube-edge', true).tone, 'native');
   assert.equal(getAudioSourceBadgeMeta('audio', 'soundcloud-mp3', true).tone, 'bg');
   assert.equal(getAudioSourceBadgeMeta('audio', 'audius', false).tone, 'warn');
+});
+
+test('synchronized YouTube video preview URL, postMessage parser, and drift correction helpers work accurately', () => {
+  const url = buildSyncedVideoPreviewUrl('dQw4w9WgXcQ', {
+    startSeconds: 25.8,
+    autoplay: true,
+    origin: 'https://manifestudio.my.id',
+  });
+  assert.ok(url.includes('enablejsapi=1'));
+  assert.ok(url.includes('controls=0'));
+  assert.ok(url.includes('mute=1'));
+  assert.ok(url.includes('autoplay=1'));
+  assert.ok(url.includes('start=25'));
+  assert.ok(url.includes('origin=https%3A%2F%2Fmanifestudio.my.id'));
+  assert.equal(buildSyncedVideoPreviewUrl('bad'), '');
+
+  const cmd = JSON.parse(buildYtIframeCommand('seekTo', [25.5, true]));
+  assert.deepEqual(cmd, { event: 'command', func: 'seekTo', args: [25.5, true] });
+
+  assert.deepEqual(
+    parseYtIframePostMessage(JSON.stringify({ event: 'infoDelivery', info: { currentTime: 10.2, playerState: 1 } })),
+    { currentTime: 10.2, playerState: 1 }
+  );
+  assert.deepEqual(parseYtIframePostMessage({ event: 'onStateChange', info: 2 }), { playerState: 2 });
+  assert.equal(parseYtIframePostMessage('not-json'), null);
+
+  // Video at 0:10 while audio at 0:25 -> hard seek + keep playing
+  const drifted = computeVideoPreviewSyncActions({
+    audioTime: 25,
+    audioPlaying: true,
+    previewTime: 10,
+    previewPlayerState: 1,
+    lastSeekSyncAtMs: 0,
+    nowMs: 5000,
+  });
+  assert.deepEqual(drifted, [{ func: 'seekTo', args: [25, true] }]);
+
+  // Within tolerance & cooldown respected -> no stutter seek
+  const smallDrift = computeVideoPreviewSyncActions({
+    audioTime: 25.6,
+    audioPlaying: true,
+    previewTime: 25,
+    previewPlayerState: 1,
+    lastSeekSyncAtMs: 4500,
+    nowMs: 5000,
+  });
+  assert.deepEqual(smallDrift, []);
+
+  // Audio paused while video still playing -> pauseVideo
+  const pausedSync = computeVideoPreviewSyncActions({
+    audioTime: 25,
+    audioPlaying: false,
+    previewTime: 25,
+    previewPlayerState: 1,
+    lastSeekSyncAtMs: 0,
+    nowMs: 5000,
+  });
+  assert.deepEqual(pausedSync, [{ func: 'pauseVideo', args: [] }]);
 });
 

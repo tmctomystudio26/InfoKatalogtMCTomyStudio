@@ -59,7 +59,7 @@ const loadSongFinderMod = () => (_songFinderMod ? Promise.resolve(_songFinderMod
 const loadMusicMods = () =>
   _musicMods
     ? Promise.resolve(_musicMods)
-    : Promise.all([import('./music.js?v=128'), import('./music-logic.js?v=128')]).then(([music, logic]) => {
+    : Promise.all([import('./music.js?v=129'), import('./music-logic.js?v=129')]).then(([music, logic]) => {
         _musicMods = { music, logic };
         return _musicMods;
       });
@@ -513,6 +513,14 @@ export function createToolsHubController({
   let prayerSearchTimer = null;
   let mounted = false;
   let musicUnsub = null;
+  let videoPreviewMsgBound = false;
+  let videoPreviewState = {
+    videoId: '',
+    currentTime: null,
+    playerState: null,
+    lastSeekSyncAtMs: 0,
+    ready: false,
+  };
   let dracinCtrl = null;
   let audioEditorCtrl = null;
   let manifestAiCtrl = null;
@@ -568,6 +576,11 @@ export function createToolsHubController({
     if (musicUnsub) {
       musicUnsub();
       musicUnsub = null;
+    }
+    if (videoPreviewMsgBound) {
+      window.removeEventListener('message', onVideoPreviewWindowMessage);
+      document.removeEventListener('visibilitychange', onVideoPreviewVisibilityChange);
+      videoPreviewMsgBound = false;
     }
   }
 
@@ -3288,6 +3301,249 @@ export function createToolsHubController({
     return { label: 'Audio BG', tone: 'bg', title: 'Audio latar belakang' };
   }
 
+  function buildVideoPreviewUrl(videoId, startSeconds = 0, autoplay = false) {
+    const origin =
+      typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || '')
+        ? window.location.origin
+        : '';
+    if (_musicMods?.logic?.buildSyncedVideoPreviewUrl) {
+      return _musicMods.logic.buildSyncedVideoPreviewUrl(videoId, { startSeconds, autoplay, origin });
+    }
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(String(videoId || ''))) return '';
+    const startSec = Math.max(0, Math.floor(Number(startSeconds) || 0));
+    const params = new URLSearchParams({
+      enablejsapi: '1',
+      controls: '0',
+      disablekb: '1',
+      fs: '0',
+      iv_load_policy: '3',
+      modestbranding: '1',
+      playsinline: '1',
+      rel: '0',
+      mute: '1',
+      autoplay: autoplay ? '1' : '0',
+    });
+    if (startSec > 0) params.set('start', String(startSec));
+    if (origin) params.set('origin', origin);
+    return `https://www.youtube-nocookie.com/embed/${videoId}?${params.toString()}`;
+  }
+
+  function postVideoPreviewCommand(func, args = []) {
+    const iframe = rootEl?.querySelector('#music-hub-video-iframe');
+    if (!iframe?.contentWindow) return false;
+    const msg = _musicMods?.logic?.buildYtIframeCommand
+      ? _musicMods.logic.buildYtIframeCommand(func, args)
+      : JSON.stringify({ event: 'command', func, args });
+    try {
+      iframe.contentWindow.postMessage(msg, 'https://www.youtube-nocookie.com');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function syncVideoPreviewWithState(mState, { force = false, explicitSeek = false } = {}) {
+    if (!mounted || toolState.activeSubTab !== 'music') return;
+    if (!mState?.videoPreviewEnabled) return;
+    const iframe = rootEl?.querySelector('#music-hub-video-iframe');
+    if (!iframe?.contentWindow) return;
+    const active = mState.currentTrack || mState.tracks?.[0] || null;
+    const vid = String(active?.videoId || '');
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(vid)) return;
+    const previewWrap = rootEl?.querySelector('#music-hub-video-preview');
+    const domVid = previewWrap?.getAttribute('data-video-id') || '';
+    if (domVid !== vid) return;
+    if (videoPreviewState.videoId !== vid) {
+      videoPreviewState = {
+        videoId: vid,
+        currentTime: null,
+        playerState: null,
+        lastSeekSyncAtMs: 0,
+        ready: false,
+      };
+    }
+
+    const nowMs = Date.now();
+    const audioTime = Math.max(0, Number(mState.currentTime) || 0);
+    const audioPlaying = Boolean(mState.isPlaying);
+    const actions = _musicMods?.logic?.computeVideoPreviewSyncActions
+      ? _musicMods.logic.computeVideoPreviewSyncActions({
+          audioTime,
+          audioPlaying,
+          previewTime: videoPreviewState.currentTime,
+          previewPlayerState: videoPreviewState.playerState,
+          lastSeekSyncAtMs: videoPreviewState.lastSeekSyncAtMs,
+          nowMs,
+          force: force || explicitSeek,
+        })
+      : [];
+
+    for (const act of actions) {
+      if (act.func === 'seekTo') {
+        videoPreviewState.lastSeekSyncAtMs = nowMs;
+        videoPreviewState.currentTime = Number(act.args?.[0] ?? audioTime);
+      } else if (act.func === 'playVideo') {
+        videoPreviewState.playerState = 1;
+      } else if (act.func === 'pauseVideo') {
+        videoPreviewState.playerState = 2;
+      }
+      postVideoPreviewCommand(act.func, act.args);
+    }
+
+    const shieldEl = rootEl?.querySelector('#music-hub-video-shield');
+    if (shieldEl) {
+      shieldEl.setAttribute('aria-label', audioPlaying ? 'Jeda lagu dan video' : 'Putar lagu dan video');
+    }
+    const statusEl = rootEl?.querySelector('#music-hub-video-sync-status');
+    if (statusEl) {
+      const drift =
+        typeof videoPreviewState.currentTime === 'number'
+          ? Math.abs(videoPreviewState.currentTime - audioTime)
+          : 0;
+      statusEl.textContent = audioPlaying
+        ? drift > 1.8
+          ? 'Menyinkronkan video...'
+          : 'Tersinkron · Bisu'
+        : 'Dijeda bersama audio';
+    }
+  }
+
+  function registerVideoPreviewListening() {
+    const iframe = rootEl?.querySelector('#music-hub-video-iframe');
+    if (!iframe?.contentWindow) return;
+    try {
+      iframe.contentWindow.postMessage(
+        JSON.stringify({ event: 'listening', id: 'music-hub-video-iframe', channel: 'widget' }),
+        'https://www.youtube-nocookie.com'
+      );
+      postVideoPreviewCommand('mute', []);
+    } catch {
+      // Ignore postMessage race before frame init
+    }
+  }
+
+  function onVideoPreviewWindowMessage(event) {
+    if (!mounted || toolState.activeSubTab !== 'music') return;
+    if (
+      event.origin !== 'https://www.youtube-nocookie.com' &&
+      event.origin !== 'https://www.youtube.com'
+    ) {
+      return;
+    }
+    const iframe = rootEl?.querySelector('#music-hub-video-iframe');
+    if (!iframe?.contentWindow || event.source !== iframe.contentWindow) return;
+    const parsed = _musicMods?.logic?.parseYtIframePostMessage
+      ? _musicMods.logic.parseYtIframePostMessage(event.data)
+      : null;
+    if (!parsed) return;
+    if (parsed.ready) videoPreviewState.ready = true;
+    if (typeof parsed.currentTime === 'number') {
+      videoPreviewState.currentTime = parsed.currentTime;
+    }
+    if (typeof parsed.playerState === 'number') {
+      videoPreviewState.playerState = parsed.playerState;
+    }
+    const ctrl = ensureMusicHubController();
+    if (ctrl) {
+      syncVideoPreviewWithState(ctrl.getState());
+    }
+  }
+
+  function onVideoPreviewVisibilityChange() {
+    if (!mounted || document.hidden || toolState.activeSubTab !== 'music') return;
+    const ctrl = ensureMusicHubController();
+    if (ctrl) {
+      setTimeout(() => syncVideoPreviewWithState(ctrl.getState(), { force: true }), 220);
+    }
+  }
+
+  function ensureVideoPreviewListenersBound() {
+    if (videoPreviewMsgBound) return;
+    window.addEventListener('message', onVideoPreviewWindowMessage);
+    document.addEventListener('visibilitychange', onVideoPreviewVisibilityChange);
+    videoPreviewMsgBound = true;
+  }
+
+  function buildMusicVideoHostHtml(mState) {
+    const active = mState?.currentTrack || mState?.tracks?.[0] || null;
+    const safeVideoId = /^[a-zA-Z0-9_-]{11}$/.test(String(active?.videoId || '')) ? String(active.videoId) : '';
+    if (!mState?.videoPreviewEnabled || !safeVideoId) return '';
+    const dur = mState.duration || active?.duration || 180;
+    const cur = Math.min(dur, Math.max(0, mState.currentTime || 0));
+    return `
+      <div class="ytm-video-preview-wrap" id="music-hub-video-preview" data-video-id="${escapeHtml(safeVideoId)}">
+        <div class="ytm-video-preview-stage">
+          <iframe
+            id="music-hub-video-iframe"
+            src="${escapeHtml(buildVideoPreviewUrl(safeVideoId, cur, mState.isPlaying))}"
+            title="Pratinjau Video ${escapeHtml(active?.title || 'YouTube Music')}"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            allowfullscreen
+            referrerpolicy="strict-origin-when-cross-origin"
+            class="ytm-video-preview-iframe"
+          ></iframe>
+          <button
+            type="button"
+            id="music-hub-video-shield"
+            class="ytm-video-preview-shield"
+            data-music-control="true"
+            aria-label="${mState.isPlaying ? 'Jeda lagu dan video' : 'Putar lagu dan video'}"
+            title="Ketuk untuk Putar / Jeda (video tersinkron dengan lagu)"
+          ></button>
+        </div>
+        <div class="ytm-video-preview-bar">
+          <span id="music-hub-video-sync-status">${mState.isPlaying ? 'Tersinkron · Bisu' : 'Dijeda bersama audio'}</span>
+          <div class="ytm-video-preview-actions">
+            <button type="button" id="music-hub-video-resync-btn" class="ytm-chip-btn" data-music-control="true" title="Sinkronkan ulang posisi video dengan lagu">↺ Sinkron</button>
+            ${
+              active?.watchUrl
+                ? `<a href="${escapeHtml(active.watchUrl)}" target="_blank" rel="noopener noreferrer" class="ytm-watch-pill">Buka di YT ↗</a>`
+                : ''
+            }
+            <button type="button" id="music-hub-video-close-btn" class="ytm-chip-btn" data-music-control="true">Matikan Video</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function replaceMusicStagePreservingVideo(stageWrap, nextState) {
+    if (!stageWrap) return;
+    const videoHost = rootEl?.querySelector('#music-hub-video-host');
+    const active = nextState.currentTrack || nextState.tracks?.[0] || null;
+    const safeVid = /^[a-zA-Z0-9_-]{11}$/.test(String(active?.videoId || '')) ? String(active.videoId) : '';
+    const wantsVideo = Boolean(nextState.videoPreviewEnabled && safeVid);
+
+    if (videoHost) {
+      const existingWrap = videoHost.querySelector('#music-hub-video-preview');
+      const existingVid = existingWrap?.getAttribute('data-video-id') || '';
+      if (wantsVideo && existingWrap && existingVid === safeVid) {
+        // Leave the live iframe completely untouched in DOM — zero detach, zero reload!
+        syncVideoPreviewWithState(nextState);
+      } else if (wantsVideo) {
+        videoHost.innerHTML = buildMusicVideoHostHtml(nextState);
+        videoPreviewState = {
+          videoId: safeVid,
+          currentTime: Math.max(0, Number(nextState.currentTime) || 0),
+          playerState: nextState.isPlaying ? 1 : 2,
+          lastSeekSyncAtMs: Date.now(),
+          ready: false,
+        };
+      } else {
+        if (videoHost.innerHTML) videoHost.innerHTML = '';
+        videoPreviewState = {
+          videoId: '',
+          currentTime: null,
+          playerState: null,
+          lastSeekSyncAtMs: 0,
+          ready: false,
+        };
+      }
+    }
+
+    stageWrap.innerHTML = buildMusicHubStageHtml(nextState);
+  }
+
   function getRepeatLabel(mode) {
     if (mode === 'one') return 'Ulang 1 Lagu';
     if (mode === 'off') return 'Ulang Mati';
@@ -3612,28 +3868,7 @@ export function createToolsHubController({
         <div class="ytm-artwork-showcase ${showVideoPreview ? 'has-video-preview' : ''}">
           ${
             showVideoPreview
-              ? `<div class="ytm-video-preview-wrap" id="music-hub-video-preview">
-                  <iframe
-                    src="https://www.youtube-nocookie.com/embed/${escapeHtml(safeVideoId)}?rel=0&amp;modestbranding=1&amp;playsinline=1&amp;mute=1&amp;autoplay=1"
-                    title="Pratinjau Video ${escapeHtml(active?.title || 'YouTube Music')}"
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowfullscreen
-                    loading="lazy"
-                    referrerpolicy="strict-origin-when-cross-origin"
-                    class="ytm-video-preview-iframe"
-                  ></iframe>
-                  <div class="ytm-video-preview-bar">
-                    <span>Preview video bisu · Audio tetap jalan di latar belakang</span>
-                    <div class="ytm-video-preview-actions">
-                      ${
-                        active?.watchUrl
-                          ? `<a href="${escapeHtml(active.watchUrl)}" target="_blank" rel="noopener noreferrer" class="ytm-watch-pill">Buka di YT ↗</a>`
-                          : ''
-                      }
-                      <button type="button" id="music-hub-video-close-btn" class="ytm-chip-btn" data-music-control="true">Matikan Video</button>
-                    </div>
-                  </div>
-                </div>`
+              ? ''
               : `<div class="ytm-art-frame ${mState.isPlaying ? 'is-playing' : ''}">
                   ${
                     active?.artwork
@@ -4430,6 +4665,10 @@ export function createToolsHubController({
         }
       }
     }
+
+    if (mState.videoPreviewEnabled) {
+      syncVideoPreviewWithState(mState);
+    }
   }
 
   function refreshMusicHubPanels(ctrl) {
@@ -4437,7 +4676,7 @@ export function createToolsHubController({
     const stageWrap = rootEl.querySelector('.music-hub-stage-wrap');
     const queueWrap = rootEl.querySelector('#music-hub-queue-wrap');
     const catSlot = rootEl.querySelector('#music-hub-category-slot');
-    if (stageWrap) stageWrap.innerHTML = buildMusicHubStageHtml(mState);
+    if (stageWrap) replaceMusicStagePreservingVideo(stageWrap, mState);
     if (catSlot) catSlot.innerHTML = buildMusicCategoryBarAndDrawerHtml(mState);
     if (queueWrap) queueWrap.innerHTML = buildMusicHubQueueHtml(mState);
     bindMusicStageAndQueueEvents(ctrl);
@@ -4593,12 +4832,49 @@ export function createToolsHubController({
     rootEl.querySelector('#music-hub-video-btn')?.addEventListener('click', (e) => {
       e.stopPropagation();
       const on = ctrl.toggleVideoPreview?.();
-      onToast(on ? 'Preview video YT Music diaktifkan (bisu agar audio latar tidak bentrok).' : 'Preview video dimatikan.');
+      onToast(on ? 'Preview video YT Music diaktifkan (tersinkron & bisu).' : 'Preview video dimatikan.');
     });
-    rootEl.querySelector('#music-hub-video-close-btn')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      ctrl.setVideoPreviewEnabled?.(false);
-    });
+    const videoCloseBtn = rootEl.querySelector('#music-hub-video-close-btn');
+    if (videoCloseBtn && !videoCloseBtn.dataset.syncBound) {
+      videoCloseBtn.dataset.syncBound = '1';
+      videoCloseBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        ctrl.setVideoPreviewEnabled?.(false);
+      });
+    }
+    const videoResyncBtn = rootEl.querySelector('#music-hub-video-resync-btn');
+    if (videoResyncBtn && !videoResyncBtn.dataset.syncBound) {
+      videoResyncBtn.dataset.syncBound = '1';
+      videoResyncBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const snap = ctrl.getState();
+        syncVideoPreviewWithState(snap, { force: true });
+        onToast('Posisi video disinkronkan ulang dengan lagu.');
+      });
+    }
+    const videoShield = rootEl.querySelector('#music-hub-video-shield');
+    if (videoShield && !videoShield.dataset.syncBound) {
+      videoShield.dataset.syncBound = '1';
+      videoShield.addEventListener('click', (e) => {
+        e.stopPropagation();
+        ctrl.togglePlayPause?.();
+      });
+    }
+    const previewIframe = rootEl.querySelector('#music-hub-video-iframe');
+    if (previewIframe && !previewIframe.dataset.syncBound) {
+      previewIframe.dataset.syncBound = '1';
+      previewIframe.addEventListener('load', () => {
+        registerVideoPreviewListening();
+        setTimeout(() => {
+          const snap = ctrl.getState();
+          syncVideoPreviewWithState(snap, { force: true });
+        }, 350);
+        setTimeout(() => {
+          const snap = ctrl.getState();
+          syncVideoPreviewWithState(snap, { force: true });
+        }, 1200);
+      });
+    }
 
     rootEl.querySelector('#music-hub-eq-btn')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -4699,6 +4975,7 @@ export function createToolsHubController({
     seekSlider?.addEventListener('change', () => {
       ctrl.seekToPercent(Number(seekSlider.value));
       isHubSeeking = false;
+      setTimeout(() => syncVideoPreviewWithState(ctrl.getState(), { explicitSeek: true }), 40);
     });
 
     const volSlider = rootEl.querySelector('#music-hub-volume-slider');
@@ -4956,8 +5233,11 @@ export function createToolsHubController({
         </div>
 
         <div class="music-hub-grid">
-          <div class="music-hub-stage-wrap">
-            ${buildMusicHubStageHtml(mState)}
+          <div class="music-hub-stage-col">
+            <div id="music-hub-video-host" class="music-hub-video-host">${buildMusicVideoHostHtml(mState)}</div>
+            <div class="music-hub-stage-wrap">
+              ${buildMusicHubStageHtml(mState)}
+            </div>
           </div>
 
           <div class="tool-card music-hub-browser-wrap">
@@ -5962,10 +6242,14 @@ export function createToolsHubController({
             musicUnsub();
             musicUnsub = null;
           }
+          ensureVideoPreviewListenersBound();
           musicUnsub = ctrl.subscribe((nextState, kind) => {
             if (!mounted || toolState.activeSubTab !== 'music') return;
             if (kind === 'time' || kind === 'seek') {
               syncMusicHubTimeDom(nextState);
+              if (kind === 'seek') {
+                syncVideoPreviewWithState(nextState, { explicitSeek: true });
+              }
               return;
             }
             if (kind === 'init') return;
@@ -6026,7 +6310,7 @@ export function createToolsHubController({
               !interactingWithEqSlider &&
               activeEl?.id !== 'music-hub-volume-slider'
             ) {
-              stageWrap.innerHTML = buildMusicHubStageHtml(nextState);
+              replaceMusicStagePreservingVideo(stageWrap, nextState);
             }
             if (catSlot && (kind === 'trends' || kind === 'pool' || kind === 'search')) {
               catSlot.innerHTML = buildMusicCategoryBarAndDrawerHtml(nextState);
