@@ -59,7 +59,7 @@ const loadSongFinderMod = () => (_songFinderMod ? Promise.resolve(_songFinderMod
 const loadMusicMods = () =>
   _musicMods
     ? Promise.resolve(_musicMods)
-    : Promise.all([import('./music.js?v=129'), import('./music-logic.js?v=129')]).then(([music, logic]) => {
+    : Promise.all([import('./music.js?v=130'), import('./music-logic.js?v=130')]).then(([music, logic]) => {
         _musicMods = { music, logic };
         return _musicMods;
       });
@@ -520,6 +520,13 @@ export function createToolsHubController({
     playerState: null,
     lastSeekSyncAtMs: 0,
     ready: false,
+  };
+  let lyricsScrollState = {
+    videoId: '',
+    scrollTop: 0,
+    userPausedUntilMs: 0,
+    autoScrollingUntilMs: 0,
+    activeIdx: -1,
   };
   let dracinCtrl = null;
   let audioEditorCtrl = null;
@@ -3541,7 +3548,32 @@ export function createToolsHubController({
       }
     }
 
+    const prevLyricsBox = stageWrap.querySelector('#music-hub-lyrics-scroll');
+    const prevLyricsVideoId = prevLyricsBox?.getAttribute('data-lyrics-video-id') || '';
+    const nextVideoId = String(active?.videoId || '');
+    const preserveLyricsScroll = Boolean(
+      prevLyricsBox &&
+      nextState.lyricsEnabled &&
+      prevLyricsVideoId &&
+      prevLyricsVideoId === nextVideoId
+    );
+    const savedLyricsScrollTop = preserveLyricsScroll ? prevLyricsBox.scrollTop : 0;
+
     stageWrap.innerHTML = buildMusicHubStageHtml(nextState);
+
+    if (preserveLyricsScroll) {
+      const nextLyricsBox = stageWrap.querySelector('#music-hub-lyrics-scroll');
+      if (nextLyricsBox) {
+        nextLyricsBox.scrollTop = savedLyricsScrollTop;
+        lyricsScrollState.scrollTop = savedLyricsScrollTop;
+      }
+      const followBtn = stageWrap.querySelector('#music-hub-lyrics-follow-btn');
+      if (followBtn) {
+        followBtn.hidden = !(
+          nextState.lyricsState?.synced && Date.now() < lyricsScrollState.userPausedUntilMs
+        );
+      }
+    }
   }
 
   function getRepeatLabel(mode) {
@@ -4196,11 +4228,12 @@ export function createToolsHubController({
                     <span class="ytm-lyrics-source">${escapeHtml(lyricsState.sourceLabel || 'YouTube Music')}</span>
                   </div>
                   <div class="ytm-lyrics-actions">
+                    <button type="button" id="music-hub-lyrics-follow-btn" class="ytm-chip-btn is-lyrics-follow" data-music-control="true" title="Kembali ikuti baris lirik aktif" ${lyricsState.synced && Date.now() < lyricsScrollState.userPausedUntilMs ? '' : 'hidden'}>Ikuti Lirik</button>
                     <button type="button" id="music-hub-lyrics-refresh-btn" class="ytm-chip-btn" data-music-control="true" title="Muat ulang lirik lagu">Muat Ulang</button>
                     <button type="button" id="music-hub-lyrics-close-btn" class="ytm-chip-btn" data-music-control="true">Matikan</button>
                   </div>
                 </div>
-                <div class="ytm-lyrics-scroll" id="music-hub-lyrics-scroll">
+                <div class="ytm-lyrics-scroll" id="music-hub-lyrics-scroll" data-lyrics-video-id="${escapeHtml(String(active?.videoId || ''))}">
                   ${
                     lyricsState.loading
                       ? `<div class="ytm-lyrics-empty">Mengambil lirik resmi dari YouTube Music...</div>`
@@ -4646,9 +4679,24 @@ export function createToolsHubController({
     if (curEl) curEl.textContent = formatAudioTime(cur);
     if (durEl) durEl.textContent = formatAudioTime(dur);
 
-    if (mState.lyricsEnabled && mState.lyricsState?.synced && Array.isArray(mState.lyricsState.lines)) {
+    const activeTrackVid = String((mState.currentTrack || mState.tracks?.[0])?.videoId || '');
+    if (
+      mState.lyricsEnabled &&
+      mState.lyricsState?.synced &&
+      Array.isArray(mState.lyricsState.lines) &&
+      (!mState.lyricsState.videoId || !activeTrackVid || mState.lyricsState.videoId === activeTrackVid)
+    ) {
       const scrollBox = rootEl.querySelector('#music-hub-lyrics-scroll');
       if (scrollBox) {
+        if (lyricsScrollState.videoId !== activeTrackVid) {
+          lyricsScrollState.videoId = activeTrackVid;
+          lyricsScrollState.userPausedUntilMs = 0;
+          lyricsScrollState.activeIdx = -1;
+        }
+        const followBtn = rootEl.querySelector('#music-hub-lyrics-follow-btn');
+        const userPaused = Date.now() < lyricsScrollState.userPausedUntilMs;
+        if (followBtn) followBtn.hidden = !userPaused;
+
         const nextIdx = getActiveLyricIdx(mState.lyricsState.lines, cur);
         const prevActive = scrollBox.querySelector('.ytm-lyric-line.is-active');
         const prevIdx = prevActive ? Number(prevActive.getAttribute('data-lyric-idx')) : -1;
@@ -4658,8 +4706,30 @@ export function createToolsHubController({
             const targetEl = scrollBox.querySelector(`[data-lyric-idx="${nextIdx}"]`);
             if (targetEl) {
               targetEl.classList.add('is-active');
-              const targetTop = targetEl.offsetTop - scrollBox.clientHeight / 2 + targetEl.clientHeight / 2;
-              scrollBox.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+              lyricsScrollState.activeIdx = nextIdx;
+              if (!userPaused) {
+                const boxRect = scrollBox.getBoundingClientRect();
+                const lineRect = targetEl.getBoundingClientRect();
+                const targetTop = _musicMods?.logic?.computeLyricsScrollTop
+                  ? _musicMods.logic.computeLyricsScrollTop({
+                      lineTop: lineRect.top,
+                      lineHeight: lineRect.height,
+                      boxTop: boxRect.top,
+                      boxScrollTop: scrollBox.scrollTop,
+                      boxClientHeight: scrollBox.clientHeight,
+                      boxScrollHeight: scrollBox.scrollHeight,
+                    })
+                  : Math.max(
+                      0,
+                      Math.min(
+                        Math.max(0, scrollBox.scrollHeight - scrollBox.clientHeight),
+                        scrollBox.scrollTop + (lineRect.top - boxRect.top) - scrollBox.clientHeight / 2 + lineRect.height / 2
+                      )
+                    );
+                lyricsScrollState.autoScrollingUntilMs = Date.now() + 750;
+                lyricsScrollState.scrollTop = targetTop;
+                scrollBox.scrollTo({ top: targetTop, behavior: 'smooth' });
+              }
             }
           }
         }
@@ -4819,6 +4889,59 @@ export function createToolsHubController({
       e.stopPropagation();
       ctrl.refreshLyrics?.();
     });
+    const lyricsFollowBtn = rootEl.querySelector('#music-hub-lyrics-follow-btn');
+    if (lyricsFollowBtn && !lyricsFollowBtn.dataset.scrollBound) {
+      lyricsFollowBtn.dataset.scrollBound = '1';
+      lyricsFollowBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        lyricsScrollState.userPausedUntilMs = 0;
+        lyricsFollowBtn.hidden = true;
+        const scrollBox = rootEl.querySelector('#music-hub-lyrics-scroll');
+        const activeEl = scrollBox?.querySelector('.ytm-lyric-line.is-active');
+        if (scrollBox && activeEl) {
+          const boxRect = scrollBox.getBoundingClientRect();
+          const lineRect = activeEl.getBoundingClientRect();
+          const targetTop = _musicMods?.logic?.computeLyricsScrollTop
+            ? _musicMods.logic.computeLyricsScrollTop({
+                lineTop: lineRect.top,
+                lineHeight: lineRect.height,
+                boxTop: boxRect.top,
+                boxScrollTop: scrollBox.scrollTop,
+                boxClientHeight: scrollBox.clientHeight,
+                boxScrollHeight: scrollBox.scrollHeight,
+              })
+            : Math.max(
+                0,
+                Math.min(
+                  Math.max(0, scrollBox.scrollHeight - scrollBox.clientHeight),
+                  scrollBox.scrollTop + (lineRect.top - boxRect.top) - scrollBox.clientHeight / 2 + lineRect.height / 2
+                )
+              );
+          lyricsScrollState.autoScrollingUntilMs = Date.now() + 750;
+          lyricsScrollState.scrollTop = targetTop;
+          scrollBox.scrollTo({ top: targetTop, behavior: 'smooth' });
+        }
+      });
+    }
+    const lyricsScrollBox = rootEl.querySelector('#music-hub-lyrics-scroll');
+    if (lyricsScrollBox && !lyricsScrollBox.dataset.scrollBound) {
+      lyricsScrollBox.dataset.scrollBound = '1';
+      const pauseAutoScrollForUser = () => {
+        lyricsScrollState.userPausedUntilMs = Date.now() + 10000;
+        const btn = rootEl.querySelector('#music-hub-lyrics-follow-btn');
+        const snap = ctrl.getState();
+        if (btn && snap?.lyricsState?.synced) btn.hidden = false;
+      };
+      lyricsScrollBox.addEventListener('wheel', pauseAutoScrollForUser, { passive: true });
+      lyricsScrollBox.addEventListener('touchmove', pauseAutoScrollForUser, { passive: true });
+      lyricsScrollBox.addEventListener('pointerdown', pauseAutoScrollForUser, { passive: true });
+      lyricsScrollBox.addEventListener('scroll', () => {
+        lyricsScrollState.scrollTop = lyricsScrollBox.scrollTop;
+        if (Date.now() > lyricsScrollState.autoScrollingUntilMs) {
+          pauseAutoScrollForUser();
+        }
+      }, { passive: true });
+    }
     rootEl.querySelectorAll('[data-hub-lyric-seek]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();

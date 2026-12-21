@@ -435,6 +435,17 @@ export function isStrictSongMetadataMatch(targetTrack, candidateTrack) {
   const candTitleWords = new Set(tokenizeText(candidateTrack.title));
   const candAllWords = new Set(tokenizeText(`${candidateTrack.title} ${candidateTrack.artist || ''}`));
 
+  const targetLower = `${targetTrack.title} ${targetTrack.artist || ''}`.toLowerCase();
+  const candLower = `${candidateTrack.title} ${candidateTrack.artist || ''}`.toLowerCase();
+  const targetWantsRemix = /\b(dj|remix|rmx|koplo|mashup|breakbeat|slowed|reverb|sped|cover|acoustic|akustik|karaoke|instrumental|jedag|jedug|bootleg|funkot|fvnky|nonstop)\b/i.test(
+    targetLower
+  );
+  if (!targetWantsRemix) {
+    if (/\b(karaoke|instrumental|minus one|cover|tribute|parody|parodi|dj|remix|rmx|bootleg|koplo|mashup|breakbeat|funkot|fvnky|slowed|sped up|nightcore)\b/i.test(candLower)) {
+      return false;
+    }
+  }
+
   return hypotheses.some(({ songTokens, artistTokens }) => {
     if (!songTokens || songTokens.length === 0) return false;
     let titleHits = 0;
@@ -455,9 +466,11 @@ export function isStrictSongMetadataMatch(targetTrack, candidateTrack) {
     if (titleHits < requiredTitleHits) return false;
 
     if (artistTokens.length > 0) {
-      const artistMatched = artistTokens.some((tok) => candAllWords.has(tok));
-      // Require artist match unless distinct non-artist song title has >= 3 matched words
-      if (!artistMatched && titleHits < 3) {
+      const artistHitCount = artistTokens.filter((tok) => candAllWords.has(tok)).length;
+      if (artistHitCount < 1) {
+        if (targetWantsRemix && titleHits >= 3) {
+          return true;
+        }
         return false;
       }
     }
@@ -2120,5 +2133,26 @@ export function computeVideoPreviewSyncActions({
   }
 
   return actions;
+}
+
+/**
+ * Computes exact centered scrollTop inside a lyrics scroll container using viewport rects
+ * so nested offsetParent elements can never shove the scroll position to the bottom.
+ */
+export function computeLyricsScrollTop({
+  lineTop = 0,
+  lineHeight = 0,
+  boxTop = 0,
+  boxScrollTop = 0,
+  boxClientHeight = 0,
+  boxScrollHeight = 0,
+} = {}) {
+  const maxScroll = Math.max(0, Number(boxScrollHeight) - Number(boxClientHeight));
+  const rawTarget =
+    Number(boxScrollTop) +
+    (Number(lineTop) - Number(boxTop)) -
+    Number(boxClientHeight) / 2 +
+    Number(lineHeight) / 2;
+  return Math.round(Math.max(0, Math.min(maxScroll, rawTarget)));
 }
 

@@ -692,6 +692,18 @@ export function scoreAudioCandidateMatch(target, candidate) {
       : Math.max(2, Math.ceil(activeTokens.length * 0.65));
   if (!hasCompactPhraseMatch && !hasMashupSubsongMatch && titleHits < requiredHits) return 0;
 
+  const candTitleLower = String(candidate.title || '').toLowerCase();
+  // Hard-reject unwanted karaoke/instrumental/cover/remix mismatches when the user did NOT ask for them
+  if (!targetWantsRemix) {
+    if (/\b(karaoke|instrumental|minus one|backing track|playback)\b/i.test(candLower)) return 0;
+    if (/\b(cover|tribute|parody|parodi|acoustic|akustik|unplugged|fingerstyle|piano ver|guitar ver|drum cover|violin cover)\b/i.test(candLower)) {
+      return 0;
+    }
+    if (/\b(dj|remix|rmx|bootleg|jedag|jedug|koplo|pop punk|mashup|breakbeat|funkot|fvnky|slowed|sped up|speed up|nightcore|8d audio)\b/i.test(candLower)) {
+      return 0;
+    }
+  }
+
   let artistHits = 0;
   let uploaderArtistHits = 0;
   for (const tok of targetArtistCore) {
@@ -699,8 +711,13 @@ export function scoreAudioCandidateMatch(target, candidate) {
     if (candArtistSet.has(tok)) uploaderArtistHits += 1;
   }
 
-  // For single/2-word generic titles (e.g. "Duka", "Bukti", "Evaluasi"), require artist match unless it's a long unique phrase/DJ remix
-  if (
+  // Strict artist verification: for non-remix songs with a known artist, ALWAYS require artist match
+  // (closes the loophole where long song titles like "Negoro Angin" played Arif Project / Denny Caknan under Niken Salindry).
+  if (targetArtistCore.length > 0 && !targetWantsRemix) {
+    if (artistHits === 0) return 0;
+    const minRequiredArtistHits = targetArtistCore.length >= 2 ? 2 : 1;
+    if (artistHits < minRequiredArtistHits) return 0;
+  } else if (
     targetArtistCore.length > 0 &&
     artistHits === 0 &&
     !hasCompactPhraseMatch &&
@@ -722,7 +739,6 @@ export function scoreAudioCandidateMatch(target, candidate) {
   }
 
   // Block pipe/slash-credited covers like "Evaluasi - Hindia | Arif Project"
-  const candTitleLower = String(candidate.title || '').toLowerCase();
   const hasCoverSeparatorCredit =
     !targetWantsRemix &&
     targetArtistCore.length > 0 &&
@@ -746,18 +762,9 @@ export function scoreAudioCandidateMatch(target, candidate) {
     else if (!isLoopedDjMix) score -= 12;
   }
 
-  // Strongly penalize slowed/sped-up/cover/remix/live/acoustic when target is NOT asking for them
   if (!targetWantsRemix) {
-    if (/\b(karaoke|instrumental|minus one|backing track|playback)\b/i.test(candLower)) score -= 60;
-    if (/\b(cover|tribute|parody|parodi|acoustic|akustik|unplugged|fingerstyle|piano ver|guitar ver|drum cover|violin cover)\b/i.test(candLower)) {
-      score -= 52;
-    }
-    if (/\b(slowed|sped up|speed up|nightcore|8d audio|reverb)\b/i.test(candLower)) score -= 42;
-    if (/\b(dj|remix|rmx|bootleg|jedag|jedug|koplo|pop punk|mashup|breakbeat|funkot|fvnky)\b/i.test(candLower)) {
-      score -= 38;
-    }
     if (/\b(live|concert|session|stage|fancam)\b/i.test(candLower)) score -= 24;
-    if (targetArtistCore.length > 0 && uploaderArtistHits === 0) score -= 22;
+    if (targetArtistCore.length > 0 && uploaderArtistHits === 0) score -= 18;
     if (/\b(original|official|asli)\b/i.test(candLower)) score += 8;
   } else if (/\b(dj|remix|rmx|koplo|mashup|breakbeat|bootleg|kane|fvnky)\b/i.test(candLower)) {
     score += 10;
@@ -954,9 +961,15 @@ async function resolveAudiusEdgeAudio(target) {
         }
       }
     }
-    if (!best || bestScore < 42) return null;
+    if (!best || bestScore < 58) return null;
     const bestArtist = best.user?.name || best.user?.handle || '';
     const durDiff = target.duration > 0 ? Math.abs(Number(target.duration) - Number(best.duration || 0)) : 0;
+    const targetArtistCore = extractCoreTokens(target.artist || '');
+    const bestAllTokens = new Set(normalizeTokens(`${best.title || ''} ${bestArtist}`));
+    const matchedArtistCount = targetArtistCore.filter((t) => bestAllTokens.has(t)).length;
+    const artistVerified =
+      targetArtistCore.length === 0 ||
+      matchedArtistCount >= (targetArtistCore.length >= 2 ? 2 : 1);
     return {
       source: 'audius',
       streamType: 'direct',
@@ -965,7 +978,7 @@ async function resolveAudiusEdgeAudio(target) {
       matchedTitle: String(best.title || '').trim(),
       matchedArtist: String(bestArtist || '').trim(),
       score: bestScore,
-      verifiedMatch: bestScore >= 60 && (target.duration <= 0 || durDiff <= 25),
+      verifiedMatch: artistVerified && bestScore >= 62 && (target.duration <= 0 || durDiff <= 18),
     };
   } catch {
     return null;
@@ -1088,7 +1101,13 @@ async function resolveSoundCloudEdgeAudio(target) {
     if (!resolvedUrl || !isAllowedAudioProxyUrl(resolvedUrl)) return null;
 
     const durDiff = target.duration > 0 ? Math.abs(Number(target.duration) - Number(best.dur || 0)) : 0;
-    const verifiedMatch = best.rawScore >= 58 && (target.duration <= 0 || durDiff <= 25);
+    const targetArtistCore = extractCoreTokens(target.artist || '');
+    const bestAllTokens = new Set(normalizeTokens(`${best.matchedTitle || ''} ${best.matchedArtist || ''}`));
+    const matchedArtistCount = targetArtistCore.filter((t) => bestAllTokens.has(t)).length;
+    const artistVerified =
+      targetArtistCore.length === 0 ||
+      matchedArtistCount >= (targetArtistCore.length >= 2 ? 2 : 1);
+    const verifiedMatch = artistVerified && best.rawScore >= 60 && (target.duration <= 0 || durDiff <= 18);
 
     if (best.isProgressive) {
       return {
@@ -1319,6 +1338,9 @@ async function fetchLrclibSyncedLyrics({ title, artist, duration }) {
 
     const targetTitleTokens = extractCoreTokens(cleanTitle);
     const targetArtistTokens = extractCoreTokens(cleanArtist);
+    const targetWantsRemix = /\b(dj|remix|rmx|koplo|mashup|breakbeat|slowed|reverb|sped|cover|acoustic|akustik|karaoke|instrumental|bootleg|funkot|fvnky)\b/i.test(
+      `${title || ''} ${artist || ''}`
+    );
 
     let best = null;
     let bestScore = 0;
@@ -1327,8 +1349,15 @@ async function fetchLrclibSyncedLyrics({ title, artist, duration }) {
       if (!item?.syncedLyrics && !item?.plainLyrics) continue;
       const trackName = String(item.trackName || '').trim();
       const artistName = String(item.artistName || '').trim();
+      const candText = `${trackName} ${artistName} ${String(item.syncedLyrics || '').slice(0, 400)}`;
+      if (
+        !targetWantsRemix &&
+        /\b(dj|remix|rmx|bootleg|fvnky|funkot|karaoke|instrumental|cover)\b/i.test(candText)
+      ) {
+        continue;
+      }
       const itemDur = Number(item.duration || 0);
-      if (duration > 0 && itemDur > 0 && Math.abs(duration - itemDur) > 40) continue;
+      if (duration > 0 && itemDur > 0 && Math.abs(duration - itemDur) > 20) continue;
 
       const candTitleSet = new Set(normalizeTokens(trackName));
       const candAllSet = new Set(normalizeTokens(`${trackName} ${artistName}`));
@@ -1343,7 +1372,7 @@ async function fetchLrclibSyncedLyrics({ title, artist, duration }) {
       for (const tok of targetArtistTokens) {
         if (candAllSet.has(tok)) aHits += 1;
       }
-      if (targetArtistTokens.length > 0 && aHits === 0) continue;
+      if (targetArtistTokens.length > 0 && aHits < (targetArtistTokens.length >= 2 ? 2 : 1)) continue;
 
       let score = tHits * 30 + aHits * 22 + (item.syncedLyrics ? 18 : 0);
       if (duration > 0 && itemDur > 0) {

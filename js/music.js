@@ -77,7 +77,7 @@ import {
   shouldStopSilentHoldAndPauseNotification,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=129';
+} from './music-logic.js?v=130';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -86,7 +86,8 @@ const MUSIC_REPEAT_KEY = 'manifestudio_music_repeat_v2';
 const MUSIC_SESSION_KEY = 'manifestudio_music_session_v1';
 const MUSIC_CLICK_PLAY_KEY = 'manifestudio_music_clickplay_v1';
 const LEGACY_MUSIC_STREAM_CACHE_KEY = 'manifestudio_music_stream_cache_v1';
-const MUSIC_STREAM_CACHE_KEY = 'manifestudio_music_stream_cache_v4';
+const LEGACY_MUSIC_STREAM_CACHE_KEY_V4 = 'manifestudio_music_stream_cache_v4';
+const MUSIC_STREAM_CACHE_KEY = 'manifestudio_music_stream_cache_v5';
 const MUSIC_DAILY_CHART_CACHE_KEY = 'manifestudio_music_daily_chart_v1';
 const MUSIC_HEADSET_MODE_KEY = 'manifestudio_music_headset_v1';
 const MUSIC_FAB_HIDDEN_KEY = 'manifestudio_music_fab_hidden_v1';
@@ -110,6 +111,7 @@ let activeUserResolveCount = 0;
 function readPersistedStreamCacheMap() {
   try {
     localStorage.removeItem(LEGACY_MUSIC_STREAM_CACHE_KEY);
+    localStorage.removeItem(LEGACY_MUSIC_STREAM_CACHE_KEY_V4);
     const raw = localStorage.getItem(MUSIC_STREAM_CACHE_KEY);
     if (!raw) return {};
     return pruneAndSerializeStreamCache(JSON.parse(raw));
@@ -1229,10 +1231,16 @@ async function resolveEdgeAudioStream(track, timeoutMs = 7500) {
     const json = await fetchJsonTimeout(url, timeoutMs);
     const streamUrl = String(json?.streamUrl || '').trim();
     if (streamUrl && !failedStreamUrls.has(streamUrl) && !isBlockedAudioWrapperUrl(streamUrl)) {
+      const src = String(json?.source || '');
+      const isDirectYt = src.startsWith('youtube');
+      // Never accept an unverified third-party audio match when the user picked a specific artist.
+      if (!isDirectYt && track.artist && json?.verifiedMatch === false) {
+        return '';
+      }
       if (Number(json?.duration) >= MIN_FULL_TRACK_SECONDS && (!track.duration || track.duration < MIN_FULL_TRACK_SECONDS)) {
         track.duration = Math.round(Number(json.duration));
       }
-      track.streamSource = String(json?.source || '');
+      track.streamSource = src;
       track.matchedTitle = String(json?.matchedTitle || '');
       track.matchedArtist = String(json?.matchedArtist || '');
       track.verifiedMatch = Boolean(json?.verifiedMatch);

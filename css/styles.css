@@ -25889,16 +25889,27 @@ body.has-sticky-proof-bar .music-widget-root:not(.is-custom-pos) {
 }
 
 .ytm-lyrics-scroll {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 0.3rem;
   max-height: 290px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0.65rem 0.75rem;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: linear-gradient(180deg, color-mix(in srgb, var(--primary) 6%, var(--bg)) 0%, var(--bg) 100%);
-  scroll-behavior: smooth;
+}
+
+.ytm-chip-btn.is-lyrics-follow {
+  border-color: color-mix(in srgb, var(--primary) 60%, var(--border));
+  background: color-mix(in srgb, var(--primary) 14%, var(--surface));
+  color: var(--ink);
+}
+
+.ytm-chip-btn[hidden] {
+  display: none;
 }
 
 .ytm-lyric-line {

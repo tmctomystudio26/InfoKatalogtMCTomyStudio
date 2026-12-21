@@ -18,6 +18,7 @@ import {
   buildSyncedVideoPreviewUrl,
   buildYtIframeCommand,
   clampEqGainDb,
+  computeLyricsScrollTop,
   computeVideoPreviewSyncActions,
   findActiveLyricIndex,
   getAudioSourceBadgeMeta,
@@ -25,6 +26,7 @@ import {
   isBlockedAudioWrapperUrl,
   isCorsSafeForWebAudioEq,
   isHlsAudioStreamUrl,
+  isStrictSongMetadataMatch,
   normalizeEqState,
   parseDurationSeconds,
   parseSyncedLrc,
@@ -576,5 +578,107 @@ test('synchronized YouTube video preview URL, postMessage parser, and drift corr
     nowMs: 5000,
   });
   assert.deepEqual(pausedSync, [{ func: 'pauseVideo', args: [] }]);
+});
+
+test('strict artist matching rejects wrong singers/covers like Arif Project or Denny Caknan for Negoro Angin by Niken Salindry', () => {
+  const target = { title: 'Negoro Angin', artist: 'Niken Salindry', duration: 318 };
+
+  assert.equal(
+    scoreAudioCandidateMatch(target, {
+      title: 'NEGORO ANGIN',
+      artist: 'Arif Project',
+      duration: 312,
+    }),
+    0
+  );
+  assert.equal(
+    scoreAudioCandidateMatch(target, {
+      title: 'NEGORO ANGIN - DENNY CAKNAN',
+      artist: 'DENNY CAKNAN',
+      duration: 318,
+    }),
+    0
+  );
+  assert.equal(
+    scoreAudioCandidateMatch(target, {
+      title: 'DJ NEGORO ANGIN SLOW MENGKANE',
+      artist: 'Niken Salindry',
+      duration: 318,
+    }),
+    0
+  );
+  assert.ok(
+    scoreAudioCandidateMatch(target, {
+      title: 'Negoro Angin',
+      artist: 'Niken Salindry Official',
+      duration: 318,
+    }) >= 80
+  );
+
+  // Client-side metadata matcher must also reject different artists for multi-word titles
+  assert.equal(
+    isStrictSongMetadataMatch(target, {
+      title: 'Negoro Angin',
+      artist: 'Denny Caknan',
+      duration: 318,
+    }),
+    false
+  );
+  assert.equal(
+    isStrictSongMetadataMatch(
+      { title: 'Hati-Hati di Jalan', artist: 'Tulus', duration: 242 },
+      { title: 'Hati-Hati di Jalan', artist: 'Random Cover Singer', duration: 242 }
+    ),
+    false
+  );
+  assert.equal(
+    isStrictSongMetadataMatch(target, {
+      title: 'Negoro Angin',
+      artist: 'Niken Salindry',
+      duration: 318,
+    }),
+    true
+  );
+});
+
+test('computeLyricsScrollTop centers active lyric relative to scroll container and clamps safely', () => {
+  // First lyric line at top of container (box sits at y=400 in document; offsetTop bug would have scrolled way down!)
+  assert.equal(
+    computeLyricsScrollTop({
+      lineTop: 412,
+      lineHeight: 30,
+      boxTop: 400,
+      boxScrollTop: 0,
+      boxClientHeight: 280,
+      boxScrollHeight: 1200,
+    }),
+    0
+  );
+
+  // Mid lyric line smoothly centered
+  assert.equal(
+    computeLyricsScrollTop({
+      lineTop: 550,
+      lineHeight: 30,
+      boxTop: 400,
+      boxScrollTop: 300,
+      boxClientHeight: 280,
+      boxScrollHeight: 1200,
+    }),
+    325
+  );
+
+  // Last lyric line clamped to maxScroll (1200 - 280 = 920)
+  assert.equal(
+    computeLyricsScrollTop({
+      lineTop: 690,
+      lineHeight: 30,
+      boxTop: 400,
+      boxScrollTop: 900,
+      boxClientHeight: 280,
+      boxScrollHeight: 1200,
+    }),
+    920
+  );
 });
 
