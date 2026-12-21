@@ -33,6 +33,8 @@ import {
   parseYtIframePostMessage,
   resolveEffectiveAutoClickPlay,
   resolveSiteMusicAutoPlayPolicy,
+  resolveVideoSyncIndicatorState,
+  selectAdaptiveVideoQuality,
   serializeAutoClickPlayPreference,
   shouldAutoPlayOnFabOpen,
   shouldProbeViaFetch,
@@ -522,17 +524,28 @@ test('5-band Equalizer helpers, CORS safety check, and audio source badge metada
   assert.equal(getAudioSourceBadgeMeta('audio', 'audius', false).tone, 'warn');
 });
 
-test('synchronized YouTube video preview URL, postMessage parser, and drift correction helpers work accurately', () => {
+test('adaptive video quality picks optimal YT resolution by connection & device', () => {
+  assert.equal(selectAdaptiveVideoQuality({ saveData: true, effectiveType: '4g', viewportWidth: 1440 }).vq, 'small');
+  assert.equal(selectAdaptiveVideoQuality({ effectiveType: '2g', viewportWidth: 390 }).vq, 'small');
+  assert.equal(selectAdaptiveVideoQuality({ effectiveType: '3g', viewportWidth: 390 }).vq, 'medium');
+  assert.equal(selectAdaptiveVideoQuality({ effectiveType: '4g', downlinkMbps: 1.5, deviceMemoryGb: 2, viewportWidth: 390 }).vq, 'medium');
+  assert.equal(selectAdaptiveVideoQuality({ effectiveType: '4g', downlinkMbps: 8, viewportWidth: 390 }).vq, 'large');
+  assert.equal(selectAdaptiveVideoQuality({ effectiveType: '4g', downlinkMbps: 12, deviceMemoryGb: 8, viewportWidth: 1440 }).vq, 'hd720');
+});
+
+test('synchronized YouTube video preview URL, postMessage parser, drift sync, and status badge work accurately', () => {
   const url = buildSyncedVideoPreviewUrl('dQw4w9WgXcQ', {
     startSeconds: 25.8,
     autoplay: true,
     origin: 'https://manifestudio.my.id',
+    quality: 'medium',
   });
   assert.ok(url.includes('enablejsapi=1'));
   assert.ok(url.includes('controls=0'));
   assert.ok(url.includes('mute=1'));
   assert.ok(url.includes('autoplay=1'));
   assert.ok(url.includes('start=26'));
+  assert.ok(url.includes('vq=medium'));
   assert.ok(url.includes('origin=https%3A%2F%2Fmanifestudio.my.id'));
   assert.equal(buildSyncedVideoPreviewUrl('bad'), '');
 
@@ -544,9 +557,10 @@ test('synchronized YouTube video preview URL, postMessage parser, and drift corr
     { currentTime: 10.2, playerState: 1 }
   );
   assert.deepEqual(parseYtIframePostMessage({ event: 'onStateChange', info: 2 }), { playerState: 2 });
+  assert.deepEqual(parseYtIframePostMessage({ event: 'onError', info: 150 }), { errorCode: 150 });
   assert.equal(parseYtIframePostMessage('not-json'), null);
 
-  // Video at 0:10 while audio at 0:25 -> hard seek with +0.45s latency lead compensation
+  // Video at 0:10 while audio at 0:25 -> hard seek with +0.5s latency lead compensation
   const drifted = computeVideoPreviewSyncActions({
     audioTime: 25,
     audioPlaying: true,
@@ -555,11 +569,11 @@ test('synchronized YouTube video preview URL, postMessage parser, and drift corr
     lastSeekSyncAtMs: 0,
     nowMs: 5000,
   });
-  assert.deepEqual(drifted, [{ func: 'seekTo', args: [25.45, true] }]);
+  assert.deepEqual(drifted, [{ func: 'seekTo', args: [25.5, true] }]);
 
-  // Video lagging +0.6s during cooldown -> smooth 1.1x micro-catchup (no hard seek stutter)
+  // Video lagging +0.5s (within 0.72s hard threshold) -> YT-native 1.25x fast catch-up
   const lagCatchup = computeVideoPreviewSyncActions({
-    audioTime: 25.6,
+    audioTime: 25.5,
     audioPlaying: true,
     previewTime: 25,
     previewPlayerState: 1,
@@ -567,21 +581,9 @@ test('synchronized YouTube video preview URL, postMessage parser, and drift corr
     lastSeekSyncAtMs: 4500,
     nowMs: 5000,
   });
-  assert.deepEqual(lagCatchup, [{ func: 'setPlaybackRate', args: [1.1] }]);
+  assert.deepEqual(lagCatchup, [{ func: 'setPlaybackRate', args: [1.25] }]);
 
-  // Minor lag (+0.35s) -> gentle 1.05x speed-up
-  const gentleLag = computeVideoPreviewSyncActions({
-    audioTime: 25.35,
-    audioPlaying: true,
-    previewTime: 25,
-    previewPlayerState: 1,
-    currentPlaybackRate: 1,
-    lastSeekSyncAtMs: 0,
-    nowMs: 5000,
-  });
-  assert.deepEqual(gentleLag, [{ func: 'setPlaybackRate', args: [1.05] }]);
-
-  // Video slightly ahead (-0.35s) -> gentle 0.95x slow-down
+  // Video ahead (-0.35s) -> YT-native 0.75x slow-down
   const gentleAhead = computeVideoPreviewSyncActions({
     audioTime: 25,
     audioPlaying: true,
@@ -591,23 +593,35 @@ test('synchronized YouTube video preview URL, postMessage parser, and drift corr
     lastSeekSyncAtMs: 0,
     nowMs: 5000,
   });
-  assert.deepEqual(gentleAhead, [{ func: 'setPlaybackRate', args: [0.95] }]);
+  assert.deepEqual(gentleAhead, [{ func: 'setPlaybackRate', args: [0.75] }]);
 
-  // Locked within 0.25s after catch-up -> restore normal 1x playbackRate
-  const restoreRate = computeVideoPreviewSyncActions({
-    audioTime: 25.1,
+  // Hysteresis: still catching up at +0.16s while already at 1.25x (stays 1.25x until <= 0.10s)
+  const stayCatchup = computeVideoPreviewSyncActions({
+    audioTime: 25.16,
     audioPlaying: true,
     previewTime: 25,
     previewPlayerState: 1,
-    currentPlaybackRate: 1.1,
+    currentPlaybackRate: 1.25,
+    lastSeekSyncAtMs: 0,
+    nowMs: 5000,
+  });
+  assert.deepEqual(stayCatchup, []);
+
+  // Locked within <= 0.10s -> restore normal 1x playbackRate
+  const restoreRate = computeVideoPreviewSyncActions({
+    audioTime: 25.08,
+    audioPlaying: true,
+    previewTime: 25,
+    previewPlayerState: 1,
+    currentPlaybackRate: 1.25,
     lastSeekSyncAtMs: 0,
     nowMs: 5000,
   });
   assert.deepEqual(restoreRate, [{ func: 'setPlaybackRate', args: [1] }]);
 
-  // Already locked at 1x -> no actions emitted
+  // Already locked within 0.22s at 1x -> no actions emitted
   const locked = computeVideoPreviewSyncActions({
-    audioTime: 25.1,
+    audioTime: 25.15,
     audioPlaying: true,
     previewTime: 25,
     previewPlayerState: 1,
@@ -617,13 +631,13 @@ test('synchronized YouTube video preview URL, postMessage parser, and drift corr
   });
   assert.deepEqual(locked, []);
 
-  // Audio paused while video still playing at 1.1x -> pauseVideo & reset rate to 1x
+  // Audio paused while video still playing at 1.25x -> pauseVideo & reset rate to 1x
   const pausedSync = computeVideoPreviewSyncActions({
     audioTime: 25,
     audioPlaying: false,
     previewTime: 25,
     previewPlayerState: 1,
-    currentPlaybackRate: 1.1,
+    currentPlaybackRate: 1.25,
     lastSeekSyncAtMs: 0,
     nowMs: 5000,
   });
@@ -631,6 +645,24 @@ test('synchronized YouTube video preview URL, postMessage parser, and drift corr
     { func: 'pauseVideo', args: [] },
     { func: 'setPlaybackRate', args: [1] },
   ]);
+
+  // Calm status indicator: never alternates labels while running; shows red on failure
+  assert.deepEqual(
+    resolveVideoSyncIndicatorState({ audioPlaying: true, ready: true, hasError: false, syncStartedAtMs: 1000, nowMs: 5000 }),
+    { mode: 'running', text: 'Sinkronisasi berjalan', animate: true }
+  );
+  assert.deepEqual(
+    resolveVideoSyncIndicatorState({ audioPlaying: false, ready: true, hasError: false }),
+    { mode: 'running', text: 'Sinkronisasi berjalan', animate: false }
+  );
+  assert.deepEqual(
+    resolveVideoSyncIndicatorState({ audioPlaying: true, ready: false, hasError: true }),
+    { mode: 'failed', text: 'Gagal menyinkronkan', animate: false }
+  );
+  assert.deepEqual(
+    resolveVideoSyncIndicatorState({ audioPlaying: true, ready: false, hasError: false, syncStartedAtMs: 1000, nowMs: 16000 }),
+    { mode: 'failed', text: 'Gagal menyinkronkan', animate: false }
+  );
 });
 
 test('strict artist matching rejects wrong singers/covers like Arif Project or Denny Caknan for Negoro Angin by Niken Salindry', () => {

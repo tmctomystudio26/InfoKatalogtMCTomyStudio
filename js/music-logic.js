@@ -2022,10 +2022,62 @@ export function getAudioSourceBadgeMeta(activeEngine, streamSource = '', verifie
   return { label: 'Audio Latar Belakang', tone: 'bg', title: 'Audio latar belakang aktif' };
 }
 
+const ALLOWED_YT_VIDEO_QUALITIES = new Set(['tiny', 'small', 'medium', 'large', 'hd720', 'hd1080']);
+
 /**
- * Builds a muted, chromeless YouTube embed URL configured for JS API time/state sync.
+ * Picks optimal YouTube preview resolution based on live connection speed, Data Saver mode,
+ * device RAM, and screen size so video never stalls and falls behind audio.
  */
-export function buildSyncedVideoPreviewUrl(videoId, { startSeconds = 0, autoplay = false, origin = '' } = {}) {
+export function selectAdaptiveVideoQuality({
+  effectiveType = '',
+  downlinkMbps = 0,
+  saveData = false,
+  deviceMemoryGb = 0,
+  viewportWidth = 1024,
+  devicePixelRatio = 1,
+} = {}) {
+  const netType = String(effectiveType || '').trim().toLowerCase();
+  const downlink = Number(downlinkMbps) || 0;
+  const mem = Number(deviceMemoryGb) || 0;
+  const vw = Math.max(240, Number(viewportWidth) || 1024);
+  const dpr = Math.max(1, Number(devicePixelRatio) || 1);
+  const isMobile = vw <= 768;
+
+  if (saveData || netType === 'slow-2g' || netType === '2g' || (downlink > 0 && downlink < 0.8)) {
+    return { vq: 'small', suggestedQuality: 'small', shortLabel: '240p', label: 'Hemat Koneksi · 240p' };
+  }
+  if (
+    netType === '3g' ||
+    (downlink > 0 && downlink < 2.2) ||
+    (isMobile && mem > 0 && mem <= 2)
+  ) {
+    return { vq: 'medium', suggestedQuality: 'medium', shortLabel: '360p', label: 'Adaptif · 360p' };
+  }
+  if (isMobile) {
+    if (downlink >= 5.5 || (!downlink && netType === '4g' && dpr >= 2)) {
+      return { vq: 'large', suggestedQuality: 'large', shortLabel: '480p', label: 'Adaptif Mobile · 480p' };
+    }
+    return { vq: 'medium', suggestedQuality: 'medium', shortLabel: '360p', label: 'Adaptif Mobile · 360p' };
+  }
+  if (
+    downlink >= 8 ||
+    (!downlink && (!netType || netType === '4g') && (mem === 0 || mem >= 4))
+  ) {
+    return { vq: 'hd720', suggestedQuality: 'hd720', shortLabel: '720p', label: 'Adaptif HD · 720p' };
+  }
+  if (downlink >= 2.2 || netType === '4g') {
+    return { vq: 'large', suggestedQuality: 'large', shortLabel: '480p', label: 'Adaptif · 480p' };
+  }
+  return { vq: 'medium', suggestedQuality: 'medium', shortLabel: '360p', label: 'Adaptif · 360p' };
+}
+
+/**
+ * Builds a muted, chromeless YouTube embed URL configured for JS API time/state sync and adaptive quality.
+ */
+export function buildSyncedVideoPreviewUrl(
+  videoId,
+  { startSeconds = 0, autoplay = false, origin = '', quality = '' } = {}
+) {
   const cleanId = String(videoId || '').trim();
   if (!/^[a-zA-Z0-9_-]{11}$/.test(cleanId)) return '';
   const startSec = Math.max(0, Math.round(Number(startSeconds) || 0));
@@ -2042,6 +2094,10 @@ export function buildSyncedVideoPreviewUrl(videoId, { startSeconds = 0, autoplay
     autoplay: autoplay ? '1' : '0',
   });
   if (startSec > 0) params.set('start', String(startSec));
+  const cleanQuality = String(quality || '').trim();
+  if (ALLOWED_YT_VIDEO_QUALITIES.has(cleanQuality)) {
+    params.set('vq', cleanQuality);
+  }
   const cleanOrigin = String(origin || '').trim();
   if (/^https?:\/\//i.test(cleanOrigin)) {
     params.set('origin', cleanOrigin);
@@ -2061,7 +2117,7 @@ export function buildYtIframeCommand(func, args = []) {
 }
 
 /**
- * Safely parses infoDelivery / onStateChange postMessage payloads from YouTube embeds.
+ * Safely parses infoDelivery / onStateChange / onError postMessage payloads from YouTube embeds.
  */
 export function parseYtIframePostMessage(rawData) {
   let payload = rawData;
@@ -2081,10 +2137,16 @@ export function parseYtIframePostMessage(rawData) {
     if (typeof payload.info.playerState === 'number' && Number.isFinite(payload.info.playerState)) {
       out.playerState = payload.info.playerState;
     }
+    if (typeof payload.info.errorCode === 'number' && Number.isFinite(payload.info.errorCode)) {
+      out.errorCode = payload.info.errorCode;
+    }
     return Object.keys(out).length > 0 ? out : null;
   }
   if (payload.event === 'onStateChange' && typeof payload.info === 'number' && Number.isFinite(payload.info)) {
     return { playerState: payload.info };
+  }
+  if (payload.event === 'onError' && typeof payload.info === 'number' && Number.isFinite(payload.info)) {
+    return { errorCode: payload.info };
   }
   if (payload.event === 'initialDelivery' && payload.info && typeof payload.info === 'object') {
     const out = { ready: true };
@@ -2101,7 +2163,7 @@ export function parseYtIframePostMessage(rawData) {
 
 /**
  * Decides whether the muted video preview iframe should hard-seek (with latency lead compensation),
- * smoothly catch up via playbackRate micro-adjustments, or play/pause to stay locked with audio.
+ * rapidly catch up via native YouTube playback rates (1.25x / 0.75x with hysteresis), or play/pause.
  */
 export function computeVideoPreviewSyncActions({
   audioTime = 0,
@@ -2112,10 +2174,11 @@ export function computeVideoPreviewSyncActions({
   lastSeekSyncAtMs = 0,
   nowMs = 0,
   force = false,
-  toleranceSec = 1.35,
-  softDriftSec = 0.25,
-  latencyLeadSec = 0.45,
-  cooldownMs = 2200,
+  toleranceSec = 0.72,
+  softDriftEnterSec = 0.22,
+  softDriftExitSec = 0.1,
+  latencyLeadSec = 0.5,
+  cooldownMs = 1600,
 } = {}) {
   const actions = [];
   const targetSec = Math.max(0, Number(audioTime) || 0);
@@ -2124,17 +2187,19 @@ export function computeVideoPreviewSyncActions({
   const signedDrift = hasPreviewTime ? targetSec - previewTime : 0; // positive = video is lagging behind audio
   const absDrift = Math.abs(signedDrift);
   const lead = audioPlaying ? Math.max(0, Number(latencyLeadSec) || 0) : 0;
+  const curRate = Number(currentPlaybackRate) || 1;
   let desiredRate = 1;
 
   if (force || (hasPreviewTime && absDrift > toleranceSec && canSeekByCooldown)) {
     const seekTarget = Math.round((targetSec + lead) * 100) / 100;
     actions.push({ func: 'seekTo', args: [seekTarget, true] });
     desiredRate = 1;
-  } else if (audioPlaying && hasPreviewTime && previewPlayerState === 1 && absDrift > softDriftSec) {
-    if (signedDrift > 0) {
-      desiredRate = signedDrift > 0.55 ? 1.1 : 1.05;
-    } else {
-      desiredRate = signedDrift < -0.55 ? 0.9 : 0.95;
+  } else if (audioPlaying && hasPreviewTime && previewPlayerState === 1) {
+    const alreadyAdjusting = Math.abs(curRate - 1) >= 0.05;
+    const threshold = alreadyAdjusting ? softDriftExitSec : softDriftEnterSec;
+    if (absDrift > threshold) {
+      // YouTube embeds reliably execute standard playback rates (0.75x / 1x / 1.25x)
+      desiredRate = signedDrift > 0 ? 1.25 : 0.75;
     }
   }
 
@@ -2143,19 +2208,55 @@ export function computeVideoPreviewSyncActions({
     if (previewPlayerState !== 1 && previewPlayerState !== 3) {
       actions.push({ func: 'playVideo', args: [] });
     }
-    if (Math.abs(desiredRate - (Number(currentPlaybackRate) || 1)) >= 0.01) {
+    if (Math.abs(desiredRate - curRate) >= 0.05) {
       actions.push({ func: 'setPlaybackRate', args: [desiredRate] });
     }
   } else {
     if (previewPlayerState === 1 || previewPlayerState === 3) {
       actions.push({ func: 'pauseVideo', args: [] });
     }
-    if (Math.abs((Number(currentPlaybackRate) || 1) - 1) >= 0.01) {
+    if (Math.abs(curRate - 1) >= 0.05) {
       actions.push({ func: 'setPlaybackRate', args: [1] });
     }
   }
 
   return actions;
+}
+
+/**
+ * Resolves a calm, non-flickering status badge state for synced video preview:
+ * either green animated "Sinkronisasi berjalan" or red "Gagal menyinkronkan".
+ */
+export function resolveVideoSyncIndicatorState({
+  audioPlaying = false,
+  ready = false,
+  hasError = false,
+  syncStartedAtMs = 0,
+  lastGoodSyncAtMs = 0,
+  consecutiveSeekFails = 0,
+  absDrift = 0,
+  nowMs = 0,
+} = {}) {
+  const timedOutWithoutFrame =
+    Boolean(audioPlaying) &&
+    !ready &&
+    syncStartedAtMs > 0 &&
+    nowMs - syncStartedAtMs >= 14000 &&
+    (!lastGoodSyncAtMs || nowMs - lastGoodSyncAtMs >= 14000);
+  const persistentSeekFailure = Number(consecutiveSeekFails) >= 3 && Number(absDrift) > 2.5;
+
+  if (hasError || timedOutWithoutFrame || persistentSeekFailure) {
+    return {
+      mode: 'failed',
+      text: 'Gagal menyinkronkan',
+      animate: false,
+    };
+  }
+  return {
+    mode: 'running',
+    text: 'Sinkronisasi berjalan',
+    animate: Boolean(audioPlaying),
+  };
 }
 
 /**

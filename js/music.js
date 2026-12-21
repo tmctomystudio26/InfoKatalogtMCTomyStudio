@@ -77,7 +77,7 @@ import {
   shouldStopSilentHoldAndPauseNotification,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=131';
+} from './music-logic.js?v=132';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -1585,6 +1585,7 @@ export function initMusicPlayer() {
   let lastError = '';
   let consecutiveErrors = 0;
   let currentTime = Number(initialSession.currentTime) || 0;
+  let currentTimeUpdatedAtMs = Date.now();
   let duration = currentTrack?.duration || 0;
   let pendingSeekSeconds = 0;
   let pendingYtSeekSeconds = 0;
@@ -2388,6 +2389,7 @@ export function initMusicPlayer() {
       searchFeedback,
       lastError,
       currentTime,
+      currentTimeAtMs: currentTimeUpdatedAtMs,
       duration: duration || currentTrack?.duration || 0,
       queueIndex,
       queueTotal: activeList.length,
@@ -2736,11 +2738,12 @@ export function initMusicPlayer() {
           // Ignore YT read error
         }
       }
-      if (Math.abs(cur - currentTime) >= 0.25 || Math.abs(dur - duration) >= 1) {
+      if (Math.abs(cur - currentTime) >= 0.15 || Math.abs(dur - duration) >= 1) {
+        const nowTick = Date.now();
         currentTime = cur;
+        currentTimeUpdatedAtMs = nowTick;
         duration = dur;
         recordGoodPosition(currentTrack, cur);
-        const nowTick = Date.now();
         if (nowTick - lastSessionSaveAt >= 2500) {
           lastSessionSaveAt = nowTick;
           saveMusicSession({
@@ -2755,7 +2758,7 @@ export function initMusicPlayer() {
         syncPopoverProgressDom();
         notifySubscribers('time');
       }
-    }, 450);
+    }, 180);
   }
 
   function stopTimeTicker() {
@@ -5468,11 +5471,12 @@ export function initMusicPlayer() {
       return;
     }
 
-    if (Math.abs(cur - currentTime) >= 0.35 || Math.abs(dur - duration) >= 1) {
+    if (Math.abs(cur - currentTime) >= 0.2 || Math.abs(dur - duration) >= 1) {
+      const now = Date.now();
       currentTime = cur;
+      currentTimeUpdatedAtMs = now;
       if (dur > 0) duration = dur;
       recordGoodPosition(currentTrack, cur);
-      const now = Date.now();
       if (now - lastSessionSaveAt >= 1800) {
         lastSessionSaveAt = now;
         saveMusicSession({

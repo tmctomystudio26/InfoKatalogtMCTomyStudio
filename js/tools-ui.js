@@ -59,7 +59,7 @@ const loadSongFinderMod = () => (_songFinderMod ? Promise.resolve(_songFinderMod
 const loadMusicMods = () =>
   _musicMods
     ? Promise.resolve(_musicMods)
-    : Promise.all([import('./music.js?v=131'), import('./music-logic.js?v=131')]).then(([music, logic]) => {
+    : Promise.all([import('./music.js?v=132'), import('./music-logic.js?v=132')]).then(([music, logic]) => {
         _musicMods = { music, logic };
         return _musicMods;
       });
@@ -517,11 +517,21 @@ export function createToolsHubController({
   let videoPreviewState = {
     videoId: '',
     currentTime: null,
+    currentTimeAtMs: 0,
     playerState: null,
     playbackRate: 1,
     lastSeekSyncAtMs: 0,
+    syncStartedAtMs: 0,
+    lastGoodSyncAtMs: 0,
+    consecutiveSeekFails: 0,
+    hasError: false,
+    postInitialSyncDone: false,
+    iframeLoaded: false,
     ready: false,
+    quality: 'large',
+    qualityLabel: 'Adaptif',
   };
+  let videoNetChangeHandler = null;
   let lastMusicStageHtml = '';
   let lastMusicQueueHtml = '';
   let lyricsScrollState = {
@@ -590,6 +600,10 @@ export function createToolsHubController({
     if (videoPreviewMsgBound) {
       window.removeEventListener('message', onVideoPreviewWindowMessage);
       document.removeEventListener('visibilitychange', onVideoPreviewVisibilityChange);
+      if (videoNetChangeHandler && typeof navigator !== 'undefined' && navigator.connection?.removeEventListener) {
+        navigator.connection.removeEventListener('change', videoNetChangeHandler);
+      }
+      videoNetChangeHandler = null;
       videoPreviewMsgBound = false;
     }
   }
@@ -3311,16 +3325,40 @@ export function createToolsHubController({
     return { label: 'Audio BG', tone: 'bg', title: 'Audio latar belakang' };
   }
 
+  function getAdaptiveVideoQualityMeta() {
+    const conn = typeof navigator !== 'undefined' ? navigator.connection || navigator.mozConnection || navigator.webkitConnection : null;
+    const args = {
+      effectiveType: conn?.effectiveType || '',
+      downlinkMbps: Number(conn?.downlink) || 0,
+      saveData: Boolean(conn?.saveData),
+      deviceMemoryGb: typeof navigator !== 'undefined' ? Number(navigator.deviceMemory) || 0 : 0,
+      viewportWidth: typeof window !== 'undefined' ? Number(window.innerWidth) || 1024 : 1024,
+      devicePixelRatio: typeof window !== 'undefined' ? Number(window.devicePixelRatio) || 1 : 1,
+    };
+    if (_musicMods?.logic?.selectAdaptiveVideoQuality) {
+      return _musicMods.logic.selectAdaptiveVideoQuality(args);
+    }
+    return args.viewportWidth <= 768
+      ? { vq: 'medium', suggestedQuality: 'medium', shortLabel: '360p', label: 'Adaptif Mobile · 360p' }
+      : { vq: 'hd720', suggestedQuality: 'hd720', shortLabel: '720p', label: 'Adaptif HD · 720p' };
+  }
+
   function buildVideoPreviewUrl(videoId, startSeconds = 0, autoplay = false) {
     const origin =
       typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || '')
         ? window.location.origin
         : '';
+    const qMeta = getAdaptiveVideoQualityMeta();
     if (_musicMods?.logic?.buildSyncedVideoPreviewUrl) {
-      return _musicMods.logic.buildSyncedVideoPreviewUrl(videoId, { startSeconds, autoplay, origin });
+      return _musicMods.logic.buildSyncedVideoPreviewUrl(videoId, {
+        startSeconds,
+        autoplay,
+        origin,
+        quality: qMeta.vq,
+      });
     }
     if (!/^[a-zA-Z0-9_-]{11}$/.test(String(videoId || ''))) return '';
-    const startSec = Math.max(0, Math.floor(Number(startSeconds) || 0));
+    const startSec = Math.max(0, Math.round(Number(startSeconds) || 0));
     const params = new URLSearchParams({
       enablejsapi: '1',
       controls: '0',
@@ -3332,6 +3370,7 @@ export function createToolsHubController({
       rel: '0',
       mute: '1',
       autoplay: autoplay ? '1' : '0',
+      vq: qMeta.vq,
     });
     if (startSec > 0) params.set('start', String(startSec));
     if (origin) params.set('origin', origin);
@@ -3339,6 +3378,7 @@ export function createToolsHubController({
   }
 
   function postVideoPreviewCommand(func, args = []) {
+    if (!videoPreviewState.iframeLoaded && !videoPreviewState.ready) return false;
     const iframe = rootEl?.querySelector('#music-hub-video-iframe');
     if (!iframe?.contentWindow) return false;
     const msg = _musicMods?.logic?.buildYtIframeCommand
@@ -3349,6 +3389,53 @@ export function createToolsHubController({
       return true;
     } catch {
       return false;
+    }
+  }
+
+  function syncVideoPreviewStatusUi(audioPlaying, absDrift = 0, nowMs = Date.now()) {
+    const statusEl = rootEl?.querySelector('#music-hub-video-sync-status');
+    if (statusEl) {
+      const indicator = _musicMods?.logic?.resolveVideoSyncIndicatorState
+        ? _musicMods.logic.resolveVideoSyncIndicatorState({
+            audioPlaying,
+            ready: videoPreviewState.ready,
+            hasError: videoPreviewState.hasError,
+            syncStartedAtMs: videoPreviewState.syncStartedAtMs,
+            lastGoodSyncAtMs: videoPreviewState.lastGoodSyncAtMs,
+            consecutiveSeekFails: videoPreviewState.consecutiveSeekFails,
+            absDrift,
+            nowMs,
+          })
+        : {
+            mode: videoPreviewState.hasError ? 'failed' : 'running',
+            text: videoPreviewState.hasError ? 'Gagal menyinkronkan' : 'Sinkronisasi berjalan',
+            animate: !videoPreviewState.hasError && Boolean(audioPlaying),
+          };
+      const animStr = indicator.animate ? 'true' : 'false';
+      if (statusEl.dataset.syncMode !== indicator.mode || statusEl.dataset.syncAnimate !== animStr) {
+        statusEl.dataset.syncMode = indicator.mode;
+        statusEl.dataset.syncAnimate = animStr;
+        statusEl.className = `ytm-sync-status ${
+          indicator.mode === 'failed'
+            ? 'is-failed'
+            : indicator.animate
+            ? 'is-running is-animating'
+            : 'is-running is-paused'
+        }`;
+        const labelEl = statusEl.querySelector('.ytm-sync-label');
+        if (labelEl && labelEl.textContent !== indicator.text) {
+          labelEl.textContent = indicator.text;
+        }
+      }
+    }
+
+    const qPill = rootEl?.querySelector('#music-hub-video-quality-pill');
+    if (qPill) {
+      const qMeta = getAdaptiveVideoQualityMeta();
+      if (qPill.dataset.vq !== qMeta.vq) {
+        qPill.dataset.vq = qMeta.vq;
+        qPill.textContent = qMeta.label;
+      }
     }
   }
 
@@ -3363,70 +3450,97 @@ export function createToolsHubController({
     const previewWrap = rootEl?.querySelector('#music-hub-video-preview');
     const domVid = previewWrap?.getAttribute('data-video-id') || '';
     if (domVid !== vid) return;
+
+    const nowMs = Date.now();
+    const qMeta = getAdaptiveVideoQualityMeta();
     if (videoPreviewState.videoId !== vid) {
       videoPreviewState = {
         videoId: vid,
         currentTime: null,
+        currentTimeAtMs: 0,
         playerState: null,
         playbackRate: 1,
         lastSeekSyncAtMs: 0,
+        syncStartedAtMs: nowMs,
+        lastGoodSyncAtMs: 0,
+        consecutiveSeekFails: 0,
+        hasError: false,
+        postInitialSyncDone: false,
+        iframeLoaded: false,
         ready: false,
+        quality: qMeta.vq,
+        qualityLabel: qMeta.label,
       };
+    } else if (!videoPreviewState.syncStartedAtMs) {
+      videoPreviewState.syncStartedAtMs = nowMs;
     }
 
-    const nowMs = Date.now();
-    const audioTime = Math.max(0, Number(mState.currentTime) || 0);
     const audioPlaying = Boolean(mState.isPlaying);
-    const actions = _musicMods?.logic?.computeVideoPreviewSyncActions
-      ? _musicMods.logic.computeVideoPreviewSyncActions({
-          audioTime,
-          audioPlaying,
-          previewTime: videoPreviewState.currentTime,
-          previewPlayerState: videoPreviewState.playerState,
-          currentPlaybackRate: videoPreviewState.playbackRate || 1,
-          lastSeekSyncAtMs: videoPreviewState.lastSeekSyncAtMs,
-          nowMs,
-          force: force || explicitSeek,
-        })
-      : [];
+    const rawAudioTime = Math.max(0, Number(mState.currentTime) || 0);
+    const audioAgeSec =
+      audioPlaying && mState.currentTimeAtMs > 0
+        ? Math.min(1.0, Math.max(0, (nowMs - mState.currentTimeAtMs) / 1000))
+        : 0;
+    const audioTime = rawAudioTime + audioAgeSec;
 
-    for (const act of actions) {
-      if (act.func === 'seekTo') {
-        videoPreviewState.lastSeekSyncAtMs = nowMs;
-        videoPreviewState.currentTime = Number(act.args?.[0] ?? audioTime);
-      } else if (act.func === 'playVideo') {
-        videoPreviewState.playerState = 1;
-      } else if (act.func === 'pauseVideo') {
-        videoPreviewState.playerState = 2;
-      } else if (act.func === 'setPlaybackRate') {
-        videoPreviewState.playbackRate = Number(act.args?.[0] ?? 1);
+    const hasPreviewTime = typeof videoPreviewState.currentTime === 'number' && Number.isFinite(videoPreviewState.currentTime);
+    const previewAgeSec =
+      hasPreviewTime && videoPreviewState.playerState === 1 && videoPreviewState.currentTimeAtMs > 0
+        ? Math.min(1.0, Math.max(0, (nowMs - videoPreviewState.currentTimeAtMs) / 1000)) *
+          (Number(videoPreviewState.playbackRate) || 1)
+        : 0;
+    const effectivePreviewTime = hasPreviewTime ? videoPreviewState.currentTime + previewAgeSec : null;
+    const absDrift = typeof effectivePreviewTime === 'number' ? Math.abs(audioTime - effectivePreviewTime) : 0;
+
+    if (hasPreviewTime && absDrift <= 1.25 && !videoPreviewState.hasError) {
+      videoPreviewState.lastGoodSyncAtMs = nowMs;
+      videoPreviewState.consecutiveSeekFails = 0;
+    }
+
+    if (videoPreviewState.iframeLoaded || videoPreviewState.ready) {
+      const actions = _musicMods?.logic?.computeVideoPreviewSyncActions
+        ? _musicMods.logic.computeVideoPreviewSyncActions({
+            audioTime,
+            audioPlaying,
+            previewTime: effectivePreviewTime,
+            previewPlayerState: videoPreviewState.playerState,
+            currentPlaybackRate: videoPreviewState.playbackRate || 1,
+            lastSeekSyncAtMs: videoPreviewState.lastSeekSyncAtMs,
+            nowMs,
+            force: force || explicitSeek,
+          })
+        : [];
+
+      for (const act of actions) {
+        if (act.func === 'seekTo') {
+          if (!force && !explicitSeek && absDrift > 2.5 && nowMs - videoPreviewState.lastSeekSyncAtMs < 5000) {
+            videoPreviewState.consecutiveSeekFails += 1;
+          }
+          videoPreviewState.lastSeekSyncAtMs = nowMs;
+          videoPreviewState.currentTime = Number(act.args?.[0] ?? audioTime);
+          videoPreviewState.currentTimeAtMs = nowMs;
+        } else if (act.func === 'playVideo') {
+          videoPreviewState.playerState = 1;
+        } else if (act.func === 'pauseVideo') {
+          videoPreviewState.playerState = 2;
+        } else if (act.func === 'setPlaybackRate') {
+          videoPreviewState.playbackRate = Number(act.args?.[0] ?? 1);
+        }
+        postVideoPreviewCommand(act.func, act.args);
       }
-      postVideoPreviewCommand(act.func, act.args);
     }
 
     const shieldEl = rootEl?.querySelector('#music-hub-video-shield');
     if (shieldEl) {
       shieldEl.setAttribute('aria-label', audioPlaying ? 'Jeda lagu dan video' : 'Putar lagu dan video');
     }
-    const statusEl = rootEl?.querySelector('#music-hub-video-sync-status');
-    if (statusEl) {
-      const drift =
-        typeof videoPreviewState.currentTime === 'number'
-          ? Math.abs(videoPreviewState.currentTime - audioTime)
-          : 0;
-      statusEl.textContent = audioPlaying
-        ? drift > 1.35
-          ? 'Menyinkronkan video...'
-          : Math.abs((videoPreviewState.playbackRate || 1) - 1) >= 0.01
-          ? 'Menyamakan ritme...'
-          : 'Tersinkron · Bisu'
-        : 'Dijeda bersama audio';
-    }
+    syncVideoPreviewStatusUi(audioPlaying, absDrift, nowMs);
   }
 
   function registerVideoPreviewListening() {
     const iframe = rootEl?.querySelector('#music-hub-video-iframe');
     if (!iframe?.contentWindow) return;
+    videoPreviewState.iframeLoaded = true;
     try {
       iframe.contentWindow.postMessage(
         JSON.stringify({ event: 'listening', id: 'music-hub-video-iframe', channel: 'widget' }),
@@ -3451,10 +3565,24 @@ export function createToolsHubController({
       ? _musicMods.logic.parseYtIframePostMessage(event.data)
       : null;
     if (!parsed) return;
-    const becameReady = Boolean(parsed.ready && !videoPreviewState.ready);
-    if (parsed.ready) videoPreviewState.ready = true;
+
+    const nowMs = Date.now();
+    videoPreviewState.iframeLoaded = true;
+    if (typeof parsed.errorCode === 'number') {
+      videoPreviewState.hasError = true;
+      syncVideoPreviewStatusUi(Boolean(ensureMusicHubController()?.getState()?.isPlaying), 99, nowMs);
+      return;
+    }
+
+    const becameReady = Boolean((parsed.ready || parsed.playerState === 1 || parsed.playerState === 3) && !videoPreviewState.ready);
+    if (parsed.ready || parsed.playerState === 1 || parsed.playerState === 3) {
+      videoPreviewState.ready = true;
+      videoPreviewState.hasError = false;
+      rootEl?.querySelector('#music-hub-video-preview')?.classList.add('is-ready');
+    }
     if (typeof parsed.currentTime === 'number') {
       videoPreviewState.currentTime = parsed.currentTime;
+      videoPreviewState.currentTimeAtMs = nowMs;
     }
     if (typeof parsed.playerState === 'number') {
       videoPreviewState.playerState = parsed.playerState;
@@ -3462,9 +3590,20 @@ export function createToolsHubController({
     const ctrl = ensureMusicHubController();
     if (ctrl) {
       if (becameReady) {
+        const qMeta = getAdaptiveVideoQualityMeta();
+        videoPreviewState.quality = qMeta.vq;
+        videoPreviewState.qualityLabel = qMeta.label;
         postVideoPreviewCommand('mute', []);
+        postVideoPreviewCommand('setPlaybackQuality', [qMeta.suggestedQuality]);
       }
       syncVideoPreviewWithState(ctrl.getState(), { force: becameReady });
+      if (parsed.playerState === 1 && !videoPreviewState.postInitialSyncDone) {
+        videoPreviewState.postInitialSyncDone = true;
+        setTimeout(() => {
+          const snap = ensureMusicHubController()?.getState();
+          if (snap) syncVideoPreviewWithState(snap);
+        }, 380);
+      }
     }
   }
 
@@ -3472,7 +3611,7 @@ export function createToolsHubController({
     if (!mounted || document.hidden || toolState.activeSubTab !== 'music') return;
     const ctrl = ensureMusicHubController();
     if (ctrl) {
-      setTimeout(() => syncVideoPreviewWithState(ctrl.getState(), { force: true }), 220);
+      setTimeout(() => syncVideoPreviewWithState(ctrl.getState(), { force: true }), 180);
     }
   }
 
@@ -3480,6 +3619,18 @@ export function createToolsHubController({
     if (videoPreviewMsgBound) return;
     window.addEventListener('message', onVideoPreviewWindowMessage);
     document.addEventListener('visibilitychange', onVideoPreviewVisibilityChange);
+    if (typeof navigator !== 'undefined' && navigator.connection?.addEventListener) {
+      videoNetChangeHandler = () => {
+        if (!mounted || toolState.activeSubTab !== 'music') return;
+        const qMeta = getAdaptiveVideoQualityMeta();
+        videoPreviewState.quality = qMeta.vq;
+        videoPreviewState.qualityLabel = qMeta.label;
+        postVideoPreviewCommand('setPlaybackQuality', [qMeta.suggestedQuality]);
+        const snap = ensureMusicHubController()?.getState();
+        if (snap) syncVideoPreviewStatusUi(Boolean(snap.isPlaying), 0, Date.now());
+      };
+      navigator.connection.addEventListener('change', videoNetChangeHandler);
+    }
     videoPreviewMsgBound = true;
   }
 
@@ -3489,9 +3640,14 @@ export function createToolsHubController({
     if (!mState?.videoPreviewEnabled || !safeVideoId) return '';
     const dur = mState.duration || active?.duration || 180;
     const cur = Math.min(dur, Math.max(0, mState.currentTime || 0));
+    const qMeta = getAdaptiveVideoQualityMeta();
+    const isSameReady = videoPreviewState.videoId === safeVideoId && videoPreviewState.ready;
     return `
-      <div class="ytm-video-preview-wrap" id="music-hub-video-preview" data-video-id="${escapeHtml(safeVideoId)}">
+      <div class="ytm-video-preview-wrap ${isSameReady ? 'is-ready' : ''}" id="music-hub-video-preview" data-video-id="${escapeHtml(safeVideoId)}">
         <div class="ytm-video-preview-stage">
+          <div class="ytm-video-skeleton" aria-hidden="true">
+            <span class="ytm-video-skeleton-badge">Menyiapkan video ${escapeHtml(qMeta.shortLabel)}...</span>
+          </div>
           <iframe
             id="music-hub-video-iframe"
             src="${escapeHtml(buildVideoPreviewUrl(safeVideoId, cur, mState.isPlaying))}"
@@ -3511,7 +3667,18 @@ export function createToolsHubController({
           ></button>
         </div>
         <div class="ytm-video-preview-bar">
-          <span id="music-hub-video-sync-status">${mState.isPlaying ? 'Tersinkron · Bisu' : 'Dijeda bersama audio'}</span>
+          <div class="ytm-video-status-group">
+            <span
+              id="music-hub-video-sync-status"
+              class="ytm-sync-status ${mState.isPlaying ? 'is-running is-animating' : 'is-running is-paused'}"
+              data-sync-mode="running"
+              data-sync-animate="${mState.isPlaying ? 'true' : 'false'}"
+            >
+              <span class="ytm-sync-icon" aria-hidden="true"></span>
+              <span class="ytm-sync-label">Sinkronisasi berjalan</span>
+            </span>
+            <span id="music-hub-video-quality-pill" class="ytm-video-quality-pill" data-vq="${escapeHtml(qMeta.vq)}" title="Kualitas video menyesuaikan koneksi dan perangkat secara otomatis">${escapeHtml(qMeta.label)}</span>
+          </div>
           <div class="ytm-video-preview-actions">
             <button type="button" id="music-hub-video-resync-btn" class="ytm-chip-btn" data-music-control="true" title="Sinkronkan ulang posisi video dengan lagu">↺ Sinkron</button>
             ${
@@ -3540,24 +3707,43 @@ export function createToolsHubController({
         // Leave the live iframe completely untouched in DOM — zero detach, zero reload!
         syncVideoPreviewWithState(nextState);
       } else if (wantsVideo) {
-        videoHost.innerHTML = buildMusicVideoHostHtml(nextState);
+        const qMeta = getAdaptiveVideoQualityMeta();
         videoPreviewState = {
           videoId: safeVid,
           currentTime: Math.max(0, Number(nextState.currentTime) || 0),
+          currentTimeAtMs: Date.now(),
           playerState: nextState.isPlaying ? 1 : 2,
           playbackRate: 1,
           lastSeekSyncAtMs: Date.now(),
+          syncStartedAtMs: Date.now(),
+          lastGoodSyncAtMs: 0,
+          consecutiveSeekFails: 0,
+          hasError: false,
+          postInitialSyncDone: false,
+          iframeLoaded: false,
           ready: false,
+          quality: qMeta.vq,
+          qualityLabel: qMeta.label,
         };
+        videoHost.innerHTML = buildMusicVideoHostHtml(nextState);
       } else {
         if (videoHost.innerHTML) videoHost.innerHTML = '';
         videoPreviewState = {
           videoId: '',
           currentTime: null,
+          currentTimeAtMs: 0,
           playerState: null,
           playbackRate: 1,
           lastSeekSyncAtMs: 0,
+          syncStartedAtMs: 0,
+          lastGoodSyncAtMs: 0,
+          consecutiveSeekFails: 0,
+          hasError: false,
+          postInitialSyncDone: false,
+          iframeLoaded: false,
           ready: false,
+          quality: 'large',
+          qualityLabel: 'Adaptif',
         };
       }
     }
@@ -3991,10 +4177,10 @@ export function createToolsHubController({
           ${
             showVideoPreview
               ? ''
-              : `<div class="ytm-art-frame ${mState.isPlaying ? 'is-playing' : ''}">
+              : `<div class="ytm-art-frame is-shimmer ${mState.isPlaying ? 'is-playing' : ''}">
                   ${
                     active?.artwork
-                      ? `<img src="${escapeHtml(active.artwork)}" alt="${escapeHtml(active.title)}" width="240" height="240" class="ytm-art-img" onerror="this.src='${escapeHtml(active.artworkFallback || '')}'" />`
+                      ? `<img src="${escapeHtml(active.artwork)}" alt="${escapeHtml(active.title)}" width="240" height="240" class="ytm-art-img" onload="this.parentElement?.classList.add('is-loaded')" onerror="this.src='${escapeHtml(active.artworkFallback || '')}';this.parentElement?.classList.add('is-loaded')" />`
                       : `<span class="ytm-art-fallback" aria-hidden="true">♪</span>`
                   }
                   <div class="ytm-eq-pill" aria-hidden="true">
@@ -4005,12 +4191,16 @@ export function createToolsHubController({
 
           <div class="ytm-track-header">
             <div class="ytm-track-titles">
-              <h3 class="ytm-track-title" id="music-hub-track-title">
-                ${escapeHtml(active?.title || 'Pilih atau Putar Lagu Viral Indonesia')}
-              </h3>
-              <p class="ytm-track-artist" id="music-hub-track-artist">
-                ${escapeHtml(active?.artist || 'Artis YT Music')} • <span>${escapeHtml(active?.genre || 'Viral Indonesia')}</span>
-              </p>
+              ${
+                mState.isLoading && !active
+                  ? `<div class="ytm-title-skeleton" aria-hidden="true"><span class="ytm-skeleton-bar is-title"></span><span class="ytm-skeleton-bar is-sub"></span></div>`
+                  : `<h3 class="ytm-track-title" id="music-hub-track-title">
+                      ${escapeHtml(active?.title || 'Pilih atau Putar Lagu Viral Indonesia')}
+                    </h3>
+                    <p class="ytm-track-artist" id="music-hub-track-artist">
+                      ${escapeHtml(active?.artist || 'Artis YT Music')} • <span>${escapeHtml(active?.genre || 'Viral Indonesia')}</span>
+                    </p>`
+              }
             </div>
             <div class="ytm-track-badges">
               <span class="ytm-queue-pill mono-num">${posNum} / ${totalNum}</span>
@@ -4322,7 +4512,14 @@ export function createToolsHubController({
                 <div class="ytm-lyrics-scroll" id="music-hub-lyrics-scroll" data-lyrics-video-id="${escapeHtml(String(active?.videoId || ''))}">
                   ${
                     lyricsState.loading
-                      ? `<div class="ytm-lyrics-empty">Mengambil lirik resmi dari YouTube Music...</div>`
+                      ? `<div class="ytm-lyrics-skeleton" role="status" aria-label="Memuat lirik resmi YouTube Music">
+                          <span class="ytm-skeleton-bar ytm-lyric-skeleton-line" style="width:78%"></span>
+                          <span class="ytm-skeleton-bar ytm-lyric-skeleton-line" style="width:62%"></span>
+                          <span class="ytm-skeleton-bar ytm-lyric-skeleton-line" style="width:86%"></span>
+                          <span class="ytm-skeleton-bar ytm-lyric-skeleton-line" style="width:54%"></span>
+                          <span class="ytm-skeleton-bar ytm-lyric-skeleton-line" style="width:74%"></span>
+                          <span class="ytm-skeleton-bar ytm-lyric-skeleton-line" style="width:66%"></span>
+                        </div>`
                       : !lyricsState.ok || !Array.isArray(lyricsState.lines) || lyricsState.lines.length === 0
                       ? `<div class="ytm-lyrics-empty">${escapeHtml(lyricsState.error || 'Lirik resmi belum tersedia untuk lagu ini.')}</div>`
                       : lyricsState.lines
@@ -4368,7 +4565,7 @@ export function createToolsHubController({
             ${playAttr}="${escapeHtml(track.id)}"
             data-music-control="true"
           >
-            <div class="ytm-row-thumb-wrap">
+            <div class="ytm-row-thumb-wrap is-shimmer">
               <img
                 src="${escapeHtml(track.artwork)}"
                 alt=""
@@ -4376,7 +4573,8 @@ export function createToolsHubController({
                 height="46"
                 loading="lazy"
                 class="ytm-row-thumb"
-                onerror="this.src='${escapeHtml(track.artworkFallback || '')}'"
+                onload="this.parentElement?.classList.add('is-loaded')"
+                onerror="this.src='${escapeHtml(track.artworkFallback || '')}';this.parentElement?.classList.add('is-loaded')"
               />
               <span class="ytm-row-overlay-icon" aria-hidden="true">
                 ${isCurrent && mState.isPlaying ? '❚❚' : '▶'}
@@ -4720,9 +4918,9 @@ export function createToolsHubController({
 
         <div class="ytm-tracklist" role="listbox" aria-label="Daftar putar YouTube Music">
           ${
-            mState.isSearching && list.length === 0
+            mState.isSearching || ((mState.isSyncingTrends || mState.isLoading) && list.length === 0)
               ? `<div class="ytm-skeleton-list" aria-hidden="true">
-                  ${Array.from({ length: 5 })
+                  ${Array.from({ length: 6 })
                     .map(
                       () => `
                     <div class="ytm-skeleton-row">
@@ -5056,6 +5254,12 @@ export function createToolsHubController({
       videoResyncBtn.dataset.syncBound = '1';
       videoResyncBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        videoPreviewState.hasError = false;
+        videoPreviewState.consecutiveSeekFails = 0;
+        videoPreviewState.syncStartedAtMs = Date.now();
+        const qMeta = getAdaptiveVideoQualityMeta();
+        postVideoPreviewCommand('mute', []);
+        postVideoPreviewCommand('setPlaybackQuality', [qMeta.suggestedQuality]);
         const snap = ctrl.getState();
         syncVideoPreviewWithState(snap, { force: true });
         onToast('Posisi video disinkronkan ulang dengan lagu.');
@@ -5073,21 +5277,26 @@ export function createToolsHubController({
     if (previewIframe && !previewIframe.dataset.syncBound) {
       previewIframe.dataset.syncBound = '1';
       previewIframe.addEventListener('load', () => {
+        videoPreviewState.iframeLoaded = true;
         registerVideoPreviewListening();
         setTimeout(() => {
           if (!videoPreviewState.ready) {
             registerVideoPreviewListening();
             return;
           }
+          const qMeta = getAdaptiveVideoQualityMeta();
           const snap = ctrl.getState();
           postVideoPreviewCommand('mute', []);
+          postVideoPreviewCommand('setPlaybackQuality', [qMeta.suggestedQuality]);
           syncVideoPreviewWithState(snap, { force: true });
-        }, 250);
+        }, 240);
         setTimeout(() => {
+          const qMeta = getAdaptiveVideoQualityMeta();
           const snap = ctrl.getState();
           postVideoPreviewCommand('mute', []);
+          postVideoPreviewCommand('setPlaybackQuality', [qMeta.suggestedQuality]);
           syncVideoPreviewWithState(snap, { force: true });
-        }, 900);
+        }, 850);
       });
     }
 
@@ -5405,11 +5614,57 @@ export function createToolsHubController({
     });
   }
 
+  function renderMusicHubSkeletonHtml() {
+    return `
+      <div class="ytm-hub-skeleton-shell" role="status" aria-label="Memuat YT Music Hub...">
+        <div class="ytm-skeleton-hero-card">
+          <div class="ytm-skeleton-thumb"></div>
+          <div class="ytm-skeleton-lines">
+            <span class="ytm-skeleton-bar is-title" style="width:45%"></span>
+            <span class="ytm-skeleton-bar is-sub" style="width:72%"></span>
+          </div>
+        </div>
+        <div class="music-hub-grid">
+          <div class="ytm-skeleton-stage-card">
+            <div class="ytm-skeleton-art"></div>
+            <div class="ytm-skeleton-lines">
+              <span class="ytm-skeleton-bar is-title" style="width:62%"></span>
+              <span class="ytm-skeleton-bar is-sub" style="width:40%"></span>
+            </div>
+            <span class="ytm-skeleton-bar" style="width:100%;height:8px;margin-top:0.4rem"></span>
+            <div class="ytm-skeleton-controls">
+              <span class="ytm-skeleton-circle"></span>
+              <span class="ytm-skeleton-circle is-lg"></span>
+              <span class="ytm-skeleton-circle"></span>
+            </div>
+          </div>
+          <div class="ytm-skeleton-queue-card">
+            <span class="ytm-skeleton-bar" style="width:100%;height:38px;border-radius:10px"></span>
+            <div class="ytm-skeleton-list">
+              ${Array.from({ length: 5 })
+                .map(
+                  () => `
+                <div class="ytm-skeleton-row">
+                  <div class="ytm-skeleton-thumb"></div>
+                  <div class="ytm-skeleton-lines">
+                    <span class="ytm-skeleton-bar is-title"></span>
+                    <span class="ytm-skeleton-bar is-sub"></span>
+                  </div>
+                </div>`
+                )
+                .join('')}
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderMusicPanel() {
     if (!_musicMods) {
       return `
         <section class="tool-panel music-hub-panel" data-testid="music-hub-panel">
-          ${renderLazyLoadingCard('YT Music Hub')}
+          ${renderMusicHubSkeletonHtml()}
         </section>
       `;
     }
