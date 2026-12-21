@@ -77,7 +77,7 @@ import {
   shouldStopSilentHoldAndPauseNotification,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=130';
+} from './music-logic.js?v=131';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -1578,6 +1578,10 @@ export function initMusicPlayer() {
   let audioElUnlocked = false;
   let isUnlockingAudio = false;
   let suppressNextFabClick = false;
+  let playbackEpoch = 0;
+  let ytBufferShowTimer = null;
+  let lastYtAutoResumeAt = 0;
+  let ytAutoResumeCount = 0;
   let lastError = '';
   let consecutiveErrors = 0;
   let currentTime = Number(initialSession.currentTime) || 0;
@@ -3026,6 +3030,11 @@ export function initMusicPlayer() {
               };
               if (state === YTState.PLAYING) {
                 if (activeEngine !== 'yt-iframe') return;
+                if (ytBufferShowTimer) {
+                  clearTimeout(ytBufferShowTimer);
+                  ytBufferShowTimer = null;
+                }
+                ytAutoResumeCount = 0;
                 if (pendingYtSeekSeconds > 2) {
                   try {
                     const ytCurNow = Number(ytPlayer.getCurrentTime?.() || 0);
@@ -3037,6 +3046,7 @@ export function initMusicPlayer() {
                   }
                   pendingYtSeekSeconds = 0;
                 }
+                const wasChanged = !isPlaying || isLoading || Boolean(lastError);
                 isPlaying = true;
                 isLoading = false;
                 lastError = '';
@@ -3057,26 +3067,47 @@ export function initMusicPlayer() {
                 });
                 startTimeTicker();
                 syncMediaPositionState();
-                renderWidget();
-                notifySubscribers('play');
+                if (wasChanged) {
+                  renderWidget();
+                  notifySubscribers('play');
+                }
               } else if (state === YTState.BUFFERING) {
                 if (activeEngine !== 'yt-iframe') return;
-                isLoading = true;
-                notifySubscribers('loading');
+                // Debounce buffering spinner so brief micro-buffers never thrash the UI DOM
+                if (!ytBufferShowTimer && !isLoading) {
+                  ytBufferShowTimer = setTimeout(() => {
+                    ytBufferShowTimer = null;
+                    if (activeEngine !== 'yt-iframe' || explicitPaused) return;
+                    if (getYtPlayerStateSafe() === 3 && !isLoading) {
+                      isLoading = true;
+                      notifySubscribers('loading');
+                    }
+                  }, 1200);
+                }
               } else if (state === YTState.PAUSED) {
                 if (activeEngine !== 'yt-iframe') return;
+                if (ytBufferShowTimer) {
+                  clearTimeout(ytBufferShowTimer);
+                  ytBufferShowTimer = null;
+                }
                 // Mobile OS often fires YTState.PAUSED 50-300ms BEFORE visibilitychange/hidden flips true.
                 // Never replace the user's chosen song with another song — resolve and hand off the EXACT same track!
                 if (!explicitPaused) {
                   const isHiddenOrBlurred =
                     (typeof document !== 'undefined' && (document.hidden || !document.hasFocus?.())) ||
                     Date.now() - lastFocusTransitionAt < 5000;
-                  if (isDesktopBrowser && ytReady && ytPlayer?.playVideo) {
-                    try {
-                      ytPlayer.playVideo();
-                    } catch {
-                      // Ignore
+                  if (isDesktopBrowser && ytReady && ytPlayer?.playVideo && !isHiddenOrBlurred) {
+                    const nowMs = Date.now();
+                    if (ytAutoResumeCount < 2 && nowMs - lastYtAutoResumeAt >= 2500) {
+                      ytAutoResumeCount += 1;
+                      lastYtAutoResumeAt = nowMs;
+                      try {
+                        ytPlayer.playVideo();
+                      } catch {
+                        // Ignore
+                      }
                     }
+                    return;
                   }
                   if (isHiddenOrBlurred) {
                     handoffToBackgroundSafeAudio('yt-hidden-pause').then((switched) => {
@@ -3088,7 +3119,10 @@ export function initMusicPlayer() {
                       ) {
                         return;
                       }
-                      if (ytReady && ytPlayer?.playVideo) {
+                      const nowMs = Date.now();
+                      if (ytReady && ytPlayer?.playVideo && ytAutoResumeCount < 2 && nowMs - lastYtAutoResumeAt >= 2500) {
+                        ytAutoResumeCount += 1;
+                        lastYtAutoResumeAt = nowMs;
                         try {
                           ytPlayer.playVideo();
                         } catch {
@@ -3108,7 +3142,7 @@ export function initMusicPlayer() {
                     ) {
                       handoffToBackgroundSafeAudio('yt-delayed-hidden-pause');
                     }
-                  }, 140);
+                  }, 180);
                   return;
                 }
                 if (!isLoading) {
@@ -3303,6 +3337,12 @@ export function initMusicPlayer() {
 
   function executePlaybackNow(track, { startSeconds = 0 } = {}) {
     if (!track) return;
+    const myEpoch = ++playbackEpoch;
+    if (ytBufferShowTimer) {
+      clearTimeout(ytBufferShowTimer);
+      ytBufferShowTimer = null;
+    }
+    ytAutoResumeCount = 0;
     initYouTubeEngine();
     hydrateTrackStreamFromCache(track);
     const isSameTrackRestart = currentTrack?.id === track.id;
@@ -3507,7 +3547,7 @@ export function initMusicPlayer() {
 
     racePromise
       .then((raceResult) => {
-        if (explicitPaused || currentTrack?.id !== track.id) return;
+        if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
         if (!isSearching) finishLoadingProgress();
         if (
           raceResult &&
@@ -3523,7 +3563,7 @@ export function initMusicPlayer() {
         if (raceResult === '__YT_FAST_FALLBACK__' && isHiddenNow && !isDesktopBrowser) {
           bgPromise
             .then((lateUrl) => {
-              if (explicitPaused || currentTrack?.id !== track.id) return;
+              if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
               if (lateUrl && !failedStreamUrls.has(lateUrl) && !isBlockedAudioWrapperUrl(lateUrl)) {
                 propagateResolvedStreamToPools(track, lateUrl);
                 executePlaybackNow(track, { startSeconds: getResumeSecondsForTrack(track) });
@@ -3532,7 +3572,7 @@ export function initMusicPlayer() {
               }
             })
             .catch(() => {
-              if (!explicitPaused && currentTrack?.id === track.id) {
+              if (myEpoch === playbackEpoch && !explicitPaused && currentTrack?.id === track.id) {
                 pauseSilentHoldOnBackgroundFailure('bg-unavailable');
               }
             });
@@ -3543,6 +3583,7 @@ export function initMusicPlayer() {
           startYoutubePlaybackForTrack(track, getResumeSecondsForTrack(track));
           bgPromise
             .then((lateUrl) => {
+              if (myEpoch !== playbackEpoch) return;
               if (lateUrl && !failedStreamUrls.has(lateUrl) && !isBlockedAudioWrapperUrl(lateUrl)) {
                 propagateResolvedStreamToPools(track, lateUrl);
                 if (!explicitPaused && currentTrack?.id === track.id && activeEngine === 'yt-iframe') {
@@ -3550,13 +3591,14 @@ export function initMusicPlayer() {
                 }
               } else if (!explicitPaused && currentTrack?.id === track.id && activeEngine === 'yt-iframe') {
                 setTimeout(() => {
-                  if (explicitPaused || currentTrack?.id !== track.id || track.streamUrl) return;
+                  if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id || track.streamUrl) return;
                   resolveBackgroundStreamForTrack(track, {
                     allowAltYt: true,
                     bypassCache: true,
                     priority: true,
                   })
                     .then((retryUrl) => {
+                      if (myEpoch !== playbackEpoch) return;
                       if (retryUrl && !failedStreamUrls.has(retryUrl) && !isBlockedAudioWrapperUrl(retryUrl)) {
                         propagateResolvedStreamToPools(track, retryUrl);
                         if (!explicitPaused && currentTrack?.id === track.id && activeEngine === 'yt-iframe') {
@@ -5713,6 +5755,9 @@ export function initMusicPlayer() {
     if (activeEngine === 'audio-el') {
       if (audio.ended) {
         triggerSeamlessAutoNext('ended');
+      } else if (isLoading && isSilentHold) {
+        // Already actively resolving a stream in flight — do NOT restart executePlaybackNow and cause ghost flicker!
+        return;
       } else if (audio.error || (!audio.src && !activeAudioSourceUrl) || isSilentHold) {
         executePlaybackNow(currentTrack, { startSeconds: resumeSec });
       } else {
@@ -5728,6 +5773,12 @@ export function initMusicPlayer() {
         }
       }
     } else if (activeEngine === 'yt-iframe') {
+      const ytStateNow = getYtPlayerStateSafe();
+      // If YouTube iframe is ALREADY playing or buffering smoothly, leave it completely undisturbed!
+      if (ytStateNow === 1 || ytStateNow === 3) {
+        syncMediaPositionState();
+        return;
+      }
       hydrateTrackStreamFromCache(currentTrack);
       if (currentTrack.streamUrl) {
         handoffToBackgroundSafeAudio(reason, resumeSec);
@@ -5736,7 +5787,7 @@ export function initMusicPlayer() {
       // Resume YT IFrame cleanly at saved timestamp immediately while foreground is back
       if (ytReady && ytPlayer?.playVideo) {
         try {
-          if (wasPausedOnBgWait || !isPlaying || !isSilentHold) {
+          if (wasPausedOnBgWait && !isSilentHold) {
             startSilentHoldForBackgroundTransition({ force: true });
           }
           const ytCur = Number(ytPlayer.getCurrentTime?.() || 0);
@@ -5745,12 +5796,15 @@ export function initMusicPlayer() {
             ytPlayer.seekTo?.(resumeSec, true);
           }
           ytPlayer.playVideo();
+          const wasChanged = !isPlaying || Boolean(lastError);
           isPlaying = true;
           lastError = '';
           startTimeTicker();
           syncMediaPositionState();
-          renderWidget();
-          notifySubscribers('play');
+          if (wasChanged) {
+            renderWidget();
+            notifySubscribers('play');
+          }
         } catch {
           // Ignore YT resume error
         }

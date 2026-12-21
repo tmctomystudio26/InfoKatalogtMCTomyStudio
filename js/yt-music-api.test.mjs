@@ -532,7 +532,7 @@ test('synchronized YouTube video preview URL, postMessage parser, and drift corr
   assert.ok(url.includes('controls=0'));
   assert.ok(url.includes('mute=1'));
   assert.ok(url.includes('autoplay=1'));
-  assert.ok(url.includes('start=25'));
+  assert.ok(url.includes('start=26'));
   assert.ok(url.includes('origin=https%3A%2F%2Fmanifestudio.my.id'));
   assert.equal(buildSyncedVideoPreviewUrl('bad'), '');
 
@@ -546,7 +546,7 @@ test('synchronized YouTube video preview URL, postMessage parser, and drift corr
   assert.deepEqual(parseYtIframePostMessage({ event: 'onStateChange', info: 2 }), { playerState: 2 });
   assert.equal(parseYtIframePostMessage('not-json'), null);
 
-  // Video at 0:10 while audio at 0:25 -> hard seek + keep playing
+  // Video at 0:10 while audio at 0:25 -> hard seek with +0.45s latency lead compensation
   const drifted = computeVideoPreviewSyncActions({
     audioTime: 25,
     audioPlaying: true,
@@ -555,29 +555,82 @@ test('synchronized YouTube video preview URL, postMessage parser, and drift corr
     lastSeekSyncAtMs: 0,
     nowMs: 5000,
   });
-  assert.deepEqual(drifted, [{ func: 'seekTo', args: [25, true] }]);
+  assert.deepEqual(drifted, [{ func: 'seekTo', args: [25.45, true] }]);
 
-  // Within tolerance & cooldown respected -> no stutter seek
-  const smallDrift = computeVideoPreviewSyncActions({
+  // Video lagging +0.6s during cooldown -> smooth 1.1x micro-catchup (no hard seek stutter)
+  const lagCatchup = computeVideoPreviewSyncActions({
     audioTime: 25.6,
     audioPlaying: true,
     previewTime: 25,
     previewPlayerState: 1,
+    currentPlaybackRate: 1,
     lastSeekSyncAtMs: 4500,
     nowMs: 5000,
   });
-  assert.deepEqual(smallDrift, []);
+  assert.deepEqual(lagCatchup, [{ func: 'setPlaybackRate', args: [1.1] }]);
 
-  // Audio paused while video still playing -> pauseVideo
+  // Minor lag (+0.35s) -> gentle 1.05x speed-up
+  const gentleLag = computeVideoPreviewSyncActions({
+    audioTime: 25.35,
+    audioPlaying: true,
+    previewTime: 25,
+    previewPlayerState: 1,
+    currentPlaybackRate: 1,
+    lastSeekSyncAtMs: 0,
+    nowMs: 5000,
+  });
+  assert.deepEqual(gentleLag, [{ func: 'setPlaybackRate', args: [1.05] }]);
+
+  // Video slightly ahead (-0.35s) -> gentle 0.95x slow-down
+  const gentleAhead = computeVideoPreviewSyncActions({
+    audioTime: 25,
+    audioPlaying: true,
+    previewTime: 25.35,
+    previewPlayerState: 1,
+    currentPlaybackRate: 1,
+    lastSeekSyncAtMs: 0,
+    nowMs: 5000,
+  });
+  assert.deepEqual(gentleAhead, [{ func: 'setPlaybackRate', args: [0.95] }]);
+
+  // Locked within 0.25s after catch-up -> restore normal 1x playbackRate
+  const restoreRate = computeVideoPreviewSyncActions({
+    audioTime: 25.1,
+    audioPlaying: true,
+    previewTime: 25,
+    previewPlayerState: 1,
+    currentPlaybackRate: 1.1,
+    lastSeekSyncAtMs: 0,
+    nowMs: 5000,
+  });
+  assert.deepEqual(restoreRate, [{ func: 'setPlaybackRate', args: [1] }]);
+
+  // Already locked at 1x -> no actions emitted
+  const locked = computeVideoPreviewSyncActions({
+    audioTime: 25.1,
+    audioPlaying: true,
+    previewTime: 25,
+    previewPlayerState: 1,
+    currentPlaybackRate: 1,
+    lastSeekSyncAtMs: 0,
+    nowMs: 5000,
+  });
+  assert.deepEqual(locked, []);
+
+  // Audio paused while video still playing at 1.1x -> pauseVideo & reset rate to 1x
   const pausedSync = computeVideoPreviewSyncActions({
     audioTime: 25,
     audioPlaying: false,
     previewTime: 25,
     previewPlayerState: 1,
+    currentPlaybackRate: 1.1,
     lastSeekSyncAtMs: 0,
     nowMs: 5000,
   });
-  assert.deepEqual(pausedSync, [{ func: 'pauseVideo', args: [] }]);
+  assert.deepEqual(pausedSync, [
+    { func: 'pauseVideo', args: [] },
+    { func: 'setPlaybackRate', args: [1] },
+  ]);
 });
 
 test('strict artist matching rejects wrong singers/covers like Arif Project or Denny Caknan for Negoro Angin by Niken Salindry', () => {

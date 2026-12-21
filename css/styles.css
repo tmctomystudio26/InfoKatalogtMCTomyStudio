@@ -8437,6 +8437,10 @@ a {
   box-sizing: border-box;
 }
 
+.ytm-stage-buffer-bar[hidden] {
+  display: none;
+}
+
 .ytm-progress-banner-head {
   display: flex;
   align-items: center;

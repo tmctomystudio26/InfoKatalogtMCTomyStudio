@@ -2028,7 +2028,7 @@ export function getAudioSourceBadgeMeta(activeEngine, streamSource = '', verifie
 export function buildSyncedVideoPreviewUrl(videoId, { startSeconds = 0, autoplay = false, origin = '' } = {}) {
   const cleanId = String(videoId || '').trim();
   if (!/^[a-zA-Z0-9_-]{11}$/.test(cleanId)) return '';
-  const startSec = Math.max(0, Math.floor(Number(startSeconds) || 0));
+  const startSec = Math.max(0, Math.round(Number(startSeconds) || 0));
   const params = new URLSearchParams({
     enablejsapi: '1',
     controls: '0',
@@ -2100,27 +2100,42 @@ export function parseYtIframePostMessage(rawData) {
 }
 
 /**
- * Decides whether the muted video preview iframe should hard-seek or play/pause to stay locked with audio.
+ * Decides whether the muted video preview iframe should hard-seek (with latency lead compensation),
+ * smoothly catch up via playbackRate micro-adjustments, or play/pause to stay locked with audio.
  */
 export function computeVideoPreviewSyncActions({
   audioTime = 0,
   audioPlaying = false,
   previewTime = null,
   previewPlayerState = null,
+  currentPlaybackRate = 1,
   lastSeekSyncAtMs = 0,
   nowMs = 0,
   force = false,
-  toleranceSec = 1.5,
-  cooldownMs = 1800,
+  toleranceSec = 1.35,
+  softDriftSec = 0.25,
+  latencyLeadSec = 0.45,
+  cooldownMs = 2200,
 } = {}) {
   const actions = [];
   const targetSec = Math.max(0, Number(audioTime) || 0);
   const canSeekByCooldown = force || nowMs - lastSeekSyncAtMs >= cooldownMs;
   const hasPreviewTime = typeof previewTime === 'number' && Number.isFinite(previewTime);
-  const driftSec = hasPreviewTime ? Math.abs(previewTime - targetSec) : 0;
+  const signedDrift = hasPreviewTime ? targetSec - previewTime : 0; // positive = video is lagging behind audio
+  const absDrift = Math.abs(signedDrift);
+  const lead = audioPlaying ? Math.max(0, Number(latencyLeadSec) || 0) : 0;
+  let desiredRate = 1;
 
-  if (force || (hasPreviewTime && driftSec > toleranceSec && canSeekByCooldown)) {
-    actions.push({ func: 'seekTo', args: [Math.round(targetSec * 100) / 100, true] });
+  if (force || (hasPreviewTime && absDrift > toleranceSec && canSeekByCooldown)) {
+    const seekTarget = Math.round((targetSec + lead) * 100) / 100;
+    actions.push({ func: 'seekTo', args: [seekTarget, true] });
+    desiredRate = 1;
+  } else if (audioPlaying && hasPreviewTime && previewPlayerState === 1 && absDrift > softDriftSec) {
+    if (signedDrift > 0) {
+      desiredRate = signedDrift > 0.55 ? 1.1 : 1.05;
+    } else {
+      desiredRate = signedDrift < -0.55 ? 0.9 : 0.95;
+    }
   }
 
   // YT player states: -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued
@@ -2128,8 +2143,16 @@ export function computeVideoPreviewSyncActions({
     if (previewPlayerState !== 1 && previewPlayerState !== 3) {
       actions.push({ func: 'playVideo', args: [] });
     }
-  } else if (previewPlayerState === 1 || previewPlayerState === 3) {
-    actions.push({ func: 'pauseVideo', args: [] });
+    if (Math.abs(desiredRate - (Number(currentPlaybackRate) || 1)) >= 0.01) {
+      actions.push({ func: 'setPlaybackRate', args: [desiredRate] });
+    }
+  } else {
+    if (previewPlayerState === 1 || previewPlayerState === 3) {
+      actions.push({ func: 'pauseVideo', args: [] });
+    }
+    if (Math.abs((Number(currentPlaybackRate) || 1) - 1) >= 0.01) {
+      actions.push({ func: 'setPlaybackRate', args: [1] });
+    }
   }
 
   return actions;

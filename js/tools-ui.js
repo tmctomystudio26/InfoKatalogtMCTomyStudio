@@ -59,7 +59,7 @@ const loadSongFinderMod = () => (_songFinderMod ? Promise.resolve(_songFinderMod
 const loadMusicMods = () =>
   _musicMods
     ? Promise.resolve(_musicMods)
-    : Promise.all([import('./music.js?v=130'), import('./music-logic.js?v=130')]).then(([music, logic]) => {
+    : Promise.all([import('./music.js?v=131'), import('./music-logic.js?v=131')]).then(([music, logic]) => {
         _musicMods = { music, logic };
         return _musicMods;
       });
@@ -518,9 +518,12 @@ export function createToolsHubController({
     videoId: '',
     currentTime: null,
     playerState: null,
+    playbackRate: 1,
     lastSeekSyncAtMs: 0,
     ready: false,
   };
+  let lastMusicStageHtml = '';
+  let lastMusicQueueHtml = '';
   let lyricsScrollState = {
     videoId: '',
     scrollTop: 0,
@@ -3365,6 +3368,7 @@ export function createToolsHubController({
         videoId: vid,
         currentTime: null,
         playerState: null,
+        playbackRate: 1,
         lastSeekSyncAtMs: 0,
         ready: false,
       };
@@ -3379,6 +3383,7 @@ export function createToolsHubController({
           audioPlaying,
           previewTime: videoPreviewState.currentTime,
           previewPlayerState: videoPreviewState.playerState,
+          currentPlaybackRate: videoPreviewState.playbackRate || 1,
           lastSeekSyncAtMs: videoPreviewState.lastSeekSyncAtMs,
           nowMs,
           force: force || explicitSeek,
@@ -3393,6 +3398,8 @@ export function createToolsHubController({
         videoPreviewState.playerState = 1;
       } else if (act.func === 'pauseVideo') {
         videoPreviewState.playerState = 2;
+      } else if (act.func === 'setPlaybackRate') {
+        videoPreviewState.playbackRate = Number(act.args?.[0] ?? 1);
       }
       postVideoPreviewCommand(act.func, act.args);
     }
@@ -3408,8 +3415,10 @@ export function createToolsHubController({
           ? Math.abs(videoPreviewState.currentTime - audioTime)
           : 0;
       statusEl.textContent = audioPlaying
-        ? drift > 1.8
+        ? drift > 1.35
           ? 'Menyinkronkan video...'
+          : Math.abs((videoPreviewState.playbackRate || 1) - 1) >= 0.01
+          ? 'Menyamakan ritme...'
           : 'Tersinkron · Bisu'
         : 'Dijeda bersama audio';
     }
@@ -3423,7 +3432,6 @@ export function createToolsHubController({
         JSON.stringify({ event: 'listening', id: 'music-hub-video-iframe', channel: 'widget' }),
         'https://www.youtube-nocookie.com'
       );
-      postVideoPreviewCommand('mute', []);
     } catch {
       // Ignore postMessage race before frame init
     }
@@ -3443,6 +3451,7 @@ export function createToolsHubController({
       ? _musicMods.logic.parseYtIframePostMessage(event.data)
       : null;
     if (!parsed) return;
+    const becameReady = Boolean(parsed.ready && !videoPreviewState.ready);
     if (parsed.ready) videoPreviewState.ready = true;
     if (typeof parsed.currentTime === 'number') {
       videoPreviewState.currentTime = parsed.currentTime;
@@ -3452,7 +3461,10 @@ export function createToolsHubController({
     }
     const ctrl = ensureMusicHubController();
     if (ctrl) {
-      syncVideoPreviewWithState(ctrl.getState());
+      if (becameReady) {
+        postVideoPreviewCommand('mute', []);
+      }
+      syncVideoPreviewWithState(ctrl.getState(), { force: becameReady });
     }
   }
 
@@ -3533,6 +3545,7 @@ export function createToolsHubController({
           videoId: safeVid,
           currentTime: Math.max(0, Number(nextState.currentTime) || 0),
           playerState: nextState.isPlaying ? 1 : 2,
+          playbackRate: 1,
           lastSeekSyncAtMs: Date.now(),
           ready: false,
         };
@@ -3542,10 +3555,17 @@ export function createToolsHubController({
           videoId: '',
           currentTime: null,
           playerState: null,
+          playbackRate: 1,
           lastSeekSyncAtMs: 0,
           ready: false,
         };
       }
+    }
+
+    const nextStageHtml = buildMusicHubStageHtml(nextState);
+    // Skip identical DOM replacement to prevent zero-change flicker!
+    if (nextStageHtml === lastMusicStageHtml && stageWrap.querySelector('#music-hub-stage-slot')) {
+      return;
     }
 
     const prevLyricsBox = stageWrap.querySelector('#music-hub-lyrics-scroll');
@@ -3559,7 +3579,8 @@ export function createToolsHubController({
     );
     const savedLyricsScrollTop = preserveLyricsScroll ? prevLyricsBox.scrollTop : 0;
 
-    stageWrap.innerHTML = buildMusicHubStageHtml(nextState);
+    lastMusicStageHtml = nextStageHtml;
+    stageWrap.innerHTML = nextStageHtml;
 
     if (preserveLyricsScroll) {
       const nextLyricsBox = stageWrap.querySelector('#music-hub-lyrics-scroll');
@@ -3574,6 +3595,75 @@ export function createToolsHubController({
         );
       }
     }
+  }
+
+  function patchMusicHubControlsInPlace(mState) {
+    const card = rootEl?.querySelector('#music-hub-stage-slot');
+    if (!card) return false;
+    const active = mState.currentTrack || mState.tracks?.[0] || null;
+    const renderedId = card.getAttribute('data-track-id') || '';
+    const activeId = String(active?.id || '');
+    if (renderedId !== activeId) return false;
+
+    card.classList.toggle('is-playing', Boolean(mState.isPlaying));
+    const liveDot = card.querySelector('.ytm-live-dot');
+    if (liveDot) {
+      liveDot.classList.toggle('is-live', Boolean(mState.isPlaying));
+      liveDot.textContent = mState.isLoading
+        ? 'Memuat Stream...'
+        : mState.isPlaying
+        ? 'Sedang Diputar'
+        : mState.currentTrack
+        ? 'Dijeda'
+        : 'Siap Putar';
+    }
+    const artFrame = card.querySelector('.ytm-art-frame');
+    if (artFrame) artFrame.classList.toggle('is-playing', Boolean(mState.isPlaying));
+
+    const sourceBadge = getSourceBadgeMeta(mState.activeEngine, mState.streamSource, mState.verifiedMatch !== false);
+    const sourcePill = card.querySelector('.ytm-source-pill');
+    if (sourcePill) {
+      sourcePill.className = `ytm-source-pill is-${sourceBadge.tone}`;
+      sourcePill.title = sourceBadge.title;
+      sourcePill.textContent = sourceBadge.label;
+    }
+
+    const playBtn = card.querySelector('#music-hub-play-btn');
+    if (playBtn) {
+      playBtn.classList.toggle('is-playing', Boolean(mState.isPlaying));
+      playBtn.setAttribute('aria-label', mState.isPlaying ? 'Jeda lagu' : 'Putar lagu');
+      playBtn.title = mState.isPlaying ? 'Jeda' : 'Putar';
+      playBtn.innerHTML = mState.isLoading
+        ? `<svg class="ytm-spin" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="M4.9 19.1 7.8 16.2"/><path d="M2 12h4"/></svg>`
+        : mState.isPlaying
+        ? `<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4.5" height="16" rx="1.2"/><rect x="13.5" y="4" width="4.5" height="16" rx="1.2"/></svg>`
+        : `<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7,4 20,12 7,20"/></svg>`;
+    }
+
+    const stageBuf = card.querySelector('.ytm-stage-buffer-bar');
+    if (stageBuf) {
+      stageBuf.hidden = !mState.isLoading;
+      if (mState.isLoading) {
+        const loader = getLoadingProgressMeta({
+          isLoading: true,
+          isSearching: false,
+          phase: 'buffering',
+          label: mState.loadingLabel || 'Menyiapkan stream audio latar belakang...',
+          progress: mState.loadingProgress || 48,
+        });
+        const fill = stageBuf.querySelector('.ytm-progress-fill');
+        const pctEl = stageBuf.querySelector('.ytm-progress-pct');
+        const lbl = stageBuf.querySelector('.ytm-progress-spin-wrap > span:last-child');
+        if (fill) fill.style.width = `${loader.percent}%`;
+        if (pctEl) pctEl.textContent = `${loader.percent}%`;
+        if (lbl) lbl.textContent = loader.label;
+      }
+    }
+
+    if (mState.videoPreviewEnabled) {
+      syncVideoPreviewWithState(mState);
+    }
+    return true;
   }
 
   function getRepeatLabel(mode) {
@@ -3807,7 +3897,7 @@ export function createToolsHubController({
     const showVideoPreview = Boolean(mState.videoPreviewEnabled && safeVideoId);
 
     return `
-      <div class="ytm-stage-card ${mState.isPlaying ? 'is-playing' : ''}" id="music-hub-stage-slot">
+      <div class="ytm-stage-card ${mState.isPlaying ? 'is-playing' : ''}" id="music-hub-stage-slot" data-track-id="${escapeHtml(String(active?.id || ''))}">
         <div class="ytm-stage-topbar">
           <div class="ytm-brand-pill">
             <span class="ytm-logo-circle" aria-hidden="true">
@@ -4131,33 +4221,29 @@ export function createToolsHubController({
             : ''
         }
 
-        ${
-          mState.isLoading
-            ? (() => {
-                const loader = getLoadingProgressMeta({
-                  isLoading: mState.isLoading,
-                  isSearching: false,
-                  phase: mState.loadingPhase === 'buffering' ? 'buffering' : 'buffering',
-                  label: mState.loadingLabel || 'Menyiapkan stream audio latar belakang...',
-                  progress: mState.loadingProgress || 48,
-                });
-                return `
-                  <div class="ytm-stage-buffer-bar" role="status">
-                    <div class="ytm-progress-banner-head">
-                      <span class="ytm-progress-spin-wrap">
-                        <span class="ytm-inline-spinner" aria-hidden="true"></span>
-                        <span>${escapeHtml(loader.label)}</span>
-                      </span>
-                      <span class="ytm-progress-pct mono-num">${loader.percent}%</span>
-                    </div>
-                    <div class="ytm-progress-track">
-                      <div class="ytm-progress-fill" style="width: ${loader.percent}%"></div>
-                    </div>
-                  </div>
-                `;
-              })()
-            : ''
-        }
+        ${(() => {
+          const loader = getLoadingProgressMeta({
+            isLoading: Boolean(mState.isLoading),
+            isSearching: false,
+            phase: 'buffering',
+            label: mState.loadingLabel || 'Menyiapkan stream audio latar belakang...',
+            progress: mState.loadingProgress || 48,
+          });
+          return `
+            <div class="ytm-stage-buffer-bar" role="status" ${mState.isLoading ? '' : 'hidden'}>
+              <div class="ytm-progress-banner-head">
+                <span class="ytm-progress-spin-wrap">
+                  <span class="ytm-inline-spinner" aria-hidden="true"></span>
+                  <span>${escapeHtml(loader.label)}</span>
+                </span>
+                <span class="ytm-progress-pct mono-num">${loader.percent}%</span>
+              </div>
+              <div class="ytm-progress-track">
+                <div class="ytm-progress-fill" style="width: ${loader.percent}%"></div>
+              </div>
+            </div>
+          `;
+        })()}
 
         ${
           toolState.musicEqOpen
@@ -4989,13 +5075,19 @@ export function createToolsHubController({
       previewIframe.addEventListener('load', () => {
         registerVideoPreviewListening();
         setTimeout(() => {
+          if (!videoPreviewState.ready) {
+            registerVideoPreviewListening();
+            return;
+          }
           const snap = ctrl.getState();
+          postVideoPreviewCommand('mute', []);
           syncVideoPreviewWithState(snap, { force: true });
-        }, 350);
+        }, 250);
         setTimeout(() => {
           const snap = ctrl.getState();
+          postVideoPreviewCommand('mute', []);
           syncVideoPreviewWithState(snap, { force: true });
-        }, 1200);
+        }, 900);
       });
     }
 
@@ -6426,6 +6518,14 @@ export function createToolsHubController({
               return;
             }
             if (
+              (kind === 'play' || kind === 'pause' || kind === 'loading') &&
+              !isHubSeeking &&
+              !typingInStagePicker &&
+              patchMusicHubControlsInPlace(nextState)
+            ) {
+              return;
+            }
+            if (
               stageWrap &&
               kind !== 'trends' &&
               !isHubSeeking &&
@@ -6440,7 +6540,11 @@ export function createToolsHubController({
               bindMusicCategoryDrawerEvents(ctrl);
             }
             if (queueWrap && kind !== 'trends' && (!typingInQueueInput || kind === 'library')) {
-              queueWrap.innerHTML = buildMusicHubQueueHtml(nextState);
+              const nextQueueHtml = buildMusicHubQueueHtml(nextState);
+              if (nextQueueHtml !== lastMusicQueueHtml) {
+                lastMusicQueueHtml = nextQueueHtml;
+                queueWrap.innerHTML = nextQueueHtml;
+              }
             }
             bindMusicStageAndQueueEvents(ctrl);
           });
