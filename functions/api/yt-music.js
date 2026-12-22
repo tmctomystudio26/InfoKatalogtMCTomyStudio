@@ -895,8 +895,14 @@ export function scoreAudioCandidateMatch(target, candidate) {
   }
 
   if (!targetWantsRemix) {
-    if (/\b(live|concert|session|stage|fancam)\b/i.test(candLower)) score -= 24;
-    if (targetArtistCore.length > 0 && uploaderArtistHits === 0) score -= 18;
+    // Only penalize "live/session" when duration drifts significantly; many official Indonesian releases
+    // (e.g. Denny Caknan, Maulana Ardiansyah) ARE live-session recordings with exact-matching durations.
+    if (/\b(live|concert|session|stage|fancam)\b/i.test(candLower) && (targetDur <= 0 || durDiff > 15)) {
+      score -= 24;
+    }
+    if (targetArtistCore.length > 0 && uploaderArtistHits === 0) {
+      score -= targetDur > 0 && durDiff <= 15 && artistHits >= 1 ? 6 : 18;
+    }
     if (/\b(original|official|asli)\b/i.test(candLower)) score += 8;
   } else if (/\b(dj|remix|rmx|koplo|mashup|breakbeat|bootleg|kane|fvnky)\b/i.test(candLower)) {
     score += 10;
@@ -1812,6 +1818,208 @@ async function handleScMediaProxy(request, url) {
   }
 }
 
+const DIAG_YT_CLIENTS = [
+  {
+    clientName: 'ANDROID_VR',
+    clientVersion: '1.60.19',
+    androidSdkVersion: 32,
+    deviceMake: 'Oculus',
+    deviceModel: 'Quest 3',
+    osName: 'Android',
+    osVersion: '12L',
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+  },
+  {
+    clientName: 'IOS',
+    clientVersion: '20.10.4',
+    deviceMake: 'Apple',
+    deviceModel: 'iPhone16,2',
+    osName: 'iPhone',
+    osVersion: '18.3.2.22D82',
+    ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+  },
+  {
+    clientName: 'IOS_MUSIC',
+    clientVersion: '7.29.1',
+    deviceMake: 'Apple',
+    deviceModel: 'iPhone16,2',
+    osName: 'iPhone',
+    osVersion: '18.3.2.22D82',
+    ua: 'com.google.ios.youtubemusic/7.29.1 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+  },
+  {
+    clientName: 'ANDROID',
+    clientVersion: '20.10.38',
+    androidSdkVersion: 34,
+    osName: 'Android',
+    osVersion: '14',
+    ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+  },
+  {
+    clientName: 'ANDROID_MUSIC',
+    clientVersion: '7.27.52',
+    androidSdkVersion: 34,
+    osName: 'Android',
+    osVersion: '14',
+    ua: 'com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14) gzip',
+  },
+  {
+    clientName: 'MWEB',
+    clientVersion: '2.20250201.00.00',
+    ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+  },
+  {
+    clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+    clientVersion: '2.0',
+    ua: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/76.0.3809.146 TV Safari/537.36',
+    embed: true,
+  },
+  {
+    clientName: 'WEB_EMBEDDED_PLAYER',
+    clientVersion: '1.20250201.00.00',
+    ua: USER_AGENT_WEB,
+    embed: true,
+  },
+  {
+    clientName: 'VISIONOS',
+    clientVersion: '0.1',
+    deviceMake: 'Apple',
+    deviceModel: 'RealityDevice14,1',
+    osName: 'visionOS',
+    osVersion: '2.0.22N320',
+    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+  },
+];
+
+async function handleDiagAction(url) {
+  const videoId = String(url.searchParams.get('videoId') || 'shv-svDgq4o').trim();
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return jsonResponse({ ok: false, error: 'Invalid videoId' }, 400);
+  }
+  const results = await Promise.all(
+    DIAG_YT_CLIENTS.map(async (spec) => {
+      try {
+        const clientPayload = {
+          clientName: spec.clientName,
+          clientVersion: spec.clientVersion,
+          hl: 'id',
+          gl: 'ID',
+        };
+        if (spec.androidSdkVersion) clientPayload.androidSdkVersion = spec.androidSdkVersion;
+        if (spec.deviceMake) clientPayload.deviceMake = spec.deviceMake;
+        if (spec.deviceModel) clientPayload.deviceModel = spec.deviceModel;
+        if (spec.osName) clientPayload.osName = spec.osName;
+        if (spec.osVersion) clientPayload.osVersion = spec.osVersion;
+
+        const body = {
+          context: {
+            client: clientPayload,
+            ...(spec.embed ? { thirdParty: { embedUrl: 'https://www.youtube.com/' } } : {}),
+          },
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        };
+        const r = await fetchWithTimeout(
+          'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': spec.ua,
+            },
+            body: JSON.stringify(body),
+          },
+          3200
+        );
+        if (!r.ok) return { client: spec.clientName, http: r.status };
+        const j = await r.json();
+        const status = j?.playabilityStatus?.status || 'NONE';
+        const reason = String(j?.playabilityStatus?.reason || '').slice(0, 60);
+        const hlsUrl = String(j?.streamingData?.hlsManifestUrl || '');
+        const audioFormats = (j?.streamingData?.adaptiveFormats || []).filter((f) =>
+          String(f?.mimeType || '').startsWith('audio/')
+        );
+        const directAudio = audioFormats.filter((f) => Boolean(f?.url));
+        const progFormats = (j?.streamingData?.formats || []).filter((f) => Boolean(f?.url));
+
+        let sampleTail = null;
+        let sampleItag = null;
+        let sampleClen = 0;
+        let hlsStatus = null;
+        let hlsSegTail = null;
+        if (directAudio.length > 0) {
+          const f = directAudio[0];
+          sampleItag = f.itag;
+          sampleClen = Number(f.contentLength || 0) || Number(new URL(f.url).searchParams.get('clen') || 0);
+          if (sampleClen > 2048) {
+            const pr = await fetchWithTimeout(
+              f.url,
+              { method: 'GET', headers: { 'User-Agent': USER_AGENT_WEB, Range: `bytes=${sampleClen - 1024}-${sampleClen - 1}` } },
+              2500
+            ).catch(() => null);
+            sampleTail = pr ? pr.status : 'ERR';
+            pr?.body?.cancel?.();
+          }
+        } else if (progFormats.length > 0) {
+          const f = progFormats[0];
+          sampleItag = f.itag;
+          sampleClen = Number(f.contentLength || 0) || Number(new URL(f.url).searchParams.get('clen') || 0);
+          if (sampleClen > 2048) {
+            const pr = await fetchWithTimeout(
+              f.url,
+              { method: 'GET', headers: { 'User-Agent': USER_AGENT_WEB, Range: `bytes=${sampleClen - 1024}-${sampleClen - 1}` } },
+              2500
+            ).catch(() => null);
+            sampleTail = pr ? pr.status : 'ERR';
+            pr?.body?.cancel?.();
+          }
+        }
+        if (hlsUrl) {
+          const hr = await fetchWithTimeout(hlsUrl, { headers: { 'User-Agent': spec.ua } }, 2800).catch(() => null);
+          hlsStatus = hr ? hr.status : 'ERR';
+          if (hr && hr.ok) {
+            const txt = await hr.text();
+            const subUrl = txt.split(/\r?\n/).find((l) => /^https:\/\//.test(l.trim()));
+            if (subUrl) {
+              const sr = await fetchWithTimeout(subUrl.trim(), { headers: { 'User-Agent': spec.ua } }, 2800).catch(() => null);
+              if (sr && sr.ok) {
+                const stxt = await sr.text();
+                const segs = stxt.split(/\r?\n/).filter((l) => /^https:\/\//.test(l.trim()));
+                const lastSeg = segs[segs.length - 1];
+                if (lastSeg) {
+                  const lr = await fetchWithTimeout(lastSeg, { headers: { 'User-Agent': spec.ua } }, 2800).catch(() => null);
+                  hlsSegTail = `${segs.length}:${lr ? lr.status : 'ERR'}`;
+                  lr?.body?.cancel?.();
+                }
+              } else {
+                hlsSegTail = `sub:${sr ? sr.status : 'ERR'}`;
+              }
+            }
+          }
+        }
+        return {
+          client: spec.clientName,
+          status,
+          reason,
+          directAudio: directAudio.length,
+          prog: progFormats.length,
+          cipherAudio: audioFormats.length - directAudio.length,
+          sampleItag,
+          sampleClen,
+          sampleTail,
+          hasHls: Boolean(hlsUrl),
+          hlsStatus,
+          hlsSegTail,
+        };
+      } catch (e) {
+        return { client: spec.clientName, err: e?.name || 'ERR' };
+      }
+    })
+  );
+  return jsonResponse({ ok: true, videoId, results }, 200, 'no-store');
+}
+
 export async function handleYtMusicRequest(request) {
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders() });
@@ -1829,6 +2037,7 @@ export async function handleYtMusicRequest(request) {
   if (action === 'lyrics') return handleLyricsAction(url);
   if (action === 'sc-hls') return handleScHlsProxy(url);
   if (action === 'sc-media') return handleScMediaProxy(request, url);
+  if (action === 'diag') return handleDiagAction(url);
 
   return jsonResponse({ ok: false, error: `Action tidak dikenal: ${action}` }, 400);
 }
