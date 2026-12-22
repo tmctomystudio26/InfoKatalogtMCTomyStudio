@@ -1010,3 +1010,65 @@ test('selectOrderedStreamCandidates preserves SoundCloud/Audius fallbacks and ho
     ['soundcloud-hls', 'audius']
   );
 });
+
+test('extractEffectiveArtistForMatch and buildEdgeAudioLookupQueries handle third-party lyric uploaders universally', () => {
+  const lyricUpload = extractEffectiveArtistForMatch(
+    'Obbie Messakh - Kisah Kasih Di Sekolah (Lyric Video)',
+    'Rendra Ahmaturrahm'
+  );
+  assert.equal(lyricUpload.artist, 'Obbie Messakh');
+  assert.equal(lyricUpload.isLabelUploader, true);
+  assert.equal(lyricUpload.fromTitle, true);
+
+  const queries = buildEdgeAudioLookupQueries({
+    title: 'Obbie Messakh - Kisah Kasih Di Sekolah (Lyric Video)',
+    artist: 'Rendra Ahmaturrahm',
+    duration: 288,
+  });
+  assert.ok(
+    queries.some((q) => /obbie messakh/i.test(q) && /kisah kasih di sekolah/i.test(q)),
+    `Expected lookup queries to include extracted artist Obbie Messakh, got: ${JSON.stringify(queries)}`
+  );
+
+  // Real singer uploader with no dash title MUST stay strictly bound to the uploader
+  const directSinger = extractEffectiveArtistForMatch('Negoro Angin', 'Niken Salindry');
+  assert.equal(directSinger.artist, 'Niken Salindry');
+  assert.equal(directSinger.isLabelUploader, false);
+
+  const wrongSingerScore = scoreAudioCandidateMatch(
+    { title: 'Negoro Angin', artist: 'Niken Salindry', duration: 290 },
+    { title: 'Negoro Angin', artist: 'Denny Caknan', duration: 290 }
+  );
+  assert.equal(wrongSingerScore, 0);
+});
+
+test('scoreAudioCandidateMatch accepts exact-duration official live releases while penalizing drifted live recordings', () => {
+  const exactLiveScore = scoreAudioCandidateMatch(
+    {
+      title: 'Denny Caknan - Dahlia (Official Music Video)',
+      artist: 'Denny Caknan',
+      duration: 291,
+    },
+    {
+      title: 'Denny Caknan - Dahlia (OFFICIAL LIVE)',
+      artist: 'Rendra Music',
+      duration: 290,
+    }
+  );
+  assert.ok(exactLiveScore >= 58, `Expected exact-duration official live match >= 58, got ${exactLiveScore}`);
+
+  const driftedLiveScore = scoreAudioCandidateMatch(
+    {
+      title: 'Denny Caknan - Dahlia (Official Music Video)',
+      artist: 'Denny Caknan',
+      duration: 291,
+    },
+    {
+      title: 'Denny Caknan - Dahlia (LIVE CONCERT)',
+      artist: 'Rendra Music',
+      duration: 325,
+    }
+  );
+  assert.equal(driftedLiveScore, 0);
+});
+

@@ -59,7 +59,7 @@ const loadSongFinderMod = () => (_songFinderMod ? Promise.resolve(_songFinderMod
 const loadMusicMods = () =>
   _musicMods
     ? Promise.resolve(_musicMods)
-    : Promise.all([import('./music.js?v=134'), import('./music-logic.js?v=134')]).then(([music, logic]) => {
+    : Promise.all([import('./music.js?v=135'), import('./music-logic.js?v=135')]).then(([music, logic]) => {
         _musicMods = { music, logic };
         return _musicMods;
       });
@@ -4414,8 +4414,20 @@ export function createToolsHubController({
             <span class="ytm-vol-pct mono-num" id="music-hub-vol-pct">${volPct}%</span>
           </div>
 
-          <span class="ytm-bg-badge" title="Tetap memutar otomatis di latar belakang, layar mati & Gambar dalam Gambar">
-            <span class="ytm-bg-dot"></span><span>${mState.pipHeadsetMode ? '🎧 Mode Headset (Tanpa PiP)' : 'Latar Belakang &amp; PiP Aktif'}</span>
+          <span class="ytm-bg-badge" title="${
+            mState.activeEngine === 'yt-iframe' && mState.isDesktopBrowser === false
+              ? 'Lagu ini hanya tersedia via pemutar YouTube Asli; di Chrome mobile, audio berhenti saat keluar tab atau layar mati.'
+              : 'Tetap memutar otomatis di latar belakang, layar mati & Gambar dalam Gambar'
+          }">
+            <span class="ytm-bg-dot"></span><span>${
+              mState.pipHeadsetMode
+                ? '🎧 Mode Headset (Tanpa PiP)'
+                : mState.activeEngine === 'yt-iframe' && mState.isDesktopBrowser === false
+                ? 'Mode YouTube (Tab/Layar Harus Aktif)'
+                : mState.activeEngine === 'audio-el' && !mState.isSilentHold
+                ? 'Audio Latar Belakang Aktif'
+                : 'Latar Belakang &amp; PiP Aktif'
+            }</span>
           </span>
         </div>
 

@@ -81,7 +81,7 @@ import {
   shouldSuppressTransientLifecycleBurst,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=134';
+} from './music-logic.js?v=135';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -2547,6 +2547,7 @@ export function initMusicPlayer() {
       queueIndex,
       queueTotal: activeList.length,
       activeEngine,
+      isDesktopBrowser,
       isSilentHold,
       isPipOpen,
       pipHeadsetMode,
@@ -6106,7 +6107,7 @@ export function initMusicPlayer() {
       // Resume YT IFrame cleanly at saved timestamp immediately while foreground is back
       if (ytReady && ytPlayer?.playVideo) {
         try {
-          if (wasPausedOnBgWait && !isSilentHold) {
+          if (wasPausedOnBgWait && !isSilentHold && backgroundAttemptDoneForTrackId !== currentTrack.id) {
             startSilentHoldForBackgroundTransition({ force: true });
           }
           const ytCur = Number(ytPlayer.getCurrentTime?.() || 0);
@@ -6115,8 +6116,10 @@ export function initMusicPlayer() {
             ytPlayer.seekTo?.(resumeSec, true);
           }
           ytPlayer.playVideo();
-          const wasChanged = !isPlaying || Boolean(lastError);
+          const wasChanged = !isPlaying || Boolean(lastError) || isLoading;
           isPlaying = true;
+          isLoading = false;
+          finishLoadingProgress();
           lastError = '';
           startTimeTicker();
           syncMediaPositionState();
