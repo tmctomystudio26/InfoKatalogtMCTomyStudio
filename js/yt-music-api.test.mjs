@@ -27,6 +27,7 @@ import {
   isCorsSafeForWebAudioEq,
   isHlsAudioStreamUrl,
   isStrictSongMetadataMatch,
+  isYoutubeEdgeProxyStreamUrl,
   normalizeEqState,
   parseDurationSeconds,
   parseSyncedLrc,
@@ -36,8 +37,11 @@ import {
   resolveVideoSyncIndicatorState,
   selectAdaptiveVideoQuality,
   serializeAutoClickPlayPreference,
+  shouldAllowAudioHandoff,
+  shouldAllowSameTrackAudioRetry,
   shouldAutoPlayOnFabOpen,
   shouldProbeViaFetch,
+  shouldSuppressTransientLifecycleBurst,
 } from './music-logic.js';
 
 test('parseFlexibleDurationSeconds and parseDurationSeconds handle colon, Indonesian dot, and numeric values', () => {
@@ -767,3 +771,125 @@ test('computeLyricsScrollTop centers active lyric relative to scroll container a
   );
 });
 
+test('anti-ping-pong guards detect youtube-edge proxy URLs and lock failing tracks on yt-iframe', () => {
+  assert.equal(
+    isYoutubeEdgeProxyStreamUrl('/api/yt-music?action=sc-media&u=https%3A%2F%2Frr3---sn-abc.googlevideo.com%2Fvideoplayback%3Fexpire%3D123'),
+    true
+  );
+  assert.equal(
+    isYoutubeEdgeProxyStreamUrl('https://discoveryprovider.audius.co/v1/tracks/123/stream'),
+    false
+  );
+
+  // First clean attempt on yt-iframe is allowed
+  assert.equal(
+    shouldAllowAudioHandoff({
+      trackId: 'yt-abc12345678',
+      handoffFailures: 0,
+      lastHandoffAttemptAtMs: 0,
+      lastAudioFailAtMs: 0,
+      activeEngine: 'yt-iframe',
+      reason: 'fg-watchdog-upgrade',
+      nowMs: 20000,
+    }),
+    true
+  );
+
+  // Cooldown right after an attempt blocks rapid watchdog/blur bursts
+  assert.equal(
+    shouldAllowAudioHandoff({
+      trackId: 'yt-abc12345678',
+      handoffFailures: 0,
+      lastHandoffAttemptAtMs: 18500,
+      lastAudioFailAtMs: 0,
+      activeEngine: 'yt-iframe',
+      reason: 'window-blur',
+      nowMs: 20000,
+    }),
+    false
+  );
+
+  // Cooldown right after an <audio> failure blocks bounce-back ping-pong
+  assert.equal(
+    shouldAllowAudioHandoff({
+      trackId: 'yt-abc12345678',
+      handoffFailures: 1,
+      lastHandoffAttemptAtMs: 1000,
+      lastAudioFailAtMs: 12000,
+      isHidden: true,
+      activeEngine: 'yt-iframe',
+      reason: 'visibility-hidden',
+      nowMs: 20000,
+    }),
+    false
+  );
+
+  // After 1 failure, foreground/proactive upgrades remain permanently locked on yt-iframe
+  assert.equal(
+    shouldAllowAudioHandoff({
+      trackId: 'yt-abc12345678',
+      handoffFailures: 1,
+      lastHandoffAttemptAtMs: 1000,
+      lastAudioFailAtMs: 2000,
+      isHidden: false,
+      activeEngine: 'yt-iframe',
+      reason: 'fg-watchdog-upgrade',
+      nowMs: 40000,
+    }),
+    false
+  );
+
+  // After 2 failures, even background exits stay locked on yt-iframe
+  assert.equal(
+    shouldAllowAudioHandoff({
+      trackId: 'yt-abc12345678',
+      handoffFailures: 2,
+      lastHandoffAttemptAtMs: 1000,
+      lastAudioFailAtMs: 2000,
+      isHidden: true,
+      activeEngine: 'yt-iframe',
+      reason: 'visibility-hidden',
+      nowMs: 60000,
+    }),
+    false
+  );
+});
+
+test('shouldAllowSameTrackAudioRetry blocks rotated youtube-edge URLs after failure and enforces maxRetries', () => {
+  assert.equal(
+    shouldAllowSameTrackAudioRetry({
+      streamSource: 'youtube-edge',
+      streamUrl: '/api/yt-music?action=sc-media&u=https%3A%2F%2Frr5.googlevideo.com%2Fnew-token',
+      edgeYoutubeFailed: true,
+      retryCount: 0,
+      maxRetries: 1,
+    }),
+    false
+  );
+  assert.equal(
+    shouldAllowSameTrackAudioRetry({
+      streamSource: 'audius',
+      streamUrl: 'https://discoveryprovider.audius.co/v1/tracks/99/stream',
+      edgeYoutubeFailed: true,
+      retryCount: 0,
+      maxRetries: 1,
+    }),
+    true
+  );
+  assert.equal(
+    shouldAllowSameTrackAudioRetry({
+      streamSource: 'audius',
+      streamUrl: 'https://discoveryprovider.audius.co/v1/tracks/99/stream',
+      edgeYoutubeFailed: false,
+      retryCount: 1,
+      maxRetries: 1,
+    }),
+    false
+  );
+});
+
+test('shouldSuppressTransientLifecycleBurst debounces Android tab-switcher event bursts', () => {
+  assert.equal(shouldSuppressTransientLifecycleBurst({ lastEventAtMs: 10000, nowMs: 10250, minGapMs: 600 }), true);
+  assert.equal(shouldSuppressTransientLifecycleBurst({ lastEventAtMs: 10000, nowMs: 10800, minGapMs: 600 }), false);
+  assert.equal(shouldSuppressTransientLifecycleBurst({ lastEventAtMs: 0, nowMs: 10250, minGapMs: 600 }), false);
+});

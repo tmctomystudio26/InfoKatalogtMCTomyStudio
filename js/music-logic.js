@@ -1557,7 +1557,7 @@ export function getLoadingProgressMeta({
       : cleanPhase === 'trend-sync'
       ? 'Menyinkronkan tren real-time YT Music...'
       : 'Menyiapkan stream audio latar belakang...';
-  const pct = Math.max(8, Math.min(99, Math.round(Number(progress) || (cleanPhase === 'buffering' ? 54 : 32))));
+  const pct = Math.max(8, Math.min(99, Math.round(Number(progress) || (cleanPhase === 'buffering' ? 36 : 28))));
   return {
     active: true,
     phase: cleanPhase,
@@ -2280,3 +2280,107 @@ export function computeLyricsScrollTop({
   return Math.round(Math.max(0, Math.min(maxScroll, rawTarget)));
 }
 
+/**
+ * Detects whether a stream URL points to the proxied YouTube Edge googlevideo audio route.
+ * Needed because YouTube rotates signed query params on each fetch, so exact-URL blacklists alone
+ * cannot stop retry ping-pong loops when googlevideo rejects playback on a track.
+ */
+export function isYoutubeEdgeProxyStreamUrl(url = '') {
+  const raw = String(url || '').trim().toLowerCase();
+  if (!raw) return false;
+  if (raw.includes('action=sc-media') && (raw.includes('googlevideo.com') || raw.includes('youtube'))) {
+    return true;
+  }
+  return raw.includes('googlevideo.com');
+}
+
+const PROACTIVE_HANDOFF_REASONS = new Set([
+  'fg-watchdog-upgrade',
+  'late-resolved-upgrade',
+  'retry-resolved-upgrade',
+  'error-recovery-upgrade',
+  'play-retry-upgrade',
+  'window-blur',
+  'return-visible',
+  'pageshow',
+  'page-resume',
+]);
+
+/**
+ * Pure guard preventing rapid yt-iframe <-> audio-el ping-pong loops.
+ * Enforces cooldowns after handoff attempts and audio failures, plus strict per-track caps.
+ */
+export function shouldAllowAudioHandoff({
+  trackId = '',
+  handoffFailures = 0,
+  lastHandoffAttemptAtMs = 0,
+  lastAudioFailAtMs = 0,
+  isHidden = false,
+  isDesktopBrowser = false,
+  activeEngine = 'yt-iframe',
+  backgroundHandoffInFlight = false,
+  explicitPaused = false,
+  reason = 'background',
+  nowMs = 0,
+  attemptCooldownMs = 4000,
+  failureCooldownMs = 15000,
+} = {}) {
+  if (!trackId || explicitPaused || backgroundHandoffInFlight) return false;
+  if (activeEngine !== 'yt-iframe') return false;
+
+  const fails = Math.max(0, Number(handoffFailures) || 0);
+  const now = Math.max(0, Number(nowMs) || 0);
+  const lastAttempt = Math.max(0, Number(lastHandoffAttemptAtMs) || 0);
+  const lastFail = Math.max(0, Number(lastAudioFailAtMs) || 0);
+  const cleanReason = String(reason || '').trim().toLowerCase();
+  const isProactive = PROACTIVE_HANDOFF_REASONS.has(cleanReason);
+
+  // Never jump back to <audio> immediately after an audio failure on this track
+  if (lastFail > 0 && now - lastFail < failureCooldownMs) return false;
+
+  // Throttle consecutive handoff attempts so blur/visibility/watchdog bursts coalesce
+  if (lastAttempt > 0 && now - lastAttempt < attemptCooldownMs) return false;
+
+  // After 2 failed native <audio> attempts on a track, lock playback on yt-iframe
+  if (fails >= 2) return false;
+
+  // For proactive/foreground/blur upgrades, lock on yt-iframe after the very first failure
+  if (fails >= 1 && (isProactive || !isHidden || isDesktopBrowser)) return false;
+
+  return true;
+}
+
+/**
+ * Guards automatic same-track <audio> retries after an error event so broken YouTube Edge
+ * streams with rotated signed URLs cannot loop forever.
+ */
+export function shouldAllowSameTrackAudioRetry({
+  streamSource = '',
+  streamUrl = '',
+  edgeYoutubeFailed = false,
+  retryCount = 0,
+  maxRetries = 1,
+} = {}) {
+  if (Math.max(0, Number(retryCount) || 0) >= Math.max(0, Number(maxRetries) || 0)) {
+    return false;
+  }
+  const src = String(streamSource || '').trim().toLowerCase();
+  const isEdgeYt = src === 'youtube-edge' || isYoutubeEdgeProxyStreamUrl(streamUrl);
+  if (edgeYoutubeFailed && isEdgeYt) {
+    return false;
+  }
+  return Boolean(String(streamUrl || '').trim());
+}
+
+/**
+ * Debounces rapid Android Chrome tab-switcher lifecycle bursts (blur -> visibilitychange -> pageshow).
+ */
+export function shouldSuppressTransientLifecycleBurst({
+  lastEventAtMs = 0,
+  nowMs = 0,
+  minGapMs = 600,
+} = {}) {
+  const last = Math.max(0, Number(lastEventAtMs) || 0);
+  const now = Math.max(0, Number(nowMs) || 0);
+  return last > 0 && now >= last && now - last < Math.max(0, Number(minGapMs) || 0);
+}

@@ -59,7 +59,7 @@ const loadSongFinderMod = () => (_songFinderMod ? Promise.resolve(_songFinderMod
 const loadMusicMods = () =>
   _musicMods
     ? Promise.resolve(_musicMods)
-    : Promise.all([import('./music.js?v=132'), import('./music-logic.js?v=132')]).then(([music, logic]) => {
+    : Promise.all([import('./music.js?v=133'), import('./music-logic.js?v=133')]).then(([music, logic]) => {
         _musicMods = { music, logic };
         return _musicMods;
       });
@@ -3828,14 +3828,15 @@ export function createToolsHubController({
 
     const stageBuf = card.querySelector('.ytm-stage-buffer-bar');
     if (stageBuf) {
-      stageBuf.hidden = !mState.isLoading;
-      if (mState.isLoading) {
+      const showStageBuf = Boolean(mState.isLoading && mState.loadingPhase && mState.loadingPhase !== 'idle');
+      stageBuf.hidden = !showStageBuf;
+      if (showStageBuf) {
         const loader = getLoadingProgressMeta({
           isLoading: true,
           isSearching: false,
-          phase: 'buffering',
+          phase: mState.loadingPhase || 'buffering',
           label: mState.loadingLabel || 'Menyiapkan stream audio latar belakang...',
-          progress: mState.loadingProgress || 48,
+          progress: mState.loadingProgress || 36,
         });
         const fill = stageBuf.querySelector('.ytm-progress-fill');
         const pctEl = stageBuf.querySelector('.ytm-progress-pct');
@@ -3844,6 +3845,22 @@ export function createToolsHubController({
         if (pctEl) pctEl.textContent = `${loader.percent}%`;
         if (lbl) lbl.textContent = loader.label;
       }
+    }
+
+    const existingErrEl = card.querySelector('.music-search-note[data-stage-error="true"]') || card.querySelector(':scope > .music-search-note');
+    if (mState.lastError) {
+      if (existingErrEl) {
+        existingErrEl.textContent = mState.lastError;
+      } else {
+        const note = document.createElement('div');
+        note.className = 'music-search-note';
+        note.setAttribute('role', 'status');
+        note.setAttribute('data-stage-error', 'true');
+        note.textContent = mState.lastError;
+        card.appendChild(note);
+      }
+    } else if (existingErrEl) {
+      existingErrEl.remove();
     }
 
     if (mState.videoPreviewEnabled) {
@@ -4412,15 +4429,16 @@ export function createToolsHubController({
         }
 
         ${(() => {
+          const showStageBuf = Boolean(mState.isLoading && mState.loadingPhase && mState.loadingPhase !== 'idle');
           const loader = getLoadingProgressMeta({
-            isLoading: Boolean(mState.isLoading),
+            isLoading: showStageBuf,
             isSearching: false,
-            phase: 'buffering',
+            phase: mState.loadingPhase || 'buffering',
             label: mState.loadingLabel || 'Menyiapkan stream audio latar belakang...',
-            progress: mState.loadingProgress || 48,
+            progress: mState.loadingProgress || 36,
           });
           return `
-            <div class="ytm-stage-buffer-bar" role="status" ${mState.isLoading ? '' : 'hidden'}>
+            <div class="ytm-stage-buffer-bar" role="status" ${showStageBuf ? '' : 'hidden'}>
               <div class="ytm-progress-banner-head">
                 <span class="ytm-progress-spin-wrap">
                   <span class="ytm-inline-spinner" aria-hidden="true"></span>
@@ -4539,7 +4557,7 @@ export function createToolsHubController({
 
         ${
           mState.lastError
-            ? `<div class="music-search-note" role="status">${escapeHtml(mState.lastError)}</div>`
+            ? `<div class="music-search-note" role="status" data-stage-error="true">${escapeHtml(mState.lastError)}</div>`
             : ''
         }
       </div>

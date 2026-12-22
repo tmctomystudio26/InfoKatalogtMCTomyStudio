@@ -45,6 +45,7 @@ import {
   isStrictAudioMatch,
   isStrictSongMetadataMatch,
   isTrackInWatchLater,
+  isYoutubeEdgeProxyStreamUrl,
   mergeRealtimeTrendCategories,
   needsCorsAnonymousAudio,
   normalizeEqState,
@@ -68,6 +69,8 @@ import {
   selectUmmyAudioStreamCandidates,
   serializeAutoClickPlayPreference,
   serializeMusicTrack,
+  shouldAllowAudioHandoff,
+  shouldAllowSameTrackAudioRetry,
   shouldAutoPlayOnFabOpen,
   shouldAutoSkipOnPlaybackError,
   shouldIgnoreTimeUpdateDuringPendingSeek,
@@ -75,9 +78,10 @@ import {
   shouldPoisonExactYoutubeIdOnError,
   shouldProbeViaFetch,
   shouldStopSilentHoldAndPauseNotification,
+  shouldSuppressTransientLifecycleBurst,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=132';
+} from './music-logic.js?v=133';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -105,6 +109,7 @@ const ytExactInFlight = new Map();
 const trackStreamInFlight = new Map();
 const failedExactVideoIds = new Set();
 const failedStreamUrls = new Set();
+const failedEdgeYoutubeIds = new Set();
 const failedYtIframeVideoIds = new Set();
 let activeUserResolveCount = 0;
 
@@ -1232,7 +1237,13 @@ async function resolveEdgeAudioStream(track, timeoutMs = 7500) {
     const streamUrl = String(json?.streamUrl || '').trim();
     if (streamUrl && !failedStreamUrls.has(streamUrl) && !isBlockedAudioWrapperUrl(streamUrl)) {
       const src = String(json?.source || '');
-      const isDirectYt = src.startsWith('youtube');
+      const isDirectYt = src.startsWith('youtube') || isYoutubeEdgeProxyStreamUrl(streamUrl);
+      if (
+        isDirectYt &&
+        (failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)))
+      ) {
+        return '';
+      }
       // Never accept an unverified third-party audio match when the user picked a specific artist.
       if (!isDirectYt && track.artist && json?.verifiedMatch === false) {
         return '';
@@ -1600,6 +1611,76 @@ export function initMusicPlayer() {
   let pausedDueToBackgroundWait = false;
   let backgroundAttemptDoneForTrackId = '';
   let hiddenTransitionAt = 0;
+  let lastLifecycleEventAtMs = 0;
+  let switchSourceReleaseTimer = null;
+  const audioFailureCountByTrackId = new Map();
+  const lastAudioFailureAtByTrackId = new Map();
+  const lastHandoffAttemptAtByTrackId = new Map();
+  const audioRetryCountByTrackId = new Map();
+
+  function clearSwitchingSourceSoon(delayMs = 350) {
+    if (switchSourceReleaseTimer) {
+      clearTimeout(switchSourceReleaseTimer);
+      switchSourceReleaseTimer = null;
+    }
+    if (delayMs <= 0) {
+      isSwitchingSource = false;
+      return;
+    }
+    switchSourceReleaseTimer = setTimeout(() => {
+      switchSourceReleaseTimer = null;
+      isSwitchingSource = false;
+    }, delayMs);
+  }
+
+  function recordAudioFailureForTrack(track, failedUrl = '', failedSource = '') {
+    const tid = track?.id || '';
+    const vid = track?.videoId || '';
+    const now = Date.now();
+    if (failedUrl) {
+      failedStreamUrls.add(failedUrl);
+    }
+    if (
+      String(failedSource || '').toLowerCase() === 'youtube-edge' ||
+      isYoutubeEdgeProxyStreamUrl(failedUrl)
+    ) {
+      if (tid) failedEdgeYoutubeIds.add(tid);
+      if (vid) failedEdgeYoutubeIds.add(vid);
+    }
+    if (tid) {
+      audioFailureCountByTrackId.set(tid, (audioFailureCountByTrackId.get(tid) || 0) + 1);
+      lastAudioFailureAtByTrackId.set(tid, now);
+      backgroundAttemptDoneForTrackId = tid;
+    }
+  }
+
+  function resetTrackAudioGuards(track) {
+    if (!track?.id) return;
+    audioFailureCountByTrackId.delete(track.id);
+    lastAudioFailureAtByTrackId.delete(track.id);
+    lastHandoffAttemptAtByTrackId.delete(track.id);
+    audioRetryCountByTrackId.delete(track.id);
+  }
+
+  function canHandoffCurrentTrack(reason = 'background') {
+    const track = currentTrack;
+    if (!track?.id) return false;
+    const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
+    return shouldAllowAudioHandoff({
+      trackId: track.id,
+      handoffFailures: audioFailureCountByTrackId.get(track.id) || 0,
+      lastHandoffAttemptAtMs: lastHandoffAttemptAtByTrackId.get(track.id) || 0,
+      lastAudioFailAtMs: lastAudioFailureAtByTrackId.get(track.id) || 0,
+      isHidden: isHiddenNow,
+      isDesktopBrowser,
+      activeEngine,
+      backgroundHandoffInFlight,
+      explicitPaused,
+      reason,
+      nowMs: Date.now(),
+    });
+  }
+
   let isPipOpen = false;
   let pipHeadsetMode = false;
   try {
@@ -2625,16 +2706,17 @@ export function initMusicPlayer() {
         audio.play().catch(() => {});
       }
       if (activeEngine === 'yt-iframe') {
-        // Proactively upgrade yt-iframe to native <audio> as soon as a streamUrl is ready (even in foreground!)
+        const isHidden = typeof document !== 'undefined' && document.hidden;
         if (
+          !isHidden &&
           currentTrack?.streamUrl &&
           !failedStreamUrls.has(currentTrack.streamUrl) &&
-          !backgroundHandoffInFlight
+          !(isYoutubeEdgeProxyStreamUrl(currentTrack.streamUrl) && (failedEdgeYoutubeIds.has(currentTrack.id) || failedEdgeYoutubeIds.has(currentTrack.videoId))) &&
+          canHandoffCurrentTrack('fg-watchdog-upgrade')
         ) {
           handoffToBackgroundSafeAudio('fg-watchdog-upgrade');
           return;
         }
-        const isHidden = typeof document !== 'undefined' && document.hidden;
         if (isHidden) {
           if (!hiddenTransitionAt) hiddenTransitionAt = Date.now();
           const ytState = getYtPlayerStateSafe();
@@ -2650,9 +2732,9 @@ export function initMusicPlayer() {
             return;
           }
           if (
-            !backgroundHandoffInFlight &&
             currentTrack &&
-            backgroundAttemptDoneForTrackId !== currentTrack.id
+            backgroundAttemptDoneForTrackId !== currentTrack.id &&
+            canHandoffCurrentTrack('bg-watchdog-upgrade')
           ) {
             handoffToBackgroundSafeAudio('bg-watchdog-upgrade');
           }
@@ -2825,33 +2907,45 @@ export function initMusicPlayer() {
   }
 
   async function handoffToBackgroundSafeAudio(reason = 'background', explicitResumeSec = null) {
-    if (explicitPaused || backgroundHandoffInFlight) return false;
+    if (!canHandoffCurrentTrack(reason)) return false;
+    const myEpoch = playbackEpoch;
+    const target = currentTrack;
+    if (!target?.id) return false;
     backgroundHandoffInFlight = true;
+    lastHandoffAttemptAtByTrackId.set(target.id, Date.now());
     try {
-      const target = currentTrack;
-      if (!target) return false;
-      if (target.streamUrl && failedStreamUrls.has(target.streamUrl)) {
+      const targetUrlFailedEdge =
+        target.streamUrl &&
+        isYoutubeEdgeProxyStreamUrl(target.streamUrl) &&
+        (failedEdgeYoutubeIds.has(target.id) || (target.videoId && failedEdgeYoutubeIds.has(target.videoId)));
+      if (target.streamUrl && (failedStreamUrls.has(target.streamUrl) || targetUrlFailedEdge)) {
         target.streamUrl = '';
       }
       if (!target.streamUrl) {
         await resolveBackgroundStreamForTrack(target, { allowAltYt: true, priority: true });
       }
-      // Strictly abort handoff if user changed track or paused while resolving,
-      // and NEVER replace user's chosen track with a random catalog track!
+      const postUrlFailedEdge =
+        target.streamUrl &&
+        isYoutubeEdgeProxyStreamUrl(target.streamUrl) &&
+        (failedEdgeYoutubeIds.has(target.id) || (target.videoId && failedEdgeYoutubeIds.has(target.videoId)));
+      // Strictly abort handoff if user changed track, paused, or stream is poisoned
       if (
+        myEpoch !== playbackEpoch ||
         explicitPaused ||
         currentTrack?.id !== target.id ||
         !target.streamUrl ||
-        failedStreamUrls.has(target.streamUrl)
+        failedStreamUrls.has(target.streamUrl) ||
+        postUrlFailedEdge
       ) {
         backgroundAttemptDoneForTrackId = target.id;
         const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
         if (
+          myEpoch === playbackEpoch &&
           currentTrack?.id === target.id &&
           shouldStopSilentHoldAndPauseNotification({
             activeEngine,
             isSilentHold,
-            resolvedStreamUrl: target.streamUrl,
+            resolvedStreamUrl: postUrlFailedEdge ? '' : target.streamUrl,
             isHidden: isHiddenNow,
             explicitPaused,
             timedOutOrFailed: true,
@@ -2880,41 +2974,44 @@ export function initMusicPlayer() {
       }
       const prevEngine = activeEngine;
       const resumeSec = liveSec > 1 ? liveSec : 0;
+      const candidateStreamUrl = target.streamUrl;
+      const candidateStreamSource = target.streamSource || '';
       currentTrack = target;
       currentTime = resumeSec;
       pendingSeekSeconds = resumeSec > 1 ? resumeSec : 0;
       pendingYtSeekSeconds = 0;
       pausedDueToBackgroundWait = false;
-      backgroundAttemptDoneForTrackId = '';
       recordGoodPosition(target, resumeSec, { force: true });
-      if (isHlsAudioStreamUrl(target.streamUrl)) {
+      if (isHlsAudioStreamUrl(candidateStreamUrl)) {
         await ensureHlsJs();
-        if (explicitPaused || currentTrack?.id !== target.id) return false;
+        if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== target.id) return false;
       }
       activeEngine = 'audio-el';
       isSwitchingSource = true;
       stopSilentHold();
-      const attachStatus = attachAudioStreamSource(target.streamUrl);
+      const attachStatus = attachAudioStreamSource(candidateStreamUrl);
       audio.muted = isMuted;
       audio.volume = isMuted ? 0 : volume;
       ensureBackgroundAudioKeepAlive();
       const playProm = attachStatus === 'hls-loading' ? Promise.resolve() : audio.play();
-      isSwitchingSource = false;
       try {
         await playProm;
+        clearSwitchingSourceSoon(300);
       } catch (playErr) {
+        clearSwitchingSourceSoon(0);
         if (
           (playErr?.name === 'AbortError' ||
-            (playErr?.name === 'NotSupportedError' && isHlsAudioStreamUrl(target.streamUrl))) &&
-          (hlsInstance || activeAudioSourceUrl === target.streamUrl)
+            (playErr?.name === 'NotSupportedError' && isHlsAudioStreamUrl(candidateStreamUrl))) &&
+          (hlsInstance || activeAudioSourceUrl === candidateStreamUrl)
         ) {
           // HLS MediaSource is still attaching/parsing manifest; MANIFEST_PARSED will start playback cleanly
         } else {
-          // If native <audio> play failed while yt-iframe can stay alive (foreground or desktop/laptop), keep yt-iframe alive
+          // Mark this stream & youtube-edge source failed so the watchdog/lifecycle CANNOT loop back onto it!
+          invalidateCachedStreamUrl(target.videoId, candidateStreamUrl);
+          recordAudioFailureForTrack(target, candidateStreamUrl, candidateStreamSource);
+          target.streamUrl = '';
           const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
           if ((isDesktopBrowser || !isHiddenNow) && prevEngine === 'yt-iframe' && ytReady && ytPlayer) {
-            invalidateCachedStreamUrl(target.videoId, target.streamUrl);
-            target.streamUrl = '';
             activeEngine = 'yt-iframe';
             startSilentHoldForBackgroundTransition({ force: true });
             try {
@@ -2927,14 +3024,19 @@ export function initMusicPlayer() {
           throw playErr;
         }
       }
+      if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== target.id) {
+        return false;
+      }
       try {
         if (ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo();
       } catch {
         // Ignore
       }
       applyPendingAudioSeek();
+      backgroundAttemptDoneForTrackId = '';
       isPlaying = true;
       isLoading = false;
+      finishLoadingProgress();
       lastError = '';
       consecutiveErrors = 0;
       startTimeTicker();
@@ -2951,7 +3053,7 @@ export function initMusicPlayer() {
       notifySubscribers('play');
       return true;
     } catch {
-      isSwitchingSource = false;
+      clearSwitchingSourceSoon(0);
       const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
       if (
         shouldStopSilentHoldAndPauseNotification({
@@ -3018,7 +3120,7 @@ export function initMusicPlayer() {
                     : getResumeSecondsForTrack(target);
                 pendingPlayTrack = null;
                 pendingPlayStartSeconds = 0;
-                executePlaybackNow(target, { startSeconds: startSec });
+                startYoutubePlaybackForTrack(target, startSec, { quietSwap: true });
               }
               notifySubscribers('engine-ready');
             },
@@ -3171,38 +3273,50 @@ export function initMusicPlayer() {
             },
             onError: async () => {
               if (activeEngine !== 'yt-iframe') return;
+              const myEpoch = playbackEpoch;
               const failedTrack = currentTrack;
               const failedId = failedTrack?.videoId;
               if (failedId) {
                 failedYtIframeVideoIds.add(failedId);
               }
-              // Try resolving an exact streamUrl (or strictly-matching alt upload of the EXACT same song) first!
-              if (failedTrack && !explicitPaused) {
-                isLoading = true;
-                renderWidget();
-                notifySubscribers('loading');
+              const retriesSoFar = failedTrack?.id ? (audioRetryCountByTrackId.get(failedTrack.id) || 0) : 99;
+              if (failedTrack && !explicitPaused && retriesSoFar < 1) {
                 const resolved = await resolveBackgroundStreamForTrack(failedTrack, {
                   allowAltYt: true,
                   priority: true,
                 }).catch(() => '');
                 if (
+                  myEpoch === playbackEpoch &&
                   resolved &&
                   !failedStreamUrls.has(resolved) &&
                   currentTrack?.id === failedTrack.id &&
-                  !explicitPaused
+                  !explicitPaused &&
+                  shouldAllowSameTrackAudioRetry({
+                    streamSource: failedTrack.streamSource,
+                    streamUrl: resolved,
+                    edgeYoutubeFailed:
+                      failedEdgeYoutubeIds.has(failedTrack.id) ||
+                      (failedTrack.videoId && failedEdgeYoutubeIds.has(failedTrack.videoId)),
+                    retryCount: retriesSoFar,
+                    maxRetries: 1,
+                  })
                 ) {
+                  audioRetryCountByTrackId.set(failedTrack.id, retriesSoFar + 1);
                   executePlaybackNow(failedTrack, {
                     startSeconds: getResumeSecondsForTrack(failedTrack),
+                    isRetry: true,
                   });
                   return;
                 }
               }
+              if (myEpoch !== playbackEpoch) return;
               if (failedId && trackSelectionSource !== 'user') {
                 blockedVideoIds.add(failedId);
                 tracks = tracks.filter((t) => t.videoId !== failedId);
               }
               isPlaying = false;
               isLoading = false;
+              finishLoadingProgress();
               consecutiveErrors += 1;
               if (
                 !explicitPaused &&
@@ -3229,10 +3343,15 @@ export function initMusicPlayer() {
     });
   }
 
-  function startYoutubePlaybackForTrack(track, startSec = 0) {
+  function startYoutubePlaybackForTrack(track, startSec = 0, { quietSwap = false } = {}) {
     activeEngine = 'yt-iframe';
     const targetSec = Math.max(0, Number(startSec) || 0);
     pendingYtSeekSeconds = targetSec > 1.5 ? targetSec : 0;
+    lastError = '';
+    if (ytBufferShowTimer) {
+      clearTimeout(ytBufferShowTimer);
+      ytBufferShowTimer = null;
+    }
     // Keep #music-audio-el actively playing the inaudible silent-hold bridge so the browser
     // never revokes background audio permission while yt-iframe is playing!
     startSilentHoldForBackgroundTransition({ force: true });
@@ -3240,9 +3359,21 @@ export function initMusicPlayer() {
     if (ytReady && ytPlayer?.loadVideoById) {
       pendingPlayTrack = null;
       pendingPlayStartSeconds = 0;
-      isLoading = true;
-      renderWidget();
-      notifySubscribers('loading');
+      if (quietSwap) {
+        // Avoid bouncing the buffer bar height (54%) on quiet fallback swaps from failed <audio>
+        isLoading = false;
+        isPlaying = true;
+        finishLoadingProgress();
+        renderWidget();
+        notifySubscribers('play');
+      } else {
+        isLoading = true;
+        if (!isSearching) {
+          beginLoadingProgress('buffering', 'Menyiapkan pemutar YouTube...', 36);
+        }
+        renderWidget();
+        notifySubscribers('loading');
+      }
       try {
         if (isMuted) ytPlayer.mute?.();
         else ytPlayer.unMute?.();
@@ -3251,6 +3382,7 @@ export function initMusicPlayer() {
         startTimeTicker();
       } catch {
         isLoading = false;
+        finishLoadingProgress();
         renderWidget();
         notifySubscribers('error');
       }
@@ -3258,6 +3390,9 @@ export function initMusicPlayer() {
       pendingPlayTrack = track;
       pendingPlayStartSeconds = targetSec;
       isLoading = true;
+      if (!isSearching) {
+        beginLoadingProgress('buffering', 'Menyiapkan pemutar YouTube...', 36);
+      }
       renderWidget();
       notifySubscribers('loading');
     }
@@ -3338,7 +3473,7 @@ export function initMusicPlayer() {
     }, delayMs);
   }
 
-  function executePlaybackNow(track, { startSeconds = 0 } = {}) {
+  function executePlaybackNow(track, { startSeconds = 0, isRetry = false } = {}) {
     if (!track) return;
     const myEpoch = ++playbackEpoch;
     if (ytBufferShowTimer) {
@@ -3349,6 +3484,10 @@ export function initMusicPlayer() {
     initYouTubeEngine();
     hydrateTrackStreamFromCache(track);
     const isSameTrackRestart = currentTrack?.id === track.id;
+    if (!isRetry && !isSameTrackRestart) {
+      resetTrackAudioGuards(track);
+      backgroundAttemptDoneForTrackId = '';
+    }
     const targetStart = Math.max(0, Number(startSeconds) || 0);
     currentTrack = track;
     currentTime = targetStart;
@@ -3356,7 +3495,6 @@ export function initMusicPlayer() {
     pendingSeekSeconds = targetStart > 1 ? targetStart : 0;
     pendingYtSeekSeconds = targetStart > 1.5 ? targetStart : 0;
     pausedDueToBackgroundWait = false;
-    backgroundAttemptDoneForTrackId = '';
     hiddenTransitionAt = typeof document !== 'undefined' && document.hidden ? Date.now() : 0;
     recordGoodPosition(track, targetStart, { force: true });
     autoResumeAttempts = 0;
@@ -3381,6 +3519,13 @@ export function initMusicPlayer() {
       trackSelectionSource,
     });
 
+    const trackUrlIsPoisonedEdge =
+      track.streamUrl &&
+      isYoutubeEdgeProxyStreamUrl(track.streamUrl) &&
+      (failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)));
+    if (trackUrlIsPoisonedEdge) {
+      track.streamUrl = '';
+    }
     // Always prefer native HTML5 <audio> whenever a valid direct streamUrl exists so playback
     // NEVER stops when locking the screen, minimizing the browser, or switching tabs!
     if (track.streamUrl && !failedStreamUrls.has(track.streamUrl)) {
@@ -3389,6 +3534,9 @@ export function initMusicPlayer() {
       pendingPlayStartSeconds = 0;
       isLoading = true;
       isPlaying = true;
+      if (!isSearching) {
+        beginLoadingProgress('buffering', 'Menyiapkan stream audio...', 32);
+      }
       startTimeTicker();
       try {
         if (ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo();
@@ -3417,12 +3565,15 @@ export function initMusicPlayer() {
         return;
       }
       const playPromise = audio.play();
-      isSwitchingSource = false;
       playPromise
         .then(() => {
+          clearSwitchingSourceSoon(250);
+          if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
           applyPendingAudioSeek();
           isPlaying = true;
           isLoading = false;
+          finishLoadingProgress();
+          lastError = '';
           consecutiveErrors = 0;
           startTimeTicker();
           syncMediaPositionState();
@@ -3432,7 +3583,8 @@ export function initMusicPlayer() {
           scheduleStreamPrewarm(600);
         })
         .catch((err) => {
-          if (explicitPaused || currentTrack?.id !== track.id) return;
+          clearSwitchingSourceSoon(0);
+          if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
           if (
             (err?.name === 'AbortError' ||
               (err?.name === 'NotSupportedError' && isHlsAudioStreamUrl(targetStreamUrl))) &&
@@ -3454,6 +3606,7 @@ export function initMusicPlayer() {
             return;
           }
           invalidateCachedStreamUrl(track.videoId, targetStreamUrl);
+          recordAudioFailureForTrack(track, targetStreamUrl, track.streamSource);
           if (
             track.videoId &&
             shouldPoisonExactYoutubeIdOnError({
@@ -3463,45 +3616,35 @@ export function initMusicPlayer() {
           ) {
             failedExactVideoIds.add(track.videoId);
           }
-          // Clear broken streamUrl on this track and resolve a fresh background stream (or play via YT IFrame while upgrading)
+          // Clear broken streamUrl on this track and fall back quietly to YT IFrame (no retry ping-pong!)
           track.streamUrl = '';
           const isTabHidden = typeof document !== 'undefined' && document.hidden;
-          if (track.videoId && !failedYtIframeVideoIds.has(track.videoId) && !isTabHidden) {
-            startYoutubePlaybackForTrack(track, fallbackResumeSec);
-            resolveBackgroundStreamForTrack(track, {
-              allowAltYt: true,
-              bypassCache: true,
-              priority: true,
-            })
-              .then((freshUrl) => {
-                if (
-                  freshUrl &&
-                  !failedStreamUrls.has(freshUrl) &&
-                  !isBlockedAudioWrapperUrl(freshUrl)
-                ) {
-                  propagateResolvedStreamToPools(track, freshUrl);
-                  if (!explicitPaused && currentTrack?.id === track.id && activeEngine === 'yt-iframe') {
-                    handoffToBackgroundSafeAudio('error-recovery-upgrade');
-                  }
-                }
-              })
-              .catch(() => {});
+          if (track.videoId && !failedYtIframeVideoIds.has(track.videoId) && (isDesktopBrowser || !isTabHidden)) {
+            startYoutubePlaybackForTrack(track, fallbackResumeSec, { quietSwap: true });
           } else {
+            const retriesSoFar = audioRetryCountByTrackId.get(track.id) || 0;
             resolveBackgroundStreamForTrack(track, {
               allowAltYt: true,
               bypassCache: true,
               priority: true,
             })
               .then((freshUrl) => {
+                if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
                 if (
                   freshUrl &&
                   !failedStreamUrls.has(freshUrl) &&
                   !isBlockedAudioWrapperUrl(freshUrl) &&
-                  !explicitPaused &&
-                  currentTrack?.id === track.id
+                  shouldAllowSameTrackAudioRetry({
+                    streamSource: track.streamSource,
+                    streamUrl: freshUrl,
+                    edgeYoutubeFailed: failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)),
+                    retryCount: retriesSoFar,
+                    maxRetries: 1,
+                  })
                 ) {
+                  audioRetryCountByTrackId.set(track.id, retriesSoFar + 1);
                   propagateResolvedStreamToPools(track, freshUrl);
-                  executePlaybackNow(track, { startSeconds: getResumeSecondsForTrack(track) });
+                  executePlaybackNow(track, { startSeconds: getResumeSecondsForTrack(track), isRetry: true });
                   return;
                 }
                 consecutiveErrors += 1;
@@ -3510,6 +3653,7 @@ export function initMusicPlayer() {
                 } else {
                   isPlaying = false;
                   isLoading = false;
+                  finishLoadingProgress();
                   stopSilentHoldAndSyncPaused({ pauseYt: true });
                   lastError = 'Sumber audio lagu ini sedang bermasalah. Ketuk Putar untuk coba lagi.';
                   renderWidget();
@@ -3583,16 +3727,21 @@ export function initMusicPlayer() {
         }
         // Start full-length YouTube IFrame (always allowed on desktop/laptop even in background tab, or foreground on mobile)
         if ((isDesktopBrowser || !isHiddenNow) && track.videoId && !failedYtIframeVideoIds.has(track.videoId)) {
-          startYoutubePlaybackForTrack(track, getResumeSecondsForTrack(track));
+          startYoutubePlaybackForTrack(track, getResumeSecondsForTrack(track), { quietSwap: true });
           bgPromise
             .then((lateUrl) => {
               if (myEpoch !== playbackEpoch) return;
               if (lateUrl && !failedStreamUrls.has(lateUrl) && !isBlockedAudioWrapperUrl(lateUrl)) {
                 propagateResolvedStreamToPools(track, lateUrl);
-                if (!explicitPaused && currentTrack?.id === track.id && activeEngine === 'yt-iframe') {
+                if (canHandoffCurrentTrack('late-resolved-upgrade')) {
                   handoffToBackgroundSafeAudio('late-resolved-upgrade');
                 }
-              } else if (!explicitPaused && currentTrack?.id === track.id && activeEngine === 'yt-iframe') {
+              } else if (
+                !explicitPaused &&
+                currentTrack?.id === track.id &&
+                activeEngine === 'yt-iframe' &&
+                canHandoffCurrentTrack('retry-resolved-upgrade')
+              ) {
                 setTimeout(() => {
                   if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id || track.streamUrl) return;
                   resolveBackgroundStreamForTrack(track, {
@@ -3604,7 +3753,7 @@ export function initMusicPlayer() {
                       if (myEpoch !== playbackEpoch) return;
                       if (retryUrl && !failedStreamUrls.has(retryUrl) && !isBlockedAudioWrapperUrl(retryUrl)) {
                         propagateResolvedStreamToPools(track, retryUrl);
-                        if (!explicitPaused && currentTrack?.id === track.id && activeEngine === 'yt-iframe') {
+                        if (canHandoffCurrentTrack('retry-resolved-upgrade')) {
                           handoffToBackgroundSafeAudio('retry-resolved-upgrade');
                         }
                       }
@@ -3621,9 +3770,9 @@ export function initMusicPlayer() {
       })
       .catch(() => {
         if (!isSearching) finishLoadingProgress();
-        if (explicitPaused || currentTrack?.id !== track.id) return;
+        if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
         if (track.videoId && !failedYtIframeVideoIds.has(track.videoId)) {
-          startYoutubePlaybackForTrack(track, getResumeSecondsForTrack(track));
+          startYoutubePlaybackForTrack(track, getResumeSecondsForTrack(track), { quietSwap: true });
         }
       });
   }
@@ -4896,8 +5045,7 @@ export function initMusicPlayer() {
               if (
                 resolvedUrl &&
                 currentTrack &&
-                !explicitPaused &&
-                activeEngine === 'yt-iframe'
+                canHandoffCurrentTrack('play-retry-upgrade')
               ) {
                 handoffToBackgroundSafeAudio('play-retry-upgrade');
               }
@@ -5410,10 +5558,11 @@ export function initMusicPlayer() {
         if (audio.duration < MIN_FULL_TRACK_SECONDS && currentTrack) {
           const badSrc = audio.src || currentTrack.streamUrl || '';
           invalidateCachedStreamUrl(currentTrack.videoId, badSrc);
+          recordAudioFailureForTrack(currentTrack, badSrc, currentTrack.streamSource);
           currentTrack.streamUrl = '';
           const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
-          if (!isHiddenNow && currentTrack.videoId && !failedYtIframeVideoIds.has(currentTrack.videoId)) {
-            startYoutubePlaybackForTrack(currentTrack, 0);
+          if ((isDesktopBrowser || !isHiddenNow) && currentTrack.videoId && !failedYtIframeVideoIds.has(currentTrack.videoId)) {
+            startYoutubePlaybackForTrack(currentTrack, getResumeSecondsForTrack(currentTrack), { quietSwap: true });
           } else {
             controller.playNext({ reason: 'short-stream-skip' });
           }
@@ -5431,6 +5580,8 @@ export function initMusicPlayer() {
     autoResumeAttempts = 0;
     isPlaying = true;
     isLoading = false;
+    finishLoadingProgress();
+    lastError = '';
     applyPendingAudioSeek();
     startTimeTicker();
     syncMediaSession(currentTrack);
@@ -5597,18 +5748,16 @@ export function initMusicPlayer() {
   });
 
   audio.addEventListener('error', async () => {
-    if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el' || explicitPaused) return;
+    if (isSilentHold || isUnlockingAudio || isSwitchingSource || activeEngine !== 'audio-el' || explicitPaused) return;
+    const myEpoch = playbackEpoch;
     const failedTrack = currentTrack;
     const resumeSec = getResumeSecondsForTrack(failedTrack);
     const failedSrc = failedTrack?.streamUrl || audio.currentSrc || audio.src || '';
-    if (failedSrc) {
-      failedStreamUrls.add(failedSrc);
-    }
+    const failedSource = failedTrack?.streamSource || '';
+    recordAudioFailureForTrack(failedTrack, failedSrc, failedSource);
     if (failedTrack?.videoId) {
       const vid = failedTrack.videoId;
-      if (ytExactStreamCache.get(vid) === failedSrc) {
-        ytExactStreamCache.delete(vid);
-      }
+      invalidateCachedStreamUrl(vid, failedSrc);
       if (shouldPoisonExactYoutubeIdOnError({ videoId: vid, failedStreamUrl: failedSrc })) {
         failedExactVideoIds.add(vid);
       }
@@ -5616,24 +5765,40 @@ export function initMusicPlayer() {
     if (failedTrack) {
       failedTrack.streamUrl = '';
     }
-    // Attempt resolving another exact verified stream for THIS SAME song first before fallback
-    if (failedTrack && !explicitPaused) {
+    // Attempt at most 1 retry using a DIFFERENT verified source (never loop rotated youtube-edge URLs!)
+    const retriesSoFar = failedTrack?.id ? (audioRetryCountByTrackId.get(failedTrack.id) || 0) : 99;
+    if (failedTrack && retriesSoFar < 1 && !explicitPaused) {
       const altResolved = await resolveBackgroundStreamForTrack(failedTrack, {
         allowAltYt: true,
         bypassCache: true,
         priority: true,
       }).catch(() => '');
-      if (altResolved && !failedStreamUrls.has(altResolved) && currentTrack?.id === failedTrack.id && !explicitPaused) {
-        executePlaybackNow(failedTrack, { startSeconds: resumeSec });
+      if (
+        myEpoch === playbackEpoch &&
+        altResolved &&
+        !failedStreamUrls.has(altResolved) &&
+        currentTrack?.id === failedTrack.id &&
+        !explicitPaused &&
+        shouldAllowSameTrackAudioRetry({
+          streamSource: failedTrack.streamSource,
+          streamUrl: altResolved,
+          edgeYoutubeFailed: failedEdgeYoutubeIds.has(failedTrack.id) || (failedTrack.videoId && failedEdgeYoutubeIds.has(failedTrack.videoId)),
+          retryCount: retriesSoFar,
+          maxRetries: 1,
+        })
+      ) {
+        audioRetryCountByTrackId.set(failedTrack.id, retriesSoFar + 1);
+        executePlaybackNow(failedTrack, { startSeconds: resumeSec, isRetry: true });
         return;
       }
     }
+    if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== failedTrack?.id) return;
     if (
       failedTrack?.videoId &&
       !failedYtIframeVideoIds.has(failedTrack.videoId) &&
       (isDesktopBrowser || typeof document === 'undefined' || !document.hidden)
     ) {
-      startYoutubePlaybackForTrack(failedTrack, resumeSec);
+      startYoutubePlaybackForTrack(failedTrack, resumeSec, { quietSwap: true });
       return;
     }
     if (failedTrack?.videoId && trackSelectionSource !== 'user') {
@@ -5647,6 +5812,7 @@ export function initMusicPlayer() {
     } else {
       isPlaying = false;
       isLoading = false;
+      finishLoadingProgress();
       stopSilentHoldAndSyncPaused({ pauseYt: true });
       lastError =
         trackSelectionSource === 'user'
@@ -5658,8 +5824,13 @@ export function initMusicPlayer() {
   });
 
   function keepAudioAliveOnLifecycle(reason = 'visibility') {
-    lastFocusTransitionAt = Date.now();
-    hiddenTransitionAt = Date.now();
+    const now = Date.now();
+    if (shouldSuppressTransientLifecycleBurst({ lastEventAtMs: lastLifecycleEventAtMs, nowMs: now, minGapMs: 600 })) {
+      return;
+    }
+    lastLifecycleEventAtMs = now;
+    lastFocusTransitionAt = now;
+    hiddenTransitionAt = now;
     if (explicitPaused) return;
     if (isPlaying || isLoading) {
       const resumeSec = getResumeSecondsForTrack(currentTrack);
@@ -5689,8 +5860,6 @@ export function initMusicPlayer() {
       ensureBackgroundAudioKeepAlive();
       if (activeEngine === 'yt-iframe') {
         if (isDesktopBrowser) {
-          // On desktop/laptop browsers, YT IFrame keeps playing natively when minimized, tab-switched, or blurred.
-          // Only silently upgrade to <audio> if a verified streamUrl resolves; NEVER pause or swap away from YT IFrame!
           const ytState = getYtPlayerStateSafe();
           if (ytReady && ytPlayer && ytState !== 1 && ytState !== 3) {
             try {
@@ -5699,14 +5868,17 @@ export function initMusicPlayer() {
               // Ignore
             }
           }
-          if (currentTrack?.streamUrl && !failedStreamUrls.has(currentTrack.streamUrl)) {
-            handoffToBackgroundSafeAudio(reason, resumeSec);
-          } else if (currentTrack && backgroundAttemptDoneForTrackId !== currentTrack.id) {
+          if (canHandoffCurrentTrack(reason)) {
             handoffToBackgroundSafeAudio(reason, resumeSec);
           }
         } else {
           startSilentHoldForBackgroundTransition({ force: true });
-          if (currentTrack && backgroundAttemptDoneForTrackId === currentTrack.id && !currentTrack.streamUrl) {
+          if (
+            currentTrack &&
+            backgroundAttemptDoneForTrackId === currentTrack.id &&
+            !currentTrack.streamUrl &&
+            !canHandoffCurrentTrack(reason)
+          ) {
             if (trackSelectionSource !== 'user' && tracks.some((t) => Boolean(t.streamUrl) && !failedStreamUrls.has(t.streamUrl))) {
               controller.playNext({ reason: 'bg-fallback' });
               return;
@@ -5714,18 +5886,19 @@ export function initMusicPlayer() {
             pauseSilentHoldOnBackgroundFailure('bg-unavailable');
             return;
           }
-          // Resolve and hand off the EXACT user song to <audio>; ONLY auto-advance to another bgReady song if playback was automatic radio!
-          handoffToBackgroundSafeAudio(reason, resumeSec).then((ok) => {
-            if (
-              !ok &&
-              !explicitPaused &&
-              document.hidden &&
-              trackSelectionSource !== 'user' &&
-              tracks.some((t) => Boolean(t.streamUrl) && !failedStreamUrls.has(t.streamUrl))
-            ) {
-              controller.playNext({ reason: 'bg-fallback' });
-            }
-          });
+          if (canHandoffCurrentTrack(reason)) {
+            handoffToBackgroundSafeAudio(reason, resumeSec).then((ok) => {
+              if (
+                !ok &&
+                !explicitPaused &&
+                document.hidden &&
+                trackSelectionSource !== 'user' &&
+                tracks.some((t) => Boolean(t.streamUrl) && !failedStreamUrls.has(t.streamUrl))
+              ) {
+                controller.playNext({ reason: 'bg-fallback' });
+              }
+            });
+          }
         }
       } else if (audio.ended) {
         triggerSeamlessAutoNext('ended');
@@ -5742,7 +5915,8 @@ export function initMusicPlayer() {
   }
 
   function resumePlaybackOnForegroundReturn(reason = 'return-visible') {
-    lastFocusTransitionAt = Date.now();
+    const now = Date.now();
+    lastFocusTransitionAt = now;
     hiddenTransitionAt = 0;
     autoResumeAttempts = 0;
     const saved = readMusicSession();
@@ -5762,8 +5936,23 @@ export function initMusicPlayer() {
       } else if (isLoading && isSilentHold) {
         // Already actively resolving a stream in flight — do NOT restart executePlaybackNow and cause ghost flicker!
         return;
+      } else if (!audio.paused && !isSilentHold && !audio.error) {
+        if (lastError) {
+          lastError = '';
+          renderWidget();
+          notifySubscribers('play');
+        }
+        syncMediaPositionState();
+        return;
       } else if (audio.error || (!audio.src && !activeAudioSourceUrl) || isSilentHold) {
-        executePlaybackNow(currentTrack, { startSeconds: resumeSec });
+        const trackFailedRecently =
+          (lastAudioFailureAtByTrackId.get(currentTrack.id) || 0) > 0 &&
+          now - (lastAudioFailureAtByTrackId.get(currentTrack.id) || 0) < 15000;
+        if (trackFailedRecently && currentTrack.videoId && !failedYtIframeVideoIds.has(currentTrack.videoId)) {
+          startYoutubePlaybackForTrack(currentTrack, resumeSec, { quietSwap: true });
+          return;
+        }
+        executePlaybackNow(currentTrack, { startSeconds: resumeSec, isRetry: true });
       } else {
         if (audio.currentTime < 1.5 && resumeSec > 2) {
           pendingSeekSeconds = resumeSec;
@@ -5772,19 +5961,35 @@ export function initMusicPlayer() {
         if (audio.paused && !isSwitchingSource) {
           audio
             .play()
-            .then(() => applyPendingAudioSeek())
-            .catch(() => executePlaybackNow(currentTrack, { startSeconds: resumeSec }));
+            .then(() => {
+              applyPendingAudioSeek();
+              if (lastError) {
+                lastError = '';
+                renderWidget();
+                notifySubscribers('play');
+              }
+            })
+            .catch(() => {
+              if (currentTrack?.videoId && !failedYtIframeVideoIds.has(currentTrack.videoId)) {
+                startYoutubePlaybackForTrack(currentTrack, resumeSec, { quietSwap: true });
+              }
+            });
         }
       }
     } else if (activeEngine === 'yt-iframe') {
       const ytStateNow = getYtPlayerStateSafe();
       // If YouTube iframe is ALREADY playing or buffering smoothly, leave it completely undisturbed!
       if (ytStateNow === 1 || ytStateNow === 3) {
+        if (lastError) {
+          lastError = '';
+          renderWidget();
+          notifySubscribers('play');
+        }
         syncMediaPositionState();
         return;
       }
       hydrateTrackStreamFromCache(currentTrack);
-      if (currentTrack.streamUrl) {
+      if (currentTrack.streamUrl && canHandoffCurrentTrack(reason)) {
         handoffToBackgroundSafeAudio(reason, resumeSec);
         return;
       }
@@ -5831,7 +6036,12 @@ export function initMusicPlayer() {
 
   if (typeof window !== 'undefined') {
     window.addEventListener('blur', () => {
-      lastFocusTransitionAt = Date.now();
+      const now = Date.now();
+      if (shouldSuppressTransientLifecycleBurst({ lastEventAtMs: lastLifecycleEventAtMs, nowMs: now, minGapMs: 600 })) {
+        return;
+      }
+      lastLifecycleEventAtMs = now;
+      lastFocusTransitionAt = now;
       if (!explicitPaused && (isPlaying || isLoading)) {
         const resumeSec = getResumeSecondsForTrack(currentTrack);
         saveMusicSession({
@@ -5854,13 +6064,10 @@ export function initMusicPlayer() {
         }
         if (activeEngine === 'yt-iframe') {
           ensureBackgroundAudioKeepAlive();
-          if (isDesktopBrowser) {
-            // Switching desktop apps does not suspend YT IFrame; only upgrade seamlessly if streamUrl is already cached
-            if (currentTrack?.streamUrl && !failedStreamUrls.has(currentTrack.streamUrl)) {
-              handoffToBackgroundSafeAudio('window-blur', resumeSec);
-            }
-          } else {
+          if (!isDesktopBrowser) {
             startSilentHoldForBackgroundTransition({ force: true });
+          }
+          if (canHandoffCurrentTrack('window-blur')) {
             handoffToBackgroundSafeAudio('window-blur', resumeSec);
           }
         } else if (activeEngine === 'audio-el') {
@@ -5874,7 +6081,9 @@ export function initMusicPlayer() {
     window.addEventListener('pageshow', () => resumePlaybackOnForegroundReturn('pageshow'));
 
     window.addEventListener('pagehide', () => {
-      lastFocusTransitionAt = Date.now();
+      const now = Date.now();
+      lastLifecycleEventAtMs = now;
+      lastFocusTransitionAt = now;
       const resumeSec = getResumeSecondsForTrack(currentTrack);
       saveMusicSession({
         explicitPaused,
@@ -5897,7 +6106,9 @@ export function initMusicPlayer() {
         if (activeEngine === 'yt-iframe') {
           ensureBackgroundAudioKeepAlive();
           startSilentHoldForBackgroundTransition({ force: true });
-          handoffToBackgroundSafeAudio('pagehide', resumeSec);
+          if (canHandoffCurrentTrack('pagehide')) {
+            handoffToBackgroundSafeAudio('pagehide', resumeSec);
+          }
         } else if (activeEngine === 'audio-el' && audio.paused && !audio.ended && (audio.src || activeAudioSourceUrl)) {
           audio.play().catch(() => {});
         }

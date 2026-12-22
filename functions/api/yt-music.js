@@ -1532,10 +1532,11 @@ async function handleScMediaProxy(request, url) {
     if (range) reqHeaders.Range = range;
 
     const upstream = await fetchWithTimeout(target, { headers: reqHeaders }, 10000);
+    const cacheable = upstream.ok || upstream.status === 206;
     const outHeaders = corsHeaders({
       'Content-Type': upstream.headers.get('content-type') || 'audio/mpeg',
       'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
-      'Cache-Control': 'public, max-age=3600',
+      'Cache-Control': cacheable ? 'public, max-age=3600' : 'no-store',
     });
     const contentLength = upstream.headers.get('content-length');
     const contentRange = upstream.headers.get('content-range');
