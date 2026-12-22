@@ -81,7 +81,7 @@ import {
   shouldSuppressTransientLifecycleBurst,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=136';
+} from './music-logic.js?v=137';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';

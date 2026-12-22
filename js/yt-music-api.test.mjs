@@ -11,6 +11,7 @@ import {
   parseSyncedLrcLines,
   parseYoutubeHtmlSearchItems,
   parseYoutubeWebSearchItems,
+  parseYtmHtmlSearchItems,
   parseYtmInnerTubeItems,
   rewriteHlsManifest,
   scoreAudioCandidateMatch,
@@ -1181,5 +1182,63 @@ test('parseYoutubeHtmlSearchItems extracts ytInitialData items and mergeYtAndYtm
   assert.equal(merged[0].artist, 'Real Singer A');
   assert.equal(merged[0].duration, 245);
 });
+
+test('parseYtmHtmlSearchItems decodes initialData.push and inherits artist from musicCardShelfRenderer', () => {
+  const payload = {
+    contents: {
+      tabbedSearchResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [
+                    {
+                      musicCardShelfRenderer: {
+                        title: { runs: [{ text: 'Denny Caknan' }] },
+                        subtitle: { runs: [{ text: 'Artis • 34,1 jt audiens bulanan' }] },
+                        contents: [
+                          {
+                            musicResponsiveListItemRenderer: {
+                              playlistItemData: { videoId: 'dQw4w9WgXcQ' },
+                              flexColumns: [
+                                {
+                                  musicResponsiveListItemFlexColumnRenderer: {
+                                    text: { runs: [{ text: 'Pundhutna Rembulan' }] },
+                                  },
+                                },
+                                {
+                                  musicResponsiveListItemFlexColumnRenderer: {
+                                    text: { runs: [{ text: 'Lagu • 5.05' }] },
+                                  },
+                                },
+                              ],
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  };
+  const encoded = JSON.stringify(payload)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/"/g, '\\x22');
+  const html = `<script>initialData.push({path: '\\/search', params: JSON.parse('{}'), data: '${encoded}'});</script>`;
+  const items = parseYtmHtmlSearchItems(html, { genre: 'Pencarian YT Music', sourceLabel: 'YT Music Live' });
+  assert.equal(items.length, 1);
+  assert.equal(items[0].videoId, 'dQw4w9WgXcQ');
+  assert.equal(items[0].title, 'Pundhutna Rembulan');
+  assert.equal(items[0].artist, 'Denny Caknan');
+  assert.equal(items[0].duration, 305);
+});
+
 
 
