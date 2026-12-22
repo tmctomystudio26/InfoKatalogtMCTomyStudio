@@ -9,6 +9,7 @@ import {
   normalizeMediaProxyRangeHeader,
   parseFlexibleDurationSeconds,
   parseSyncedLrcLines,
+  parseYoutubeHtmlSearchItems,
   parseYoutubeWebSearchItems,
   parseYtmInnerTubeItems,
   rewriteHlsManifest,
@@ -1071,4 +1072,114 @@ test('scoreAudioCandidateMatch accepts exact-duration official live releases whi
   );
   assert.equal(driftedLiveScore, 0);
 });
+
+test('parseYtmInnerTubeItems parses IOS_MUSIC/ANDROID_MUSIC musicTwoColumnItemRenderer and upgrades thumbnails', () => {
+  const iosPayload = {
+    contents: {
+      tabbedSearchResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [
+                    {
+                      musicShelfRenderer: {
+                        contents: [
+                          {
+                            musicTwoColumnItemRenderer: {
+                              title: { runs: [{ text: 'Negoro Angin' }] },
+                              subtitle: {
+                                runs: [
+                                  { text: 'Niken Salindry' },
+                                  { text: ' • ' },
+                                  { text: '7.28' },
+                                  { text: ' • ' },
+                                  { text: '34 jt pemutaran' },
+                                ],
+                              },
+                              navigationEndpoint: { watchEndpoint: { videoId: 'KcRfqyvCg3Y' } },
+                              thumbnail: {
+                                musicThumbnailRenderer: {
+                                  thumbnail: {
+                                    thumbnails: [
+                                      { url: 'https://yt3.googleusercontent.com/abc=w120-h120-l90-rj' },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  };
+
+  const items = parseYtmInnerTubeItems(iosPayload, { genre: 'Pencarian YT Music', sourceLabel: 'YT Music Live' });
+  assert.equal(items.length, 1);
+  assert.equal(items[0].videoId, 'KcRfqyvCg3Y');
+  assert.equal(items[0].title, 'Negoro Angin');
+  assert.equal(items[0].artist, 'Niken Salindry');
+  assert.equal(items[0].duration, 448);
+  assert.equal(items[0].thumbnail, 'https://yt3.googleusercontent.com/abc=w544-h544-l90-rj');
+});
+
+test('parseYoutubeHtmlSearchItems extracts ytInitialData items and mergeYtAndYtmSearchItems preserves exact YTM order', () => {
+  const fakeData = {
+    contents: {
+      twoColumnSearchResultsRenderer: {
+        primaryContents: {
+          sectionListRenderer: {
+            contents: [
+              {
+                itemSectionRenderer: {
+                  contents: [
+                    {
+                      videoRenderer: {
+                        videoId: 'abc12345678',
+                        title: { runs: [{ text: 'Kisah Kasih Di Sekolah' }] },
+                        ownerText: { runs: [{ text: 'Felix Irwan' }] },
+                        lengthText: { simpleText: '3:54' },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+  const html = `<html><script>var ytInitialData = ${JSON.stringify(fakeData)};</script></html>`;
+  const parsed = parseYoutubeHtmlSearchItems(html, { sourceLabel: 'YouTube Live' });
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].videoId, 'abc12345678');
+  assert.equal(parsed[0].duration, 234);
+
+  const ytmList = [
+    { videoId: '11111111111', title: 'Song One', artist: 'Artis YT Music', duration: 0 },
+    { videoId: '22222222222', title: 'Song Two', artist: 'Singer B', duration: 210 },
+  ];
+  const webList = [
+    { videoId: '99999999999', title: 'Unrelated Web', artist: 'Other', duration: 199 },
+    { videoId: '11111111111', title: 'Song One', artist: 'Real Singer A', duration: 245 },
+  ];
+  const merged = mergeYtAndYtmSearchItems(ytmList, webList, 10);
+  assert.deepEqual(
+    merged.map((x) => x.videoId),
+    ['11111111111', '22222222222', '99999999999']
+  );
+  assert.equal(merged[0].artist, 'Real Singer A');
+  assert.equal(merged[0].duration, 245);
+});
+
 

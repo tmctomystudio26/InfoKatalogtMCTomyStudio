@@ -81,7 +81,7 @@ import {
   shouldSuppressTransientLifecycleBurst,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=135';
+} from './music-logic.js?v=136';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -1181,10 +1181,11 @@ function browserSupportsOpusAudio() {
   }
 }
 
-async function fetchEdgeYtMusicSearchItems(query, timeoutMs = 7500) {
+async function fetchEdgeYtMusicSearchItems(query, timeoutMs = 11000, limit = 40) {
   const q = String(query || '').trim();
   if (!q) return [];
-  const url = `${YT_MUSIC_API_BASE}?action=search&q=${encodeURIComponent(q)}&limit=28`;
+  const safeLimit = Math.max(5, Math.min(50, Number(limit) || 40));
+  const url = `${YT_MUSIC_API_BASE}?action=search&q=${encodeURIComponent(q)}&limit=${safeLimit}`;
   try {
     const json = await fetchJsonTimeout(url, timeoutMs);
     const items = Array.isArray(json?.tracks) ? json.tracks : Array.isArray(json?.data) ? json.data : [];
@@ -1410,14 +1411,39 @@ async function resolveBackgroundStreamForTrack(track, { allowAltYt = true, bypas
   return job;
 }
 
-async function fetchYtMusicSearch(query, { genre = 'YT Music', isIndonesianViral = true, limit = 24 } = {}) {
+async function fetchYtMusicSearch(
+  query,
+  { genre = 'YT Music', isIndonesianViral = true, limit = 40, exactYoutubeMusicOnly = false } = {}
+) {
   const q = String(query || '').trim();
   if (!q) return [];
+
+  if (exactYoutubeMusicOnly) {
+    // 100% pure YouTube Music database results: preserve exact order, exact metadata, and every item
+    // (including duration === 0 or short songs). Never filter, re-rank, or mix Audius/seed tracks into search.
+    const edgeItems = await fetchEdgeYtMusicSearchItems(q, 11000, Math.max(limit, 40));
+    const ytMap = new Map();
+    for (const raw of edgeItems) {
+      const normalized = normalizeYtMusicTrack(raw, {
+        genre,
+        isIndonesianViral,
+        sourceLabel: raw?.sourceLabel || 'YT Music Live',
+        fromYtSearch: true,
+      });
+      if (!normalized) continue;
+      const key = normalized.videoId ? `yt-${normalized.videoId}` : normalized.id;
+      if (key && !ytMap.has(key)) {
+        hydrateTrackStreamFromCache(normalized);
+        ytMap.set(key, normalized);
+      }
+    }
+    return [...ytMap.values()].slice(0, limit);
+  }
 
   // Run same-origin Edge YouTube Music + YouTube Web InnerTube search in parallel with Audius Direct
   const [audiusItems, edgeYtItems] = await Promise.all([
     fetchAudiusDirectTracks(q, { genre, isIndonesianViral, limit: 10 }).catch(() => []),
-    fetchEdgeYtMusicSearchItems(q, 7500)
+    fetchEdgeYtMusicSearchItems(q, 11000, Math.max(limit, 28))
       .then((items) => {
         const normalized = items
           .map((item) =>
@@ -5565,26 +5591,18 @@ export function initMusicPlayer() {
           fetched = await fetchYtMusicSearch(q, {
             genre: 'Pencarian YT Music',
             isIndonesianViral: /indo|viral|dj|koplo|galau|remix|bernadya|hindia|tulus|mahalini|tenxi|nd[x]*/i.test(q),
-            limit: 26,
+            limit: 40,
+            exactYoutubeMusicOnly: true,
           });
         }
 
         if (mySerial !== requestSerial) return;
-        advanceLoadingProgress(82, 'Menyaring & mengurutkan hasil terbaik...');
+        advanceLoadingProgress(86, 'Menyusun hasil asli YouTube Music...');
 
-        const poolMatches = rankSearchResults([...SEED_VIRAL_INDO_TRACKS, ...tracks], q, 45, {
-          allowYoutubeSearchOrder: false,
-        });
-        const exactReadyPoolMatches = poolMatches.filter(
-          (r) =>
-            r &&
-            (Boolean(r.streamUrl) || SEED_VIRAL_INDO_TRACKS.some((s) => s.id === r.id)) &&
-            scoreSearchRelevance(r, q, { allowYoutubeSearchOrder: false }) >= 50
-        );
         const byId = new Map();
-        for (const r of [...exactReadyPoolMatches, ...fetched, ...poolMatches]) {
+        for (const r of fetched) {
           const key = r?.videoId ? `yt-${r.videoId}` : r?.id;
-          if (key && (!r.videoId || !blockedVideoIds.has(r.videoId)) && !byId.has(key)) {
+          if (key && !byId.has(key)) {
             byId.set(key, r);
           }
         }
@@ -5604,15 +5622,11 @@ export function initMusicPlayer() {
             this.playTrack(finalResults[0], { selectionSource: 'user' });
           }
         } else {
-          searchFeedback = `Tidak ditemukan lagu di YT Music untuk "${q}". Coba kata kunci lain.`;
+          searchFeedback = `Belum ada hasil dari YouTube Music untuk "${q}". Periksa kata kunci atau coba tekan Cari lagi.`;
         }
       } catch {
-        searchFeedback = 'Server pencarian utama sedang sibuk. Menampilkan koleksi lokal yang cocok.';
-        const fallbackMatches = rankSearchResults([...tracks, ...SEED_VIRAL_INDO_TRACKS], q, 45);
-        searchResults = fallbackMatches;
-        if (fallbackMatches.length > 0 && autoPlayFirst) {
-          this.playTrack(fallbackMatches[0]);
-        }
+        searchResults = [];
+        searchFeedback = `Gagal memuat hasil langsung dari YouTube Music untuk "${q}". Silakan coba tekan Cari lagi.`;
       }
 
       isSearching = false;

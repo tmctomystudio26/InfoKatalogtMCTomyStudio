@@ -1,8 +1,8 @@
 /**
- * Cloudflare Pages Edge Function: /api/yt-music (v135)
+ * Cloudflare Pages Edge Function: /api/yt-music (v136)
  *
  * Zero-dependency Edge API powering Manifestudio YT Music:
- *  - action=search    : Parallel YouTube Music (WEB_REMIX) + YouTube Web (WEB) InnerTube search
+ *  - action=search    : Multi-client YouTube Music InnerTube search (WEB_REMIX Songs+All -> IOS_MUSIC/ANDROID_MUSIC -> YT Web/HTML)
  *  - action=trending  : Live daily YouTube Music Indonesia Charts (Trending 20 + Top Songs ID)
  *  - action=stream    : Full-length background-safe audio stream resolver
  *                       (Verified >1 MiB YT Edge -> Audius strict match -> SoundCloud full-length MP3/HLS + fallbacks)
@@ -14,6 +14,7 @@ const USER_AGENT_WEB =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
 const YTM_CLIENT_VERSION = '1.20261101.01.00';
 const YT_WEB_CLIENT_VERSION = '2.20261101.00.00';
+const YTM_SONGS_SEARCH_PARAMS = 'EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D';
 const AUDIUS_API_BASE = 'https://api.audius.co/v1';
 
 // Official YouTube Music Indonesia daily chart playlist IDs (dynamically refreshed from FEmusic_charts)
@@ -193,8 +194,21 @@ function extractRunsText(node) {
   return '';
 }
 
+const SKIP_TRAVERSE_KEYS = new Set([
+  'trackingParams',
+  'clickTrackingParams',
+  'loggingDirectives',
+  'serviceTrackingParams',
+  'loggingContext',
+  'accessibility',
+  'elementRenderer',
+  'frameworkUpdates',
+  'microformat',
+  'playerConfig',
+]);
+
 function collectNodesByKey(root, targetKey, out = [], depth = 0) {
-  if (!root || typeof root !== 'object' || depth > 28) return out;
+  if (!root || typeof root !== 'object' || depth > 24) return out;
   if (Array.isArray(root)) {
     for (let i = 0; i < root.length; i += 1) {
       collectNodesByKey(root[i], targetKey, out, depth + 1);
@@ -204,9 +218,11 @@ function collectNodesByKey(root, targetKey, out = [], depth = 0) {
   if (Object.prototype.hasOwnProperty.call(root, targetKey) && root[targetKey]) {
     out.push(root[targetKey]);
   }
-  const values = Object.values(root);
-  for (let i = 0; i < values.length; i += 1) {
-    const v = values[i];
+  const keys = Object.keys(root);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (k === targetKey || SKIP_TRAVERSE_KEYS.has(k)) continue;
+    const v = root[k];
     if (v && typeof v === 'object') {
       collectNodesByKey(v, targetKey, out, depth + 1);
     }
@@ -253,12 +269,22 @@ function parseYtmArtistAndDuration(metaCols = [], fixedCols = []) {
   return { artist: artist || 'Artis YT Music', duration };
 }
 
+function upgradeYtmThumbUrl(rawUrl, videoId) {
+  const url = String(rawUrl || '').trim();
+  if (!url) return videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : '';
+  if (/googleusercontent\.com/i.test(url) && /=w\d+-h\d+/i.test(url)) {
+    return url.replace(/=w\d+-h\d+/i, '=w544-h544');
+  }
+  return url;
+}
+
 export function parseYtmInnerTubeItems(payload, { genre = 'YT Music', sourceLabel = 'YT Music Live' } = {}) {
-  const renderers = collectNodesByKey(payload, 'musicResponsiveListItemRenderer');
+  const listRenderers = collectNodesByKey(payload, 'musicResponsiveListItemRenderer');
+  const twoColRenderers = collectNodesByKey(payload, 'musicTwoColumnItemRenderer');
   const seen = new Set();
   const tracks = [];
 
-  for (const it of renderers) {
+  for (const it of listRenderers) {
     const videoId = String(
       it?.playlistItemData?.videoId ||
         it?.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
@@ -280,7 +306,37 @@ export function parseYtmInnerTubeItems(payload, { genre = 'YT Music', sourceLabe
 
     const { artist, duration } = parseYtmArtistAndDuration(flexTexts.slice(1), fixedTexts);
     const thumbList = it?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
-    const bestThumb = thumbList[thumbList.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+    const bestThumb = upgradeYtmThumbUrl(thumbList[thumbList.length - 1]?.url, videoId);
+
+    seen.add(videoId);
+    tracks.push({
+      videoId,
+      title,
+      artist,
+      duration,
+      thumbnail: bestThumb,
+      genre,
+      sourceLabel,
+      fromYtSearch: true,
+    });
+  }
+
+  for (const it of twoColRenderers) {
+    const videoId = String(
+      it?.navigationEndpoint?.watchEndpoint?.videoId ||
+        it?.thumbnailOverlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
+          ?.playNavigationEndpoint?.watchEndpoint?.videoId ||
+        ''
+    ).trim();
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId) || seen.has(videoId)) continue;
+
+    const title = extractRunsText(it?.title);
+    if (!title) continue;
+
+    const subtitleText = extractRunsText(it?.subtitle);
+    const { artist, duration } = parseYtmArtistAndDuration(subtitleText ? [subtitleText] : [], []);
+    const thumbList = it?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+    const bestThumb = upgradeYtmThumbUrl(thumbList[thumbList.length - 1]?.url, videoId);
 
     seen.add(videoId);
     tracks.push({
@@ -296,6 +352,27 @@ export function parseYtmInnerTubeItems(payload, { genre = 'YT Music', sourceLabe
   }
 
   return tracks;
+}
+
+export function parseYoutubeHtmlSearchItems(html, options = {}) {
+  const str = String(html || '');
+  if (!str) return [];
+  const patterns = [
+    /var\s+ytInitialData\s*=\s*(\{.+?\});<\/script>/s,
+    /window\["ytInitialData"\]\s*=\s*(\{.+?\});<\/script>/s,
+  ];
+  for (const re of patterns) {
+    const m = str.match(re);
+    if (!m?.[1]) continue;
+    try {
+      const json = JSON.parse(m[1]);
+      const items = parseYoutubeWebSearchItems(json, options);
+      if (items.length > 0) return items;
+    } catch {
+      // Try next pattern
+    }
+  }
+  return [];
 }
 
 export function parseYoutubeWebSearchItems(payload, { genre = 'YT Music', sourceLabel = 'YouTube Live' } = {}) {
@@ -354,29 +431,36 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 4800) {
   }
 }
 
-async function queryYtmSearch(query, timeoutMs = 4500) {
+async function queryYtmSearchClient(query, { clientName, clientVersion, ua, origin = '', params = '', extraClient = {} }, timeoutMs = 3400) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'User-Agent': ua,
+    'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+  };
+  if (origin) {
+    headers.Origin = origin;
+    headers.Referer = `${origin}/`;
+  }
+  const body = {
+    context: {
+      client: {
+        clientName,
+        clientVersion,
+        hl: 'id',
+        gl: 'ID',
+        ...extraClient,
+      },
+    },
+    query,
+  };
+  if (params) body.params = params;
+
   const res = await fetchWithTimeout(
     'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
     {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': USER_AGENT_WEB,
-        Origin: 'https://music.youtube.com',
-        Referer: 'https://music.youtube.com/',
-        'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
-      },
-      body: JSON.stringify({
-        context: {
-          client: {
-            clientName: 'WEB_REMIX',
-            clientVersion: YTM_CLIENT_VERSION,
-            hl: 'id',
-            gl: 'ID',
-          },
-        },
-        query,
-      }),
+      headers,
+      body: JSON.stringify(body),
     },
     timeoutMs
   );
@@ -385,7 +469,112 @@ async function queryYtmSearch(query, timeoutMs = 4500) {
   return parseYtmInnerTubeItems(json, { genre: 'Pencarian YT Music', sourceLabel: 'YT Music Live' });
 }
 
-async function queryYoutubeWebSearch(query, timeoutMs = 4500) {
+function dedupeTracksByVideoId(lists = []) {
+  const seen = new Set();
+  const out = [];
+  for (const list of lists) {
+    for (const item of list || []) {
+      if (!item?.videoId || seen.has(item.videoId)) continue;
+      seen.add(item.videoId);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+async function queryYtmSearch(query, timeoutMs = 3400) {
+  // Primary: official YouTube Music WEB_REMIX (Songs first for 100% accurate songs, then All for live/covers/videos/DJ)
+  const [webRemixSongs, webRemixAll] = await Promise.all([
+    queryYtmSearchClient(
+      query,
+      {
+        clientName: 'WEB_REMIX',
+        clientVersion: YTM_CLIENT_VERSION,
+        ua: USER_AGENT_WEB,
+        origin: 'https://music.youtube.com',
+        params: YTM_SONGS_SEARCH_PARAMS,
+      },
+      timeoutMs
+    ).catch(() => []),
+    queryYtmSearchClient(
+      query,
+      {
+        clientName: 'WEB_REMIX',
+        clientVersion: YTM_CLIENT_VERSION,
+        ua: USER_AGENT_WEB,
+        origin: 'https://music.youtube.com',
+      },
+      timeoutMs
+    ).catch(() => []),
+  ]);
+
+  const webRemixMerged = dedupeTracksByVideoId([webRemixSongs, webRemixAll]);
+  if (webRemixMerged.length > 0) {
+    return { items: webRemixMerged, source: 'ytm-web-remix' };
+  }
+
+  // Failover: official YouTube Music mobile clients (IOS_MUSIC / ANDROID_MUSIC) if WEB_REMIX hangs on an edge PoP
+  const [iosSongs, iosAll, androidSongs] = await Promise.all([
+    queryYtmSearchClient(
+      query,
+      {
+        clientName: 'IOS_MUSIC',
+        clientVersion: '7.29.1',
+        ua: 'com.google.ios.youtubemusic/7.29.1 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+        params: YTM_SONGS_SEARCH_PARAMS,
+        extraClient: {
+          deviceMake: 'Apple',
+          deviceModel: 'iPhone16,2',
+          osName: 'iPhone',
+          osVersion: '18.3.2.22D82',
+        },
+      },
+      3800
+    ).catch(() => []),
+    queryYtmSearchClient(
+      query,
+      {
+        clientName: 'IOS_MUSIC',
+        clientVersion: '7.29.1',
+        ua: 'com.google.ios.youtubemusic/7.29.1 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+        extraClient: {
+          deviceMake: 'Apple',
+          deviceModel: 'iPhone16,2',
+          osName: 'iPhone',
+          osVersion: '18.3.2.22D82',
+        },
+      },
+      3800
+    ).catch(() => []),
+    queryYtmSearchClient(
+      query,
+      {
+        clientName: 'ANDROID_MUSIC',
+        clientVersion: '7.27.52',
+        ua: 'com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14) gzip',
+        params: YTM_SONGS_SEARCH_PARAMS,
+        extraClient: {
+          androidSdkVersion: 34,
+          osName: 'Android',
+          osVersion: '14',
+        },
+      },
+      3800
+    ).catch(() => []),
+  ]);
+
+  const mobileMerged = dedupeTracksByVideoId([iosSongs, androidSongs, iosAll]);
+  if (mobileMerged.length > 0) {
+    return {
+      items: mobileMerged,
+      source: iosSongs.length > 0 || iosAll.length > 0 ? 'ytm-ios-music' : 'ytm-android-music',
+    };
+  }
+
+  return { items: [], source: 'none' };
+}
+
+async function queryYoutubeWebSearch(query, timeoutMs = 3400) {
   const res = await fetchWithTimeout(
     'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
     {
@@ -416,7 +605,24 @@ async function queryYoutubeWebSearch(query, timeoutMs = 4500) {
   return parseYoutubeWebSearchItems(json, { genre: 'Pencarian YT Music', sourceLabel: 'YouTube Live' });
 }
 
-export function mergeYtAndYtmSearchItems(ytmItems = [], webItems = [], limit = 26) {
+async function queryYoutubeHtmlSearch(query, timeoutMs = 4200) {
+  const res = await fetchWithTimeout(
+    `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=id&gl=ID`,
+    {
+      method: 'GET',
+      headers: {
+        'User-Agent': USER_AGENT_WEB,
+        'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+      },
+    },
+    timeoutMs
+  );
+  if (!res.ok) return [];
+  const html = await res.text();
+  return parseYoutubeHtmlSearchItems(html, { genre: 'Pencarian YT Music', sourceLabel: 'YouTube Live' });
+}
+
+export function mergeYtAndYtmSearchItems(ytmItems = [], webItems = [], limit = 40) {
   const webById = new Map();
   for (const w of webItems) {
     if (w?.videoId && !webById.has(w.videoId)) webById.set(w.videoId, w);
@@ -425,27 +631,26 @@ export function mergeYtAndYtmSearchItems(ytmItems = [], webItems = [], limit = 2
   const merged = [];
   const seen = new Set();
 
-  // Prioritize YouTube Web results first when they have exact duration + typo correction,
-  // interleaved cleanly with YouTube Music song hits enriched with duration from Web.
-  const maxLen = Math.max(webItems.length, ytmItems.length);
-  for (let i = 0; i < maxLen && merged.length < limit; i += 1) {
+  // Keep 100% of authentic YouTube Music results first in exact original order,
+  // enriching only missing duration/artist from matching videoId on YouTube Web.
+  for (let i = 0; i < ytmItems.length && merged.length < limit; i += 1) {
     const ytm = ytmItems[i];
-    if (ytm?.videoId && !seen.has(ytm.videoId)) {
-      const webMatch = webById.get(ytm.videoId);
-      const enriched = {
-        ...ytm,
-        duration: ytm.duration || webMatch?.duration || 0,
-        artist: ytm.artist && ytm.artist !== 'Artis YT Music' ? ytm.artist : webMatch?.artist || ytm.artist,
-      };
-      seen.add(ytm.videoId);
-      merged.push(enriched);
-    }
-    if (merged.length >= limit) break;
+    if (!ytm?.videoId || seen.has(ytm.videoId)) continue;
+    const webMatch = webById.get(ytm.videoId);
+    const enriched = {
+      ...ytm,
+      duration: ytm.duration || webMatch?.duration || 0,
+      artist: ytm.artist && ytm.artist !== 'Artis YT Music' ? ytm.artist : webMatch?.artist || ytm.artist,
+    };
+    seen.add(ytm.videoId);
+    merged.push(enriched);
+  }
+
+  for (let i = 0; i < webItems.length && merged.length < limit; i += 1) {
     const web = webItems[i];
-    if (web?.videoId && !seen.has(web.videoId)) {
-      seen.add(web.videoId);
-      merged.push(web);
-    }
+    if (!web?.videoId || seen.has(web.videoId)) continue;
+    seen.add(web.videoId);
+    merged.push(web);
   }
 
   return merged.slice(0, limit);
@@ -576,23 +781,55 @@ async function handleSearchAction(url) {
   if (!q) {
     return jsonResponse({ ok: false, error: 'Parameter q wajib diisi.', tracks: [] }, 400);
   }
-  const limit = Math.max(5, Math.min(35, Number(url.searchParams.get('limit')) || 24));
+  const limit = Math.max(5, Math.min(50, Number(url.searchParams.get('limit')) || 40));
 
-  const [ytmItems, webItems] = await Promise.all([
-    queryYtmSearch(q, 4500).catch(() => []),
-    queryYoutubeWebSearch(q, 4500).catch(() => []),
+  const [ytmResult, webItemsInitial] = await Promise.all([
+    queryYtmSearch(q, 3400).catch(() => ({ items: [], source: 'none' })),
+    queryYoutubeWebSearch(q, 3400).catch(() => []),
   ]);
 
-  const tracks = mergeYtAndYtmSearchItems(ytmItems, webItems, limit);
+  let tracks = [];
+  let searchSource = ytmResult.source;
+
+  if (ytmResult.items.length > 0) {
+    // 100% pure YouTube Music database results in exact original order
+    // (only fill missing duration/artist from matching videoId, never mix unrelated Web items).
+    const webById = new Map();
+    for (const w of webItemsInitial) {
+      if (w?.videoId && !webById.has(w.videoId)) webById.set(w.videoId, w);
+    }
+    tracks = ytmResult.items.slice(0, limit).map((ytm) => {
+      const webMatch = webById.get(ytm.videoId);
+      return {
+        ...ytm,
+        duration: ytm.duration || webMatch?.duration || 0,
+        artist: ytm.artist && ytm.artist !== 'Artis YT Music' ? ytm.artist : webMatch?.artist || ytm.artist,
+      };
+    });
+  } else if (webItemsInitial.length > 0) {
+    tracks = webItemsInitial.slice(0, limit);
+    searchSource = 'yt-web';
+  } else {
+    // Final failover when InnerTube POST search endpoints are unavailable from this PoP
+    const htmlItems = await queryYoutubeHtmlSearch(q, 4200).catch(() => []);
+    if (htmlItems.length > 0) {
+      tracks = htmlItems.slice(0, limit);
+      searchSource = 'yt-html';
+    } else {
+      searchSource = 'none';
+    }
+  }
+
   return jsonResponse(
     {
       ok: true,
       query: q,
+      searchSource,
       updatedAt: Date.now(),
       tracks,
     },
     200,
-    'public, max-age=300'
+    tracks.length > 0 ? 'public, max-age=300' : 'no-store'
   );
 }
 
