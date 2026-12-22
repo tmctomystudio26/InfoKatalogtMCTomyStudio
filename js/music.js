@@ -81,7 +81,7 @@ import {
   shouldSuppressTransientLifecycleBurst,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=133';
+} from './music-logic.js?v=134';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -1224,39 +1224,91 @@ async function fetchEdgeDailyTrending(dateKey = getLocalDateKey(), { forceRefres
   }
 }
 
+function isEligibleEdgeCandidate(track, cand, { skipYtEdge = false } = {}) {
+  const streamUrl = String(cand?.streamUrl || '').trim();
+  if (!streamUrl || failedStreamUrls.has(streamUrl) || isBlockedAudioWrapperUrl(streamUrl)) return false;
+  const src = String(cand?.source || '');
+  const isDirectYt = src.startsWith('youtube') || isYoutubeEdgeProxyStreamUrl(streamUrl);
+  if (isDirectYt && skipYtEdge) return false;
+  // Never accept an unverified third-party audio match when the user picked a specific real artist.
+  if (!isDirectYt && track?.artist && cand?.verifiedMatch === false) return false;
+  return true;
+}
+
+function consumeNextFallbackStream(track) {
+  if (!track || !Array.isArray(track._fallbackStreams) || track._fallbackStreams.length === 0) return '';
+  const skipYtEdge = Boolean(
+    failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId))
+  );
+  while (track._fallbackStreams.length > 0) {
+    const next = track._fallbackStreams.shift();
+    if (!isEligibleEdgeCandidate(track, next, { skipYtEdge })) continue;
+    const streamUrl = String(next.streamUrl || '').trim();
+    if (
+      Number(next?.duration) >= MIN_FULL_TRACK_SECONDS &&
+      (!track.duration || track.duration < MIN_FULL_TRACK_SECONDS)
+    ) {
+      track.duration = Math.round(Number(next.duration));
+    }
+    track.streamUrl = streamUrl;
+    track.streamSource = String(next?.source || '');
+    track.matchedTitle = String(next?.matchedTitle || '');
+    track.matchedArtist = String(next?.matchedArtist || '');
+    track.verifiedMatch = Boolean(next?.verifiedMatch);
+    return streamUrl;
+  }
+  return '';
+}
+
 async function resolveEdgeAudioStream(track, timeoutMs = 7500) {
   if (!track) return '';
+  const skipYtEdge = Boolean(
+    failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId))
+  );
   const params = new URLSearchParams({ action: 'stream' });
   if (track.videoId) params.set('videoId', track.videoId);
   if (track.title) params.set('title', String(track.title).slice(0, 140));
   if (track.artist) params.set('artist', String(track.artist).slice(0, 90));
   if (Number(track.duration) > 0) params.set('duration', String(Math.round(Number(track.duration))));
+  if (skipYtEdge) params.set('skipYtEdge', '1');
   const url = `${YT_MUSIC_API_BASE}?${params.toString()}`;
   try {
     const json = await fetchJsonTimeout(url, timeoutMs);
-    const streamUrl = String(json?.streamUrl || '').trim();
-    if (streamUrl && !failedStreamUrls.has(streamUrl) && !isBlockedAudioWrapperUrl(streamUrl)) {
-      const src = String(json?.source || '');
-      const isDirectYt = src.startsWith('youtube') || isYoutubeEdgeProxyStreamUrl(streamUrl);
+    const allCandidates = [];
+    if (json?.streamUrl) {
+      allCandidates.push({
+        streamUrl: json.streamUrl,
+        streamType: json.streamType || 'direct',
+        source: json.source || '',
+        duration: json.duration || 0,
+        matchedTitle: json.matchedTitle || '',
+        matchedArtist: json.matchedArtist || '',
+        verifiedMatch: json.verifiedMatch,
+      });
+    }
+    if (Array.isArray(json?.fallbacks)) {
+      for (const fb of json.fallbacks) {
+        if (fb?.streamUrl) allCandidates.push(fb);
+      }
+    }
+    const eligible = allCandidates.filter((cand) => isEligibleEdgeCandidate(track, cand, { skipYtEdge }));
+    if (eligible.length > 0) {
+      const chosen = eligible[0];
+      const streamUrl = String(chosen.streamUrl || '').trim();
+      track._fallbackStreams = eligible.slice(1);
       if (
-        isDirectYt &&
-        (failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)))
+        Number(chosen?.duration) >= MIN_FULL_TRACK_SECONDS &&
+        (!track.duration || track.duration < MIN_FULL_TRACK_SECONDS)
       ) {
-        return '';
+        track.duration = Math.round(Number(chosen.duration));
       }
-      // Never accept an unverified third-party audio match when the user picked a specific artist.
-      if (!isDirectYt && track.artist && json?.verifiedMatch === false) {
-        return '';
-      }
-      if (Number(json?.duration) >= MIN_FULL_TRACK_SECONDS && (!track.duration || track.duration < MIN_FULL_TRACK_SECONDS)) {
-        track.duration = Math.round(Number(json.duration));
-      }
-      track.streamSource = src;
-      track.matchedTitle = String(json?.matchedTitle || '');
-      track.matchedArtist = String(json?.matchedArtist || '');
-      track.verifiedMatch = Boolean(json?.verifiedMatch);
+      track.streamSource = String(chosen?.source || '');
+      track.matchedTitle = String(chosen?.matchedTitle || '');
+      track.matchedArtist = String(chosen?.matchedArtist || '');
+      track.verifiedMatch = Boolean(chosen?.verifiedMatch);
       return streamUrl;
     }
+    track._fallbackStreams = [];
   } catch {
     // Ignore transient edge stream failure
   }
@@ -1267,10 +1319,26 @@ async function resolveBackgroundStreamForTrack(track, { allowAltYt = true, bypas
   if (!track) return '';
   if (!bypassCache) {
     hydrateTrackStreamFromCache(track);
-    if (track.streamUrl && !failedStreamUrls.has(track.streamUrl) && !isBlockedAudioWrapperUrl(track.streamUrl)) {
+    const poisonedCachedEdge =
+      track.streamUrl &&
+      isYoutubeEdgeProxyStreamUrl(track.streamUrl) &&
+      (failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)));
+    if (
+      track.streamUrl &&
+      !poisonedCachedEdge &&
+      !failedStreamUrls.has(track.streamUrl) &&
+      !isBlockedAudioWrapperUrl(track.streamUrl)
+    ) {
       return track.streamUrl;
     }
     track.streamUrl = '';
+  }
+
+  // Try any already-fetched non-failed fallback stream (SoundCloud MP3/HLS or Audius) before hitting network
+  const readyFallback = consumeNextFallbackStream(track);
+  if (readyFallback) {
+    if (track.videoId) persistResolvedStreamUrl(track.videoId, readyFallback);
+    return readyFallback;
   }
 
   const inflightKey = `${track.id || track.videoId || track.title}:${allowAltYt ? 'alt' : 'exact'}`;
@@ -2146,8 +2214,12 @@ export function initMusicPlayer() {
         return 'ready';
       }
       ensureHlsJs().then((HlsCtor) => {
+        if (activeAudioSourceUrl !== cleanUrl) return;
         mountHls(HlsCtor);
-        startMountedHlsPlayback();
+        // Only start directly when hls.js is unavailable (native fallback); hls.js starts cleanly on MANIFEST_PARSED
+        if (!hlsInstance) {
+          startMountedHlsPlayback();
+        }
       });
       return 'hls-loading';
     }
@@ -3616,13 +3688,29 @@ export function initMusicPlayer() {
           ) {
             failedExactVideoIds.add(track.videoId);
           }
-          // Clear broken streamUrl on this track and fall back quietly to YT IFrame (no retry ping-pong!)
+          // Clear broken streamUrl and try a DIFFERENT background-safe fallback (SoundCloud/Audius) FIRST
+          // before ever dropping to yt-iframe (which Android Chrome suspends in background/lock screen!).
           track.streamUrl = '';
+          const retriesSoFar = audioRetryCountByTrackId.get(track.id) || 0;
+          const queuedFallback = consumeNextFallbackStream(track);
+          if (
+            queuedFallback &&
+            shouldAllowSameTrackAudioRetry({
+              streamSource: track.streamSource,
+              streamUrl: queuedFallback,
+              edgeYoutubeFailed:
+                failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)),
+              retryCount: retriesSoFar,
+              maxRetries: 2,
+            })
+          ) {
+            audioRetryCountByTrackId.set(track.id, retriesSoFar + 1);
+            propagateResolvedStreamToPools(track, queuedFallback);
+            executePlaybackNow(track, { startSeconds: fallbackResumeSec, isRetry: true });
+            return;
+          }
           const isTabHidden = typeof document !== 'undefined' && document.hidden;
-          if (track.videoId && !failedYtIframeVideoIds.has(track.videoId) && (isDesktopBrowser || !isTabHidden)) {
-            startYoutubePlaybackForTrack(track, fallbackResumeSec, { quietSwap: true });
-          } else {
-            const retriesSoFar = audioRetryCountByTrackId.get(track.id) || 0;
+          const tryFreshFallbackThenYt = () => {
             resolveBackgroundStreamForTrack(track, {
               allowAltYt: true,
               bypassCache: true,
@@ -3637,14 +3725,19 @@ export function initMusicPlayer() {
                   shouldAllowSameTrackAudioRetry({
                     streamSource: track.streamSource,
                     streamUrl: freshUrl,
-                    edgeYoutubeFailed: failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)),
+                    edgeYoutubeFailed:
+                      failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)),
                     retryCount: retriesSoFar,
-                    maxRetries: 1,
+                    maxRetries: 2,
                   })
                 ) {
                   audioRetryCountByTrackId.set(track.id, retriesSoFar + 1);
                   propagateResolvedStreamToPools(track, freshUrl);
                   executePlaybackNow(track, { startSeconds: getResumeSecondsForTrack(track), isRetry: true });
+                  return;
+                }
+                if (track.videoId && !failedYtIframeVideoIds.has(track.videoId) && (isDesktopBrowser || !isTabHidden)) {
+                  startYoutubePlaybackForTrack(track, getResumeSecondsForTrack(track), { quietSwap: true });
                   return;
                 }
                 consecutiveErrors += 1;
@@ -3660,7 +3753,19 @@ export function initMusicPlayer() {
                   notifySubscribers('error');
                 }
               })
-              .catch(() => {});
+              .catch(() => {
+                if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
+                if (track.videoId && !failedYtIframeVideoIds.has(track.videoId) && (isDesktopBrowser || !isTabHidden)) {
+                  startYoutubePlaybackForTrack(track, getResumeSecondsForTrack(track), { quietSwap: true });
+                }
+              });
+          };
+          if (retriesSoFar < 2 && !explicitPaused) {
+            tryFreshFallbackThenYt();
+          } else if (track.videoId && !failedYtIframeVideoIds.has(track.videoId) && (isDesktopBrowser || !isTabHidden)) {
+            startYoutubePlaybackForTrack(track, fallbackResumeSec, { quietSwap: true });
+          } else {
+            tryFreshFallbackThenYt();
           }
         });
       return;
@@ -5765,14 +5870,17 @@ export function initMusicPlayer() {
     if (failedTrack) {
       failedTrack.streamUrl = '';
     }
-    // Attempt at most 1 retry using a DIFFERENT verified source (never loop rotated youtube-edge URLs!)
+    // Attempt retry using a DIFFERENT verified background-safe source (SoundCloud/Audius) before yt-iframe!
     const retriesSoFar = failedTrack?.id ? (audioRetryCountByTrackId.get(failedTrack.id) || 0) : 99;
-    if (failedTrack && retriesSoFar < 1 && !explicitPaused) {
-      const altResolved = await resolveBackgroundStreamForTrack(failedTrack, {
-        allowAltYt: true,
-        bypassCache: true,
-        priority: true,
-      }).catch(() => '');
+    if (failedTrack && retriesSoFar < 2 && !explicitPaused) {
+      const queuedFallback = consumeNextFallbackStream(failedTrack);
+      const altResolved =
+        queuedFallback ||
+        (await resolveBackgroundStreamForTrack(failedTrack, {
+          allowAltYt: true,
+          bypassCache: true,
+          priority: true,
+        }).catch(() => ''));
       if (
         myEpoch === playbackEpoch &&
         altResolved &&
@@ -5782,12 +5890,14 @@ export function initMusicPlayer() {
         shouldAllowSameTrackAudioRetry({
           streamSource: failedTrack.streamSource,
           streamUrl: altResolved,
-          edgeYoutubeFailed: failedEdgeYoutubeIds.has(failedTrack.id) || (failedTrack.videoId && failedEdgeYoutubeIds.has(failedTrack.videoId)),
+          edgeYoutubeFailed:
+            failedEdgeYoutubeIds.has(failedTrack.id) || (failedTrack.videoId && failedEdgeYoutubeIds.has(failedTrack.videoId)),
           retryCount: retriesSoFar,
-          maxRetries: 1,
+          maxRetries: 2,
         })
       ) {
         audioRetryCountByTrackId.set(failedTrack.id, retriesSoFar + 1);
+        propagateResolvedStreamToPools(failedTrack, altResolved);
         executePlaybackNow(failedTrack, { startSeconds: resumeSec, isRetry: true });
         return;
       }

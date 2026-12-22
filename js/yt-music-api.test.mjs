@@ -2,14 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildEdgeAudioLookupQueries,
+  extractEffectiveArtistForMatch,
   extractPrimarySongTitle,
   isAllowedAudioProxyUrl,
   mergeYtAndYtmSearchItems,
+  normalizeMediaProxyRangeHeader,
   parseFlexibleDurationSeconds,
   parseSyncedLrcLines,
   parseYoutubeWebSearchItems,
   parseYtmInnerTubeItems,
+  rewriteHlsManifest,
   scoreAudioCandidateMatch,
+  selectOrderedStreamCandidates,
 } from '../functions/api/yt-music.js';
 import {
   EQ_BANDS,
@@ -892,4 +896,117 @@ test('shouldSuppressTransientLifecycleBurst debounces Android tab-switcher event
   assert.equal(shouldSuppressTransientLifecycleBurst({ lastEventAtMs: 10000, nowMs: 10250, minGapMs: 600 }), true);
   assert.equal(shouldSuppressTransientLifecycleBurst({ lastEventAtMs: 10000, nowMs: 10800, minGapMs: 600 }), false);
   assert.equal(shouldSuppressTransientLifecycleBurst({ lastEventAtMs: 0, nowMs: 10250, minGapMs: 600 }), false);
+});
+
+test('normalizeMediaProxyRangeHeader bounds googlevideo Range/HEAD requests safely under 1 MiB', () => {
+  const gvUrl = 'https://rr2---sn-ojun5.googlevideo.com/videoplayback?itag=140&clen=3500051';
+
+  const head = normalizeMediaProxyRangeHeader(gvUrl, '', 'HEAD');
+  assert.equal(head.method, 'GET');
+  assert.equal(head.rangeHeader, 'bytes=0-0');
+  assert.equal(head.syntheticHead, true);
+  assert.equal(head.totalLength, 3500051);
+
+  const missingRange = normalizeMediaProxyRangeHeader(gvUrl, '', 'GET');
+  assert.equal(missingRange.method, 'GET');
+  assert.equal(missingRange.rangeHeader, `bytes=0-${900 * 1024 - 1}`);
+
+  const openEnded = normalizeMediaProxyRangeHeader(gvUrl, 'bytes=0-', 'GET');
+  assert.equal(openEnded.rangeHeader, `bytes=0-${900 * 1024 - 1}`);
+
+  const midChunk = normalizeMediaProxyRangeHeader(gvUrl, 'bytes=3000000-9999999', 'GET');
+  assert.equal(midChunk.rangeHeader, 'bytes=3000000-3500050');
+
+  const scUrl = 'https://cf-hls-media.sndcdn.com/media/123/456/audio.mp3';
+  const scPass = normalizeMediaProxyRangeHeader(scUrl, 'bytes=0-', 'GET');
+  assert.equal(scPass.method, 'GET');
+  assert.equal(scPass.rangeHeader, 'bytes=0-');
+  assert.equal(scPass.syntheticHead, false);
+});
+
+test('rewriteHlsManifest proxies fMP4 #EXT-X-MAP init segments, keys, and media chunks on allowlisted CDNs', () => {
+  const manifest = [
+    '#EXTM3U',
+    '#EXT-X-MAP:URI="https://cf-hls-media.sndcdn.com/media/init.mp4?Policy=abc"',
+    '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+    'seg0.m4s?Policy=abc',
+    'https://evil.example.com/steal.m4s',
+  ].join('\n');
+
+  const out = rewriteHlsManifest(manifest, 'https://cf-hls-media.sndcdn.com/playlist/playlist.m3u8');
+  assert.ok(out.includes('#EXT-X-MAP:URI="/api/yt-music?action=sc-media&u=https%3A%2F%2Fcf-hls-media.sndcdn.com%2Fmedia%2Finit.mp4%3FPolicy%3Dabc"'));
+  assert.ok(out.includes('#EXT-X-KEY:METHOD=AES-128,URI="/api/yt-music?action=sc-media&u=https%3A%2F%2Fcf-hls-media.sndcdn.com%2Fplaylist%2Fkey.bin"'));
+  assert.ok(out.includes('/api/yt-music?action=sc-media&u=https%3A%2F%2Fcf-hls-media.sndcdn.com%2Fplaylist%2Fseg0.m4s%3FPolicy%3Dabc'));
+  assert.ok(out.includes('https://evil.example.com/steal.m4s'));
+});
+
+test('extractEffectiveArtistForMatch resolves label uploaders without weakening real-artist checks', () => {
+  const chrisye = extractEffectiveArtistForMatch(
+    'Chrisye - Kisah Kasih Di Sekolah (Official Music Video)',
+    'Musica Studios'
+  );
+  assert.equal(chrisye.artist, 'Chrisye');
+  assert.equal(chrisye.isLabelUploader, true);
+
+  const labelScore = scoreAudioCandidateMatch(
+    {
+      title: 'Chrisye - Kisah Kasih Di Sekolah (Official Music Video)',
+      artist: 'Musica Studios',
+      duration: 291,
+    },
+    {
+      title: 'Chrisye - Kisah Kasih Di Sekolah',
+      artist: 'Chrisye Official',
+      duration: 289,
+    }
+  );
+  assert.ok(labelScore >= 58, `Expected label-uploaded Chrisye track to match, got ${labelScore}`);
+
+  // Real singer verification MUST remain strict (Niken Salindry !== Denny Caknan)
+  const wrongSingerScore = scoreAudioCandidateMatch(
+    {
+      title: 'Negoro Angin',
+      artist: 'Niken Salindry',
+      duration: 290,
+    },
+    {
+      title: 'Negoro Angin',
+      artist: 'Denny Caknan',
+      duration: 290,
+    }
+  );
+  assert.equal(wrongSingerScore, 0);
+
+  // Unwanted acapella / vocals-only stems MUST be rejected when not requested
+  const acapellaScore = scoreAudioCandidateMatch(
+    {
+      title: 'Chrisye - Kisah Kasih Di Sekolah (Official Music Video)',
+      artist: 'Musica Studios',
+      duration: 291,
+    },
+    {
+      title: 'Chrisye - Kisah Kasih Di Sekolah (Acapella_Vocals Only)',
+      artist: 'Setyo Muhammad',
+      duration: 286,
+    }
+  );
+  assert.equal(acapellaScore, 0);
+});
+
+test('selectOrderedStreamCandidates preserves SoundCloud/Audius fallbacks and honors skipYtEdge', () => {
+  const ytEdge = { source: 'youtube-edge', streamUrl: '/api/yt-music?action=sc-media&u=https%3A%2F%2Frr1.googlevideo.com%2Fx', score: 120 };
+  const scHit = { source: 'soundcloud-hls', streamUrl: '/api/yt-music?action=sc-hls&u=https%3A%2F%2Fcf-hls-media.sndcdn.com%2Fp.m3u8', score: 92 };
+  const audiusHit = { source: 'audius', streamUrl: 'https://api.audius.co/v1/tracks/1/stream', score: 80 };
+
+  const withYt = selectOrderedStreamCandidates({ ytEdge, audiusHit, scHit, skipYtEdge: false });
+  assert.deepEqual(
+    withYt.map((x) => x.source),
+    ['youtube-edge', 'soundcloud-hls', 'audius']
+  );
+
+  const withoutYt = selectOrderedStreamCandidates({ ytEdge, audiusHit, scHit, skipYtEdge: true });
+  assert.deepEqual(
+    withoutYt.map((x) => x.source),
+    ['soundcloud-hls', 'audius']
+  );
 });
