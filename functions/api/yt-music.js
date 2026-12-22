@@ -987,9 +987,10 @@ const YT_PLAYER_CLIENTS = [
 async function probeYoutubeStreamFullLength(mediaUrl, rawClen = 0, timeoutMs = 2200) {
   try {
     const clen = Number(rawClen || 0);
-    // Probe strictly past YouTube's PO-Token-less 1 MiB (1,048,575 byte) cutoff on c=IOS URLs
-    let probeRange = 'bytes=1048576-1049599';
-    if (clen > 2048 && clen <= 1050000) {
+    // Probe the actual tail of the file (or >= 2 MiB if clen is unknown) so PO-Token-less c=IOS URLs
+    // (which pass bytes=1048576-1049599 and then return 403 past ~1.1 MiB) are guaranteed rejected.
+    let probeRange = 'bytes=2097152-2098175';
+    if (clen > 2048) {
       const start = Math.max(0, clen - 1024);
       probeRange = `bytes=${start}-${clen - 1}`;
     } else if (clen > 0 && clen <= 2048) {
