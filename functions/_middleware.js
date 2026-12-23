@@ -28,6 +28,50 @@ const UTILITIES_HOSTS = new Set([
 
 const UTILITIES_ORIGIN = 'https://manifestudio.my.id';
 
+const MUSIC_ADMIN_HOST_PREFIXES = [
+  'music-admin.',
+  'admin-music.',
+  'audio-admin.',
+  'musicpanel.',
+];
+
+export function isMusicAdminHostname(hostname = '', env = {}) {
+  const cleanHost = String(hostname || '').trim().toLowerCase().replace(/:\d+$/, '');
+  if (!cleanHost) return false;
+  const customHost = String(env?.MUSIC_ADMIN_HOST || '').trim().toLowerCase().replace(/:\d+$/, '');
+  if (customHost && cleanHost === customHost) return true;
+  return MUSIC_ADMIN_HOST_PREFIXES.some((prefix) => cleanHost.startsWith(prefix));
+}
+
+export async function handleMusicAdminMiddleware(context) {
+  const { request, env, next } = context;
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return next();
+  }
+  const url = new URL(request.url);
+  if (!isMusicAdminHostname(url.hostname, env || {})) {
+    return next();
+  }
+  const lowerPath = url.pathname.toLowerCase();
+  if (lowerPath !== '/' && lowerPath !== '/index.html' && lowerPath !== '/music-admin') {
+    return next();
+  }
+  if (!env?.ASSETS || typeof env.ASSETS.fetch !== 'function') {
+    return next();
+  }
+  const rewriteUrl = new URL('/music-admin.html', url.origin);
+  rewriteUrl.search = url.search;
+  const assetRes = await env.ASSETS.fetch(new Request(rewriteUrl.toString(), request));
+  const headers = new Headers(assetRes.headers);
+  headers.set('X-Robots-Tag', 'noindex, nofollow');
+  headers.set('Cache-Control', 'no-store, must-revalidate');
+  return new Response(assetRes.body, {
+    status: assetRes.status,
+    statusText: assetRes.statusText,
+    headers,
+  });
+}
+
 function sanitizeCatalogForUtilitiesHost(rawCatalog) {
   if (!rawCatalog || typeof rawCatalog !== 'object') return rawCatalog;
   const brand = rawCatalog.brand && typeof rawCatalog.brand === 'object' ? rawCatalog.brand : {};
@@ -157,9 +201,14 @@ export async function onRequest(context) {
     lowerPath === '/llms.txt' ||
     lowerPath === '/sw.js' ||
     lowerPath === '/admin.html' ||
-    lowerPath === '/admin'
+    lowerPath === '/admin' ||
+    lowerPath === '/music-admin.html'
   ) {
     return next();
+  }
+
+  if (isMusicAdminHostname(host, env || {})) {
+    return handleMusicAdminMiddleware(context);
   }
 
   const siteOverride = (url.searchParams.get('site') || '').trim().toLowerCase();

@@ -1818,6 +1818,21 @@ export async function checkYtBridgeAvailability(env = {}, { nowMs = Date.now(), 
     return { available: false, base: '', secret: '', reason: 'not-configured' };
   }
 
+  try {
+    const kv = env?.STORE_ACCESS_KV;
+    if (kv && typeof kv.get === 'function') {
+      const routingRaw = await kv.get('yt_bridge:routing:v1');
+      if (routingRaw) {
+        const parsed = JSON.parse(routingRaw);
+        if (parsed?.mode === 'fallback_only') {
+          return { available: false, base, secret, reason: 'paused-by-admin' };
+        }
+      }
+    }
+  } catch {
+    // Ignore KV lookup error and continue health probe
+  }
+
   const cached = bridgeHealthCache.get(base);
   if (!forceProbe && cached) {
     const ttl = cached.available ? BRIDGE_HEALTH_OK_TTL_MS : BRIDGE_HEALTH_DOWN_TTL_MS;

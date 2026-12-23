@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="id" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Music Bridge Console — Manifestudio</title>
+    <meta name="description" content="Konsol administrasi khusus bridge audio YouTube Music, cookies, log, dan pemantauan VPS realtime." />
+    <meta name="robots" content="noindex, nofollow" />
+    <link rel="icon" type="image/svg+xml" href="./assets/icons/brand-icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./css/music-admin.css?v=139" />
+  </head>
+  <body>
+    <header class="ma-topbar">
+      <div class="ma-topbar-inner">
+        <a href="./music-admin.html" class="ma-brand">Music Bridge Console</a>
+
+        <div class="ma-topnav" id="ma-topnav" hidden>
+          <span class="ma-meta-line tabular" id="ma-top-status-text">Bridge Operations Console · v139</span>
+        </div>
+
+        <div class="ma-top-actions">
+          <button type="button" class="ma-btn ma-btn-sm" id="ma-theme-btn" aria-label="Ubah tema gelap atau terang">
+            Terang
+          </button>
+          <button type="button" class="ma-btn ma-btn-primary ma-btn-sm" id="ma-lock-btn" hidden>
+            Kunci Sesi
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Gate Masuk / Aktivasi Admin -->
+    <main id="ma-gate-view" class="ma-gate-wrap">
+      <section class="ma-gate-panel" aria-labelledby="ma-gate-heading">
+        <h1 id="ma-gate-heading" class="ma-gate-title">Masuk Konsol Musik Admin</h1>
+        <p id="ma-gate-subtitle" class="ma-gate-desc">
+          Masukkan <span class="tabular">YT_BRIDGE_SECRET</span>, <span class="tabular">ADMIN_MASTER_SECRET</span>, atau token GitHub repo untuk mengelola bridge VPS dan cookies.
+        </p>
+
+        <form id="ma-auth-form">
+          <div class="ma-field">
+            <label for="ma-auth-secret" id="ma-auth-label">Kunci Akses Admin</label>
+            <div class="ma-input-group">
+              <input
+                type="password"
+                id="ma-auth-secret"
+                class="ma-input"
+                placeholder="Masukkan kunci akses"
+                autocomplete="current-password"
+                required
+              />
+              <button type="button" class="ma-btn ma-btn-sm" id="ma-toggle-secret-btn">Lihat</button>
+            </div>
+          </div>
+
+          <button type="submit" class="ma-btn ma-btn-primary" id="ma-auth-submit" style="width: 100%">
+            Buka Konsol
+          </button>
+          <p id="ma-auth-error" class="ma-error-msg" hidden></p>
+        </form>
+      </section>
+    </main>
+
+    <!-- Workspace Utama Admin -->
+    <div id="ma-workspace" class="ma-layout" hidden>
+      <aside class="ma-sidebar" aria-label="Menu konsol bridge">
+        <div class="ma-sidebar-group" role="tablist">
+          <button type="button" role="tab" class="ma-nav-btn is-active" data-tab="overview">Monitoring &amp; Grafik</button>
+          <button type="button" role="tab" class="ma-nav-btn" data-tab="logs">Log Terbatas</button>
+          <button type="button" role="tab" class="ma-nav-btn" data-tab="cookies">Cookies &amp; Akun</button>
+          <button type="button" role="tab" class="ma-nav-btn" data-tab="ops">Kontrol VPS &amp; Migrasi</button>
+        </div>
+
+        <div class="ma-sidebar-meta">
+          <div>Domain: <strong id="ma-meta-host" class="tabular">-</strong></div>
+          <div>Aktor: <span id="ma-meta-actor" class="tabular">-</span></div>
+          <div>Update: <span id="ma-meta-updated" class="tabular">-</span></div>
+        </div>
+      </aside>
+
+      <main class="ma-main">
+        <div class="ma-page-head">
+          <div>
+            <h1 class="ma-page-title">Status &amp; Kontrol Audio Bridge</h1>
+            <div class="ma-meta-line">
+              <span id="ma-health-label" class="ma-status-warn">Memuat status</span>
+              <span aria-hidden="true">·</span>
+              <span id="ma-health-detail">Mengambil telemetri realtime dari edge dan VPS.</span>
+            </div>
+          </div>
+
+          <div class="ma-toolbar">
+            <label for="ma-poll-select" class="sr-only">Interval pembaruan otomatis</label>
+            <select id="ma-poll-select" class="ma-select" style="width: auto; min-height: 36px; padding: 6px 10px">
+              <option value="3000" selected>Auto 3 dtk</option>
+              <option value="5000">Auto 5 dtk</option>
+              <option value="10000">Auto 10 dtk</option>
+              <option value="0">Jeda</option>
+            </select>
+            <button type="button" class="ma-btn ma-btn-sm" id="ma-ping-btn">Ping VPS</button>
+            <button type="button" class="ma-btn ma-btn-primary ma-btn-sm" id="ma-refresh-btn">Muat Ulang</button>
+          </div>
+        </div>
+
+        <!-- TAB 1: MONITORING & GRAFIK -->
+        <section id="tab-overview" class="ma-tab-panel">
+          <div class="ma-kpi-grid">
+            <div class="ma-surface">
+              <div class="ma-kpi-label">Ping Edge ke VPS</div>
+              <div class="ma-kpi-val tabular" id="kpi-ping">-</div>
+              <div class="ma-kpi-sub" id="kpi-ping-sub">Rata-rata ekstrak yt-dlp: -</div>
+            </div>
+
+            <div class="ma-surface">
+              <div class="ma-kpi-label">Memori VPS Terpakai &amp; Sisa</div>
+              <div class="ma-kpi-val tabular" id="kpi-ram">-</div>
+              <div class="ma-kpi-sub" id="kpi-ram-sub">Sisa RAM: - · CPU: -</div>
+              <div class="ma-progress-track"><div class="ma-progress-fill" id="kpi-ram-bar" style="width: 0%"></div></div>
+            </div>
+
+            <div class="ma-surface">
+              <div class="ma-kpi-label">Uptime VPS &amp; Tunnel</div>
+              <div class="ma-kpi-val tabular" id="kpi-uptime">-</div>
+              <div class="ma-kpi-sub" id="kpi-uptime-sub">Bridge: - · cloudflared: -</div>
+            </div>
+
+            <div class="ma-surface">
+              <div class="ma-kpi-label">Live Usage &amp; Cache</div>
+              <div class="ma-kpi-val tabular" id="kpi-usage">-</div>
+              <div class="ma-kpi-sub" id="kpi-usage-sub">Stream aktif: 0 · Cache hit: 0</div>
+            </div>
+          </div>
+
+          <!-- Live Running Chart -->
+          <div class="ma-surface ma-chart-wrap">
+            <div class="ma-section-head">
+              <div>
+                <h2 class="ma-section-title">Grafik Berjalan Realtime (Live Usage &amp; Resource)</h2>
+              </div>
+              <div class="ma-seg" id="ma-chart-series-tabs" role="group" aria-label="Pilih metrik grafik">
+                <button type="button" class="ma-seg-btn is-active" data-series="ramPct">RAM (%)</button>
+                <button type="button" class="ma-seg-btn" data-series="cpuPct">CPU (%)</button>
+                <button type="button" class="ma-seg-btn" data-series="kbpsOut">Traffic (KB/s)</button>
+                <button type="button" class="ma-seg-btn" data-series="extractMs">Ekstraksi (ms)</button>
+              </div>
+            </div>
+
+            <svg id="ma-live-chart" class="ma-chart-svg" viewBox="0 0 680 190" preserveAspectRatio="none" aria-label="Grafik performa realtime VPS">
+              <defs>
+                <linearGradient id="maChartGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#2563eb" stop-opacity="0.32" />
+                  <stop offset="100%" stop-color="#2563eb" stop-opacity="0.02" />
+                </linearGradient>
+              </defs>
+              <line x1="14" y1="44" x2="666" y2="44" class="ma-chart-grid-line" />
+              <line x1="14" y1="95" x2="666" y2="95" class="ma-chart-grid-line" />
+              <line x1="14" y1="146" x2="666" y2="146" class="ma-chart-grid-line" />
+              <path id="ma-chart-area" fill="url(#maChartGrad)" d="" />
+              <path id="ma-chart-line" fill="none" stroke="#3b82f6" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="" />
+              <circle id="ma-chart-dot" cx="14" cy="176" r="4" fill="#3b82f6" />
+            </svg>
+
+            <div class="ma-chart-stats">
+              <div>Saat ini: <strong class="tabular" id="chart-stat-now">-</strong></div>
+              <div>Rata-rata: <strong class="tabular" id="chart-stat-avg">-</strong></div>
+              <div>Puncak: <strong class="tabular" id="chart-stat-peak">-</strong></div>
+              <div>Sampel tersimpan: <strong class="tabular" id="chart-stat-count">0 / 60</strong></div>
+            </div>
+          </div>
+
+          <div class="ma-two-col">
+            <div class="ma-surface">
+              <div class="ma-section-head">
+                <h2 class="ma-section-title">Spesifikasi &amp; Performa VPS</h2>
+              </div>
+              <dl class="ma-kv-list">
+                <div class="ma-kv-item"><dt>Hostname &amp; OS</dt><dd id="sys-host" class="tabular">-</dd></div>
+                <div class="ma-kv-item"><dt>CPU &amp; Load Average</dt><dd id="sys-cpu" class="tabular">-</dd></div>
+                <div class="ma-kv-item"><dt>Disk Tersedia / Total</dt><dd id="sys-disk" class="tabular">-</dd></div>
+                <div class="ma-kv-item"><dt>Node.js &amp; Binary yt-dlp</dt><dd id="sys-bins" class="tabular">-</dd></div>
+                <div class="ma-kv-item"><dt>Total Request / Stream</dt><dd id="sys-reqs" class="tabular">-</dd></div>
+                <div class="ma-kv-item"><dt>Retry Upstream 403 / Gagal</dt><dd id="sys-retries" class="tabular">-</dd></div>
+              </dl>
+            </div>
+
+            <div class="ma-surface">
+              <div class="ma-section-head">
+                <h2 class="ma-section-title">Cache Audio Aktif di Memori</h2>
+                <button type="button" class="ma-btn ma-btn-sm" id="ma-clear-cache-btn-1">Hapus Cache</button>
+              </div>
+              <div class="ma-table-scroll">
+                <table class="ma-table">
+                  <thead>
+                    <tr>
+                      <th>Video ID</th>
+                      <th>Disimpan</th>
+                      <th class="num">Sisa TTL</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ma-cache-tbody">
+                    <tr><td colspan="3">Belum ada URL ter-cache.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: LOG TERBATAS -->
+        <section id="tab-logs" class="ma-tab-panel" hidden>
+          <div class="ma-surface" style="margin-bottom: 16px">
+            <div class="ma-section-head">
+              <div>
+                <h2 class="ma-section-title">Log Aktivitas Ring-Buffer (Otomatis Terbatas)</h2>
+                <div class="ma-meta-line" id="ma-logs-policy">
+                  Maksimal 150 entri · Pembersihan otomatis log &gt; 6 jam &amp; file log &gt; 256 KB
+                </div>
+              </div>
+              <button type="button" class="ma-btn ma-btn-danger ma-btn-sm" id="ma-clear-logs-btn">
+                Bersihkan Log
+              </button>
+            </div>
+
+            <div class="ma-toolbar" style="margin-bottom: 14px">
+              <input type="search" id="ma-log-search" class="ma-input" placeholder="Cari videoId, pesan, atau kategori..." style="max-width: 300px" />
+              <div class="ma-seg" id="ma-log-level-tabs">
+                <button type="button" class="ma-seg-btn is-active" data-level="all">Semua</button>
+                <button type="button" class="ma-seg-btn" data-level="info">Info</button>
+                <button type="button" class="ma-seg-btn" data-level="warn">Peringatan</button>
+                <button type="button" class="ma-seg-btn" data-level="error">Error</button>
+              </div>
+            </div>
+
+            <div class="ma-table-scroll">
+              <table class="ma-table">
+                <thead>
+                  <tr>
+                    <th>Waktu</th>
+                    <th>Level</th>
+                    <th>Kategori</th>
+                    <th>Video ID</th>
+                    <th class="num">Latensi</th>
+                    <th>Detail</th>
+                  </tr>
+                </thead>
+                <tbody id="ma-logs-tbody">
+                  <tr><td colspan="6">Belum ada entri log.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="ma-two-col">
+            <div class="ma-surface">
+              <div class="ma-section-head"><h2 class="ma-section-title">Tail Log Bridge (/tmp/b.log)</h2></div>
+              <pre class="ma-code-block" id="ma-tail-bridge">(Kosong)</pre>
+            </div>
+            <div class="ma-surface">
+              <div class="ma-section-head"><h2 class="ma-section-title">Tail Log Cloudflare Tunnel (/tmp/cf.log)</h2></div>
+              <pre class="ma-code-block" id="ma-tail-cf">(Kosong)</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: COOKIES & AKUN -->
+        <section id="tab-cookies" class="ma-tab-panel" hidden>
+          <div class="ma-two-col">
+            <div class="ma-surface">
+              <div class="ma-section-head">
+                <h2 class="ma-section-title">Status Akun &amp; Cookies YouTube</h2>
+                <span id="cookies-badge" class="tabular">-</span>
+              </div>
+              <dl class="ma-kv-list" style="margin-bottom: 14px">
+                <div class="ma-kv-item"><dt>Path File Aktif</dt><dd id="cookies-path" class="tabular">-</dd></div>
+                <div class="ma-kv-item"><dt>Ukuran &amp; Update Terakhir</dt><dd id="cookies-meta" class="tabular">-</dd></div>
+                <div class="ma-kv-item"><dt>Total / Entri YouTube</dt><dd id="cookies-counts" class="tabular">-</dd></div>
+                <div class="ma-kv-item"><dt>Sisa Masa Berlaku Terdekat</dt><dd id="cookies-expiry" class="tabular">-</dd></div>
+              </dl>
+              <div class="ma-kv-list">
+                <div class="ma-kv-item"><dt>Kunci Autentikasi Terdeteksi</dt><dd id="cookies-keys-ok" class="tabular">-</dd></div>
+                <div class="ma-kv-item"><dt>Kunci Tidak Ada</dt><dd id="cookies-keys-missing" class="tabular">-</dd></div>
+              </div>
+            </div>
+
+            <div class="ma-surface">
+              <div class="ma-section-head">
+                <h2 class="ma-section-title">Uji Ekstraksi &amp; Probe Audio Langsung</h2>
+              </div>
+              <form id="ma-probe-form" class="ma-field">
+                <label for="ma-probe-input">Link YouTube atau Video ID</label>
+                <div class="ma-input-group">
+                  <input type="text" id="ma-probe-input" class="ma-input tabular" value="rsaOSb73mO0" placeholder="https://youtu.be/... atau 11 karakter Video ID" />
+                  <button type="submit" class="ma-btn ma-btn-primary" id="ma-probe-btn">Tes Ekstraksi</button>
+                  <button type="button" class="ma-btn" id="ma-play-probe-btn">Putar</button>
+                </div>
+              </form>
+              <div id="ma-probe-result" class="ma-notice" hidden></div>
+              <audio id="ma-probe-audio" controls preload="none" style="width: 100%; margin-top: 8px" hidden></audio>
+            </div>
+          </div>
+
+          <div class="ma-surface">
+            <div class="ma-section-head">
+              <div>
+                <h2 class="ma-section-title">Perbarui atau Ganti Cookies (Format Netscape .txt)</h2>
+                <div class="ma-meta-line">Nilai cookies tidak pernah ditampilkan kembali ke browser dan langsung disimpan ke VPS terenkripsi lewat tunnel.</div>
+              </div>
+              <label class="ma-btn ma-btn-sm" for="ma-cookie-file">
+                Pilih File .txt
+                <input type="file" id="ma-cookie-file" accept=".txt,text/plain" hidden />
+              </label>
+            </div>
+
+            <form id="ma-cookies-form">
+              <div class="ma-field">
+                <label for="ma-cookies-textarea">Tempel Isi Cookies Netscape (<span class="tabular"># Netscape HTTP Cookie File</span>)</label>
+                <textarea id="ma-cookies-textarea" rows="7" class="ma-textarea" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com&#9;TRUE&#9;/&#9;TRUE&#9;..."></textarea>
+              </div>
+              <div class="ma-toolbar">
+                <button type="submit" class="ma-btn ma-btn-primary" id="ma-save-cookies-btn">Simpan &amp; Terapkan Cookies</button>
+                <span id="ma-cookie-preview-status" class="ma-meta-line"></span>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- TAB 4: KONTROL VPS, STARTUP & MIGRASI -->
+        <section id="tab-ops" class="ma-tab-panel" hidden>
+          <div class="ma-two-col">
+            <div class="ma-surface">
+              <div class="ma-section-head">
+                <h2 class="ma-section-title">Kendali Failover Website &amp; Restart VPS</h2>
+              </div>
+              <p class="ma-meta-line" style="margin-bottom: 14px">
+                Mode Otomatis memprioritaskan VPS Altare lalu berpindah otomatis ke fallback bila VPS mati. Mode Bypass berguna saat sedang maintenance.
+              </p>
+              <div class="ma-toolbar" style="margin-bottom: 16px">
+                <button type="button" class="ma-btn ma-btn-primary" id="ma-route-auto-btn">Mode Otomatis (Bridge + Failover)</button>
+                <button type="button" class="ma-btn" id="ma-route-bypass-btn">Bypass Sementara ke Fallback</button>
+              </div>
+              <div class="ma-toolbar">
+                <button type="button" class="ma-btn" id="ma-clear-cache-btn-2">Hapus Cache URL</button>
+                <button type="button" class="ma-btn ma-btn-danger" id="ma-restart-bridge-btn">Restart Bridge (Node)</button>
+                <button type="button" class="ma-btn ma-btn-danger" id="ma-restart-vps-btn">Restart VPS Container</button>
+              </div>
+              <div id="ma-ops-feedback" class="ma-notice" style="margin-top: 14px" hidden></div>
+            </div>
+
+            <div class="ma-surface">
+              <div class="ma-section-head">
+                <h2 class="ma-section-title">Auto-Start Permanen di Menu Startup Altare</h2>
+                <button type="button" class="ma-btn ma-btn-sm" id="ma-copy-startup-btn">Salin Perintah</button>
+              </div>
+              <p class="ma-meta-line" style="margin-bottom: 8px">
+                1. Jalankan perintah ini di Console Altare untuk update ke versi konsol v139 + pasang auto-heal watchdog:
+              </p>
+              <pre class="ma-code-block" id="ma-startup-code">U=https://raw.githubusercontent.com/tmctomystudio26
+U=$U/InfoKatalogtMCTomyStudio/main/scripts
+curl -fsSL "$U/altare-yt-bridge.mjs" -o /root/b.mjs
+curl -fsSL "$U/altare-startup.sh" -o /root/run.sh
+chmod +x /root/b.mjs /root/run.sh</pre>
+              <p class="ma-meta-line" style="margin-top: 10px">
+                2. Di panel Altare menu <strong>Startup</strong>, isi Startup Command dengan: <strong class="tabular">bash /root/run.sh</strong> (otomatis menyalakan ulang bridge &amp; tunnel jika kontainer restart).
+              </p>
+            </div>
+          </div>
+
+          <div class="ma-surface">
+            <div class="ma-section-head">
+              <h2 class="ma-section-title">Rencana Darurat Jika VPS Down / Suspend &amp; Migrasi Cepat ke Penyedia Lain</h2>
+              <button type="button" class="ma-btn ma-btn-sm" id="ma-copy-migrate-btn">Salin Perintah Migrasi</button>
+            </div>
+            <dl class="ma-kv-list" style="margin-bottom: 12px">
+              <div class="ma-kv-item">
+                <dt>1. Saat VPS Tiba-Tiba Mati / Suspend</dt>
+                <dd>Website utama tetap berjalan normal tanpa downtime karena circuit-breaker berpindah ke fallback dalam &lt; 1,25 detik.</dd>
+              </div>
+              <div class="ma-kv-item">
+                <dt>2. Backup Minimalis (Cukup Simpan 3 Hal)</dt>
+                <dd>Simpan kode YT_BRIDGE_SECRET (sudah aman di Cloudflare Pages), file c.txt cadangan, dan akun Cloudflare Anda.</dd>
+              </div>
+            </dl>
+            <p class="ma-meta-line" style="margin-bottom: 6px">
+              3. Di VPS baru penyedia apa saja (DigitalOcean, Hetzner, Oracle, RackNerd, Contabo), jalankan 1 perintah ini lalu pakai Token Tunnel yang sama dari Cloudflare (atau klik Rotate Token): tidak perlu ubah DNS atau setup ulang Cloudflare Pages.
+            </p>
+            <pre class="ma-code-block" id="ma-migrate-code">U=https://raw.githubusercontent.com/tmctomystudio26
+curl -fsSL "$U/InfoKatalogtMCTomyStudio/main/scripts/setup-yt-bridge.sh" -o setup.sh
+bash setup.sh</pre>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div id="ma-toast" class="ma-toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="./js/music-admin.js?v=139"></script>
+  </body>
+</html>

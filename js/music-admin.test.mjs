@@ -1,0 +1,475 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it, beforeEach } from 'node:test';
+
+import {
+  buildTelemetrySparklinePaths,
+  deriveHealthSummary,
+  filterAdminLogs,
+  formatBytes,
+  formatDurationUptime,
+  mergeLiveHistorySample,
+  parseVideoIdOrUrl,
+  validateCookiesUploadClient,
+} from './music-admin-logic.js';
+import {
+  createAltareYtBridgeServer,
+  parseAndValidateNetscapeCookies,
+  sanitizeLogMessage,
+  signAdminBridgeRequest,
+  verifyAdminBridgeRequest,
+} from '../scripts/altare-yt-bridge.mjs';
+import {
+  handleMusicAdminRequest,
+  resetMusicAdminMemoryState,
+  signAdminBridgeHeaders,
+} from '../functions/_lib/music-admin-core.js';
+import {
+  handleMusicAdminMiddleware,
+  isMusicAdminHostname,
+} from '../functions/_middleware.js';
+import {
+  checkYtBridgeAvailability,
+  resetBridgeHealthCache,
+} from '../functions/api/yt-music.js';
+
+function makeKvMock() {
+  const map = new Map();
+  return {
+    async get(key) {
+      return map.has(key) ? map.get(key) : null;
+    },
+    async put(key, val) {
+      map.set(key, String(val));
+    },
+    async delete(key) {
+      map.delete(key);
+    },
+  };
+}
+
+function buildSampleCookies({ expOffsetSec = 60 * 86400 } = {}) {
+  const exp = Math.floor(Date.now() / 1000) + expOffsetSec;
+  return [
+    '# Netscape HTTP Cookie File',
+    `.youtube.com\tTRUE\t/\tTRUE\t${exp}\tSAPISID\tdummy_sapisid_value`,
+    `.youtube.com\tTRUE\t/\tTRUE\t${exp}\t__Secure-1PAPISID\tdummy_1papisid`,
+    `.youtube.com\tTRUE\t/\tTRUE\t${exp}\t__Secure-3PAPISID\tdummy_3papisid`,
+    `.youtube.com\tTRUE\t/\tTRUE\t${exp}\tSID\tdummy_sid`,
+    `.google.com\tTRUE\t/\tTRUE\t${exp}\tHSID\tdummy_hsid`,
+  ].join('\n');
+}
+
+describe('music-admin-logic pure helpers', () => {
+  it('formats bytes and uptime cleanly in Indonesian units', () => {
+    assert.equal(formatBytes(0), '0 B');
+    assert.equal(formatBytes(1536), '1.5 KB');
+    assert.equal(formatBytes(512 * 1024 * 1024), '512 MB');
+    assert.equal(formatDurationUptime(45), '45d');
+    assert.equal(formatDurationUptime(3665), '1j 1m');
+    assert.equal(formatDurationUptime(90061), '1h 1j 1m');
+  });
+
+  it('extracts valid 11-char video IDs from various YouTube URL formats', () => {
+    assert.equal(parseVideoIdOrUrl('rsaOSb73mO0'), 'rsaOSb73mO0');
+    assert.equal(parseVideoIdOrUrl('https://youtu.be/rsaOSb73mO0?si=abc'), 'rsaOSb73mO0');
+    assert.equal(parseVideoIdOrUrl('https://music.youtube.com/watch?v=rsaOSb73mO0&list=RD'), 'rsaOSb73mO0');
+    assert.equal(parseVideoIdOrUrl('https://www.youtube.com/shorts/rsaOSb73mO0'), 'rsaOSb73mO0');
+    assert.equal(parseVideoIdOrUrl('https://example.com/bad'), '');
+  });
+
+  it('validates Netscape cookies upload client-side', () => {
+    assert.equal(validateCookiesUploadClient('invalid').valid, false);
+    const validTxt = buildSampleCookies();
+    const res = validateCookiesUploadClient(validTxt);
+    assert.equal(res.valid, true);
+    assert.equal(res.totalCookies, 5);
+    assert.equal(res.ytCount, 5);
+  });
+
+  it('filters bounded logs by level & search query and builds SVG sparkline paths', () => {
+    const logs = [
+      { level: 'info', category: 'extract', videoId: 'rsaOSb73mO0', message: 'Sukses ekstrak' },
+      { level: 'error', category: 'stream', videoId: 'dQw4w9WgXcQ', message: 'Timeout 502' },
+    ];
+    assert.equal(filterAdminLogs(logs, { level: 'error' }).length, 1);
+    assert.equal(filterAdminLogs(logs, { query: 'rsaosb' }).length, 1);
+
+    const merged = mergeLiveHistorySample(
+      [{ tsMs: 1000, ramPct: 30 }],
+      [{ tsMs: 2000, ramPct: 45 }, { tsMs: 1000, ramPct: 32 }],
+      2
+    );
+    assert.equal(merged.length, 2);
+    assert.equal(merged[0].ramPct, 32);
+
+    const geom = buildTelemetrySparklinePaths(
+      [{ ramPct: 20 }, { ramPct: 50 }, { ramPct: 40 }],
+      { key: 'ramPct', width: 680, height: 190, maxOverride: 100 }
+    );
+    assert.match(geom.linePath, /^M[\d.]+,[\d.]+ L/);
+    assert.match(geom.areaPath, /Z$/);
+    assert.equal(geom.peakVal, 50);
+    assert.equal(geom.latestVal, 40);
+  });
+
+  it('derives clear health summary tones', () => {
+    assert.equal(deriveHealthSummary({ bridgeConfigured: false }).tone, 'warn');
+    assert.equal(
+      deriveHealthSummary({ bridgeConfigured: true, routing: { mode: 'fallback_only' } }).tone,
+      'warn'
+    );
+    assert.equal(
+      deriveHealthSummary({ bridgeConfigured: true, bridgeReachable: false }).tone,
+      'danger'
+    );
+    assert.equal(
+      deriveHealthSummary({
+        bridgeConfigured: true,
+        bridgeReachable: true,
+        telemetry: { cookies: { parsed: { status: 'healthy' } } },
+      }).tone,
+      'ok'
+    );
+  });
+});
+
+describe('altare-yt-bridge HMAC admin & bounded telemetry', () => {
+  it('signs and verifies admin bridge requests & blocks replays/tampering', () => {
+    const secret = 'test-bridge-secret-123456';
+    const seen = new Map();
+    const nowMs = Date.now();
+    const sig = signAdminBridgeRequest({
+      method: 'POST',
+      pathname: '/admin/cookies',
+      tsMs: nowMs,
+      nonce: 'nonce_1234567890ab',
+      bodyText: '{"cookiesText":"abc"}',
+      secret,
+    });
+
+    const ok = verifyAdminBridgeRequest({
+      method: 'POST',
+      pathname: '/admin/cookies',
+      tsMs: nowMs,
+      nonce: 'nonce_1234567890ab',
+      sig,
+      bodyText: '{"cookiesText":"abc"}',
+      secret,
+      nowMs,
+      seenNonces: seen,
+    });
+    assert.equal(ok.ok, true);
+
+    const replay = verifyAdminBridgeRequest({
+      method: 'POST',
+      pathname: '/admin/cookies',
+      tsMs: nowMs,
+      nonce: 'nonce_1234567890ab',
+      sig,
+      bodyText: '{"cookiesText":"abc"}',
+      secret,
+      nowMs,
+      seenNonces: seen,
+    });
+    assert.equal(replay.ok, false);
+    assert.equal(replay.reason, 'replay-detected');
+
+    const tampered = verifyAdminBridgeRequest({
+      method: 'POST',
+      pathname: '/admin/cookies',
+      tsMs: nowMs,
+      nonce: 'nonce_another_123456',
+      sig,
+      bodyText: '{"cookiesText":"hacked"}',
+      secret,
+      nowMs,
+      seenNonces: seen,
+    });
+    assert.equal(tampered.ok, false);
+  });
+
+  it('classifies Netscape cookie lifecycle accurately without returning values', () => {
+    const healthy = parseAndValidateNetscapeCookies(buildSampleCookies({ expOffsetSec: 90 * 86400 }));
+    assert.equal(healthy.status, 'healthy');
+    assert.equal(healthy.valid, true);
+    assert.ok(healthy.criticalCookiesPresent.includes('SAPISID'));
+
+    const expiring = parseAndValidateNetscapeCookies(buildSampleCookies({ expOffsetSec: 5 * 86400 }));
+    assert.equal(expiring.status, 'expiring_soon');
+
+    const expired = parseAndValidateNetscapeCookies(buildSampleCookies({ expOffsetSec: -100 }));
+    assert.equal(expired.status, 'expired');
+
+    const msg = sanitizeLogMessage('sig=secret123 BRIDGE_SECRET=abc token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aaa.bbb');
+    assert.ok(!msg.includes('secret123'));
+    assert.ok(!msg.includes('=abc'));
+    assert.ok(!msg.includes('eyJhbGci'));
+  });
+
+  it('serves signed /admin/telemetry, /admin/test-extract, /admin/cookies & caps logs <= 150', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-bridge-admin-test-'));
+    const cookiesFile = path.join(tmpDir, 'c.txt');
+    fs.writeFileSync(cookiesFile, buildSampleCookies(), 'utf8');
+    const secret = 'super-secret-bridge-key-999';
+    let restarted = false;
+
+    const srv = createAltareYtBridgeServer({
+      secret,
+      port: 0,
+      host: '127.0.0.1',
+      cookiesPath: cookiesFile,
+      disableSampleTimer: true,
+      onRestartBridge: () => {
+        restarted = true;
+      },
+      extractAudioUrl: async (videoId) => `https://rr1---sn.googlevideo.com/videoplayback?id=${videoId}&expire=${Math.floor(Date.now() / 1000) + 3600}`,
+      fetchUpstream: async () =>
+        new Response('AUDIOBYTES', {
+          status: 206,
+          headers: { 'content-type': 'audio/mp4', 'accept-ranges': 'bytes' },
+        }),
+    });
+
+    await srv.start();
+    const addr = srv.server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // Unauthorized admin access fails 403
+      const unauth = await fetch(`${baseUrl}/admin/telemetry`);
+      assert.equal(unauth.status, 403);
+
+      // Signed test-extract + clear cache/logs
+      const testBody = JSON.stringify({ videoId: 'rsaOSb73mO0' });
+      const hTest = await signAdminBridgeHeaders({
+        method: 'POST',
+        pathname: '/admin/test-extract',
+        bodyText: testBody,
+        secret,
+      });
+      const testRes = await fetch(`${baseUrl}/admin/test-extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...hTest },
+        body: testBody,
+      });
+      assert.equal(testRes.status, 200);
+      const testJson = await testRes.json();
+      assert.equal(testJson.ok, true);
+      assert.equal(testJson.upstreamStatus, 206);
+
+      // Update cookies via /admin/cookies
+      const cookieBody = JSON.stringify({ cookiesText: buildSampleCookies({ expOffsetSec: 120 * 86400 }) });
+      const hCookies = await signAdminBridgeHeaders({
+        method: 'POST',
+        pathname: '/admin/cookies',
+        bodyText: cookieBody,
+        secret,
+      });
+      const ckRes = await fetch(`${baseUrl}/admin/cookies`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...hCookies },
+        body: cookieBody,
+      });
+      assert.equal(ckRes.status, 200);
+      assert.equal(srv.urlCache.size, 0);
+
+      // Signed telemetry read
+      const hTel = await signAdminBridgeHeaders({ method: 'GET', pathname: '/admin/telemetry', secret });
+      const telRes = await fetch(`${baseUrl}/admin/telemetry`, { headers: hTel });
+      assert.equal(telRes.status, 200);
+      const tel = await telRes.json();
+      assert.equal(tel.ok, true);
+      assert.ok(tel.system.mem.totalBytes > 0);
+      assert.equal(tel.cookies.parsed.status, 'healthy');
+      assert.equal(tel.logsPolicy.maxEntries, 150);
+      assert.ok(tel.logs.length <= 150);
+      assert.ok(tel.history.length >= 1);
+
+      // Restart signal triggers callback
+      const rstBody = JSON.stringify({ mode: 'bridge' });
+      const hRst = await signAdminBridgeHeaders({
+        method: 'POST',
+        pathname: '/admin/restart',
+        bodyText: rstBody,
+        secret,
+      });
+      const rstRes = await fetch(`${baseUrl}/admin/restart`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...hRst },
+        body: rstBody,
+      });
+      assert.equal(rstRes.status, 200);
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(restarted, true);
+    } finally {
+      await srv.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('music-admin-core edge API & subdomain middleware', () => {
+  beforeEach(() => {
+    resetMusicAdminMemoryState();
+    resetBridgeHealthCache();
+  });
+
+  it('matches dedicated music-admin hostnames cleanly without affecting main domains', async () => {
+    assert.equal(isMusicAdminHostname('music-admin.manifestudio.my.id'), true);
+    assert.equal(isMusicAdminHostname('audio-admin.manifestore.my.id'), true);
+    assert.equal(isMusicAdminHostname('custom.panel.id', { MUSIC_ADMIN_HOST: 'custom.panel.id' }), true);
+    assert.equal(isMusicAdminHostname('manifestudio.my.id'), false);
+    assert.equal(isMusicAdminHostname('manifestore.my.id'), false);
+
+    let nextCalled = false;
+    const resMain = await handleMusicAdminMiddleware({
+      request: new Request('https://manifestudio.my.id/'),
+      env: {},
+      next: async () => {
+        nextCalled = true;
+        return new Response('main');
+      },
+    });
+    assert.equal(nextCalled, true);
+    assert.equal(await resMain.text(), 'main');
+
+    const resAdmin = await handleMusicAdminMiddleware({
+      request: new Request('https://music-admin.manifestudio.my.id/'),
+      env: {
+        ASSETS: {
+          async fetch(req) {
+            assert.ok(req.url.endsWith('/music-admin.html'));
+            return new Response('<h1>Admin</h1>', { headers: { 'Content-Type': 'text/html' } });
+          },
+        },
+      },
+      next: async () => new Response('fallback'),
+    });
+    assert.equal(resAdmin.headers.get('X-Robots-Tag'), 'noindex, nofollow');
+    assert.equal(await resAdmin.text(), '<h1>Admin</h1>');
+  });
+
+  it('supports bootstrap claim once when unconfigured & enforces IP rate limit', async () => {
+    const kv = makeKvMock();
+    const env = { STORE_ACCESS_KV: kv };
+
+    const st0 = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=auth-status'),
+      env
+    );
+    const st0Json = await st0.json();
+    assert.equal(st0Json.needsBootstrapClaim, true);
+
+    const claimRes = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=claim', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+          Origin: 'https://music-admin.manifestudio.my.id',
+        },
+        body: JSON.stringify({ password: 'AdminPassword!123' }),
+      }),
+      env
+    );
+    assert.equal(claimRes.status, 200);
+    const claimJson = await claimRes.json();
+    assert.ok(claimJson.token);
+
+    // Second claim must fail with 403
+    const claimAgain = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=claim', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({ password: 'AnotherPassword!123' }),
+      }),
+      env
+    );
+    assert.equal(claimAgain.status, 403);
+
+    // Brute force 5 failures triggers 429
+    for (let i = 0; i < 5; i++) {
+      const failRes = await handleMusicAdminRequest(
+        new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'Manifestudio-Music-Admin',
+            'CF-Connecting-IP': '203.0.113.55',
+          },
+          body: JSON.stringify({ password: 'wrong-password' }),
+        }),
+        env
+      );
+      if (i === 4) assert.equal(failRes.status, 429);
+    }
+  });
+
+  it('proxies telemetry via HMAC and toggles yt-music routing bypass cleanly', async () => {
+    const kv = makeKvMock();
+    const env = {
+      STORE_ACCESS_KV: kv,
+      YT_BRIDGE_URL: 'https://audio.manifestudio.my.id',
+      YT_BRIDGE_SECRET: 'bridge-secret-xyz-123',
+    };
+
+    const loginRes = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({ password: 'bridge-secret-xyz-123' }),
+      }),
+      env
+    );
+    const { token } = await loginRes.json();
+    assert.ok(token);
+
+    let sawHmacHeaders = false;
+    const telRes = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=telemetry', {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      env,
+      {
+        fetchImpl: async (_url, opts) => {
+          sawHmacHeaders = Boolean(opts?.headers?.['X-Admin-Sig'] && opts?.headers?.['X-Admin-Nonce']);
+          return new Response(JSON.stringify({ ok: true, system: { osUptimeSec: 120 }, cookies: { parsed: { status: 'healthy' } } }), {
+            status: 200,
+          });
+        },
+      }
+    );
+    const telJson = await telRes.json();
+    assert.equal(telJson.bridgeReachable, true);
+    assert.equal(sawHmacHeaders, true);
+
+    // Enable bypass fallback_only mode
+    const routeRes = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=routing', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({ mode: 'fallback_only' }),
+      }),
+      env
+    );
+    assert.equal(routeRes.status, 200);
+
+    // Verify yt-music edge function respects paused-by-admin in KV
+    const bridgeStatus = await checkYtBridgeAvailability(env, { forceProbe: true });
+    assert.equal(bridgeStatus.available, false);
+    assert.equal(bridgeStatus.reason, 'paused-by-admin');
+  });
+});

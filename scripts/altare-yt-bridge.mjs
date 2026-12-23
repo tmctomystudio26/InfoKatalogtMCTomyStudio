@@ -1,19 +1,21 @@
 #!/usr/bin/env node
 /**
- * Manifestudio Altare YT Audio Bridge (Zero-Dependency Node 22+ Server)
+ * Manifestudio Altare YT Audio Bridge (v139 — Zero-Dependency Node 22+ Agent)
  *
  * Runs locally on the Altare VPS (bound to 127.0.0.1:8787 behind Cloudflare Tunnel).
- * Uses yt-dlp + spare Netscape cookies to extract & proxy full-length YouTube audio
- * with full HTTP Range (206 Partial Content), HMAC-SHA256 signed URL auth, and CORS.
- *
- * Zero secrets live in this file — configure BRIDGE_SECRET & COOKIES_PATH via env
- * or /root/bridge.env on the VPS.
+ * Capabilities:
+ *  - Full-length YouTube audio extraction (yt-dlp + spare cookies) & HTTP 206 Range streaming
+ *  - HMAC-SHA256 signed /stream URL verification
+ *  - HMAC-SHA256 signed /admin/* telemetry, log viewer, cookies updater, probe & restart endpoints
+ *  - Bounded ring-buffered logs & rolling metrics (auto-cleaning, zero disk/RAM bloat)
  */
 
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -28,8 +30,25 @@ const DEFAULT_ALLOWED_ORIGINS = [
   'https://www.manifestudio.my.id',
   'https://manifestore.my.id',
   'https://www.manifestore.my.id',
+  'https://music-admin.manifestudio.my.id',
   'http://localhost:3000',
   'http://127.0.0.1:3000',
+];
+
+const MAX_LOGS = 150;
+const LOG_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_HISTORY_SAMPLES = 60;
+const SAMPLE_INTERVAL_MS = 3000;
+const ADMIN_SIG_WINDOW_MS = 90_000;
+const MAX_LOG_FILE_BYTES = 256 * 1024;
+const CRITICAL_YT_COOKIE_NAMES = [
+  '__Secure-1PAPISID',
+  '__Secure-3PAPISID',
+  'SAPISID',
+  'SID',
+  'HSID',
+  'SSID',
+  'LOGIN_INFO',
 ];
 
 export function parseBridgeEnvText(rawText = '') {
@@ -78,6 +97,25 @@ export function isValidYouTubeVideoId(videoId = '') {
   return VIDEO_ID_RE.test(String(videoId || '').trim());
 }
 
+export function extractYouTubeVideoIdInput(raw = '') {
+  const clean = String(raw || '').trim();
+  if (isValidYouTubeVideoId(clean)) return clean;
+  try {
+    const u = new URL(clean);
+    if (u.hostname.includes('youtu.be')) {
+      const id = u.pathname.replace(/^\/+/, '').split('/')[0];
+      if (isValidYouTubeVideoId(id)) return id;
+    }
+    const v = u.searchParams.get('v') || '';
+    if (isValidYouTubeVideoId(v)) return v;
+    const m = u.pathname.match(/\/(?:shorts|embed|live)\/([a-zA-Z0-9_-]{11})/);
+    if (m && isValidYouTubeVideoId(m[1])) return m[1];
+  } catch {
+    // Fall through
+  }
+  return '';
+}
+
 export function signBridgeToken({ videoId, expSec, secret }) {
   const cleanId = String(videoId || '').trim();
   const cleanExp = Math.floor(Number(expSec) || 0);
@@ -117,6 +155,67 @@ export function verifyBridgeToken({ videoId, exp, sig, secret, nowMs = Date.now(
   return { ok: true, expSec: expNum };
 }
 
+export function signAdminBridgeRequest({ method = 'GET', pathname = '/', tsMs, nonce, bodyText = '', secret }) {
+  const cleanSecret = String(secret || '').trim();
+  if (!cleanSecret) return '';
+  const bodyHash = crypto
+    .createHash('sha256')
+    .update(String(bodyText || ''))
+    .digest('hex');
+  const payload = `${String(method).toUpperCase()}\n${pathname}\n${tsMs}\n${nonce}\n${bodyHash}`;
+  return crypto.createHmac('sha256', cleanSecret).update(payload).digest('base64url');
+}
+
+export function verifyAdminBridgeRequest({
+  method = 'GET',
+  pathname = '/',
+  tsMs,
+  nonce,
+  sig,
+  bodyText = '',
+  secret,
+  nowMs = Date.now(),
+  seenNonces = null,
+} = {}) {
+  const cleanSecret = String(secret || '').trim();
+  if (!cleanSecret) return { ok: false, reason: 'secret-missing' };
+
+  const tsNum = Number(tsMs);
+  if (!Number.isFinite(tsNum) || Math.abs(nowMs - tsNum) > ADMIN_SIG_WINDOW_MS) {
+    return { ok: false, reason: 'ts-expired' };
+  }
+  const cleanNonce = String(nonce || '').trim();
+  if (!/^[a-zA-Z0-9_-]{12,80}$/.test(cleanNonce)) {
+    return { ok: false, reason: 'invalid-nonce' };
+  }
+  if (seenNonces && seenNonces.has(cleanNonce)) {
+    return { ok: false, reason: 'replay-detected' };
+  }
+
+  const cleanSig = String(sig || '').trim();
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(cleanSig)) {
+    return { ok: false, reason: 'invalid-sig' };
+  }
+  const expected = signAdminBridgeRequest({ method, pathname, tsMs: tsNum, nonce: cleanNonce, bodyText, secret: cleanSecret });
+  const bufActual = Buffer.from(cleanSig);
+  const bufExpected = Buffer.from(expected);
+  if (bufActual.length !== bufExpected.length || !crypto.timingSafeEqual(bufActual, bufExpected)) {
+    return { ok: false, reason: 'sig-mismatch' };
+  }
+
+  if (seenNonces) {
+    seenNonces.set(cleanNonce, nowMs);
+    if (seenNonces.size > 400) {
+      for (const [k, createdAt] of seenNonces.entries()) {
+        if (nowMs - createdAt > ADMIN_SIG_WINDOW_MS || seenNonces.size > 400) {
+          seenNonces.delete(k);
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+
 export function resolveCookiesPath(explicitPath = '') {
   const candidates = [
     explicitPath,
@@ -137,6 +236,75 @@ export function resolveCookiesPath(explicitPath = '') {
     }
   }
   return '';
+}
+
+export function parseAndValidateNetscapeCookies(rawText = '', { nowSec = Math.floor(Date.now() / 1000) } = {}) {
+  const text = String(rawText || '').replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  const entries = [];
+  const youtubeDomains = new Set();
+  const presentCriticalNames = new Set();
+  let minExpSec = 0;
+  let maxExpSec = 0;
+  let expiredCriticalCount = 0;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#') && !trimmed.startsWith('#HttpOnly_')) continue;
+    const cleanLine = trimmed.startsWith('#HttpOnly_') ? trimmed.slice('#HttpOnly_'.length) : trimmed;
+    const cols = cleanLine.split('\t');
+    if (cols.length < 7) continue;
+
+    const domain = String(cols[0] || '').trim().toLowerCase();
+    const expSec = Number(cols[4] || 0) || 0;
+    const name = String(cols[5] || '').trim();
+    if (!domain || !name) continue;
+
+    entries.push({ domain, name, expSec });
+    if (domain.includes('youtube.com') || domain.includes('google.com')) {
+      youtubeDomains.add(domain);
+      if (CRITICAL_YT_COOKIE_NAMES.includes(name)) {
+        presentCriticalNames.add(name);
+        if (expSec > 0) {
+          if (!minExpSec || expSec < minExpSec) minExpSec = expSec;
+          if (expSec > maxExpSec) maxExpSec = expSec;
+          if (expSec <= nowSec) expiredCriticalCount += 1;
+        }
+      }
+    }
+  }
+
+  const hasYoutubeDomain = youtubeDomains.size > 0;
+  const criticalCount = presentCriticalNames.size;
+  const valid = entries.length >= 4 && hasYoutubeDomain && criticalCount >= 2;
+  const daysRemaining =
+    minExpSec > 0 ? Math.round(((minExpSec - nowSec) / 86400) * 10) / 10 : null;
+
+  let status = 'missing';
+  if (entries.length > 0 && valid) {
+    if (expiredCriticalCount > 0 || (daysRemaining !== null && daysRemaining <= 0)) {
+      status = 'expired';
+    } else if (daysRemaining !== null && daysRemaining <= 14) {
+      status = 'expiring_soon';
+    } else {
+      status = 'healthy';
+    }
+  } else if (entries.length > 0) {
+    status = 'incomplete';
+  }
+
+  return {
+    valid,
+    status,
+    totalCookies: entries.length,
+    youtubeCookies: entries.filter((e) => e.domain.includes('youtube.com') || e.domain.includes('google.com')).length,
+    criticalCookiesPresent: Array.from(presentCriticalNames),
+    missingCriticalCookies: CRITICAL_YT_COOKIE_NAMES.filter((n) => !presentCriticalNames.has(n)),
+    earliestExpiryIso: minExpSec > 0 ? new Date(minExpSec * 1000).toISOString() : null,
+    latestExpiryIso: maxExpSec > 0 ? new Date(maxExpSec * 1000).toISOString() : null,
+    daysRemaining,
+  };
 }
 
 export function resolveYtDlpBinary(explicitBin = '') {
@@ -229,6 +397,127 @@ export function buildYtDlpExtractArgs(videoId, cookiesPath = '') {
   return args;
 }
 
+export function sanitizeLogMessage(text = '') {
+  return String(text || '')
+    .replace(/(sig|token|BRIDGE_SECRET|cookie|SAPISID|LOGIN_INFO)=[^\s&;]+/gi, '$1=[REDACTED]')
+    .replace(/eyJ[A-Za-z0-9+/=_-]{20,}/g, '[JWT_REDACTED]')
+    .slice(0, 320);
+}
+
+export function readLinuxMemInfo() {
+  try {
+    if (fs.existsSync('/proc/meminfo')) {
+      const raw = fs.readFileSync('/proc/meminfo', 'utf8');
+      const map = {};
+      for (const line of raw.split('\n')) {
+        const m = line.match(/^([A-Za-z0-9_()]+):\s+(\d+)\s*kB/i);
+        if (m) map[m[1]] = Number(m[2]) * 1024;
+      }
+      if (map.MemTotal > 0) {
+        const avail = map.MemAvailable ?? (map.MemFree || 0) + (map.Buffers || 0) + (map.Cached || 0);
+        const total = map.MemTotal;
+        const used = Math.max(0, total - avail);
+        return {
+          totalBytes: total,
+          availableBytes: avail,
+          usedBytes: used,
+          usedPct: Math.round((used / total) * 1000) / 10,
+        };
+      }
+    }
+  } catch {
+    // Fallback to os module
+  }
+  const total = os.totalmem();
+  const avail = os.freemem();
+  const used = Math.max(0, total - avail);
+  return {
+    totalBytes: total,
+    availableBytes: avail,
+    usedBytes: used,
+    usedPct: total > 0 ? Math.round((used / total) * 1000) / 10 : 0,
+  };
+}
+
+export function readDiskInfo(targetPath = '/') {
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const st = fs.statfsSync(targetPath);
+      const totalBytes = Number(st.blocks || 0) * Number(st.bsize || 0);
+      const freeBytes = Number(st.bavail || st.bfree || 0) * Number(st.bsize || 0);
+      const usedBytes = Math.max(0, totalBytes - freeBytes);
+      return {
+        totalBytes,
+        freeBytes,
+        usedBytes,
+        usedPct: totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 1000) / 10 : 0,
+      };
+    }
+  } catch {
+    // Ignore unsupported platform
+  }
+  return { totalBytes: 0, freeBytes: 0, usedBytes: 0, usedPct: 0 };
+}
+
+export function detectCloudflaredRunning() {
+  try {
+    if (fs.existsSync('/proc')) {
+      for (const entry of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry)) continue;
+        try {
+          const comm = fs.readFileSync(`/proc/${entry}/comm`, 'utf8').trim();
+          if (comm === 'cloudflared') {
+            return { running: true, pid: Number(entry) };
+          }
+        } catch {
+          // Process exited or unreadable
+        }
+      }
+      return { running: false, pid: null };
+    }
+  } catch {
+    // Non-Linux environment
+  }
+  return { running: null, pid: null };
+}
+
+function tailBoundedLogFile(filePath, maxLines = 30) {
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const stat = fs.statSync(filePath);
+    if (stat.size > MAX_LOG_FILE_BYTES) {
+      // Auto-clean oversized log file cleanly keeping tail 64 KB
+      const keepBytes = 64 * 1024;
+      const fd = fs.openSync(filePath, 'r');
+      const buf = Buffer.alloc(keepBytes);
+      fs.readSync(fd, buf, 0, keepBytes, Math.max(0, stat.size - keepBytes));
+      fs.closeSync(fd);
+      const clipped = buf.toString('utf8').split('\n').slice(1).join('\n');
+      fs.writeFileSync(filePath, clipped, 'utf8');
+    }
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return raw
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .slice(-maxLines)
+      .map((line) => sanitizeLogMessage(line));
+  } catch {
+    return [];
+  }
+}
+
+async function readJsonBody(req, maxBytes = 512 * 1024) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) throw new Error('Payload too large');
+    chunks.push(chunk);
+  }
+  const rawText = Buffer.concat(chunks).toString('utf8');
+  return { rawText, parsed: rawText ? JSON.parse(rawText) : {} };
+}
+
 export function createAltareYtBridgeServer(customConfig = {}) {
   const env = { ...loadBridgeEnv(), ...(customConfig.env || {}) };
   const secret = String(customConfig.secret ?? env.BRIDGE_SECRET ?? '').trim();
@@ -244,6 +533,103 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
   const urlCache = new Map();
   const inflightExtracts = new Map();
+  const seenAdminNonces = new Map();
+  const logs = [];
+  const historySamples = [];
+  let totalLogAutoCleaned = 0;
+  let lastCpuSnapshot = null;
+  let lastBytesSnapshot = { atMs: Date.now(), bytes: 0 };
+
+  const stats = {
+    startedAtIso: new Date().toISOString(),
+    totalRequests: 0,
+    healthChecks: 0,
+    streamHits: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    ytDlpExtracts: 0,
+    ytDlpFailures: 0,
+    upstream403Retries: 0,
+    bytesServedTotal: 0,
+    activeStreams: 0,
+    lastExtractLatencyMs: 0,
+    avgExtractLatencyMs: 0,
+    lastSuccessAt: null,
+    lastErrorAt: null,
+  };
+
+  function appendLog(level, category, message, meta = {}) {
+    const now = Date.now();
+    // Auto-prune logs older than 6 hours first
+    while (logs.length > 0 && now - logs[0].tsMs > LOG_TTL_MS) {
+      logs.shift();
+      totalLogAutoCleaned += 1;
+    }
+    while (logs.length >= MAX_LOGS) {
+      logs.shift();
+      totalLogAutoCleaned += 1;
+    }
+    logs.push({
+      id: `${now}-${Math.random().toString(36).slice(2, 7)}`,
+      tsMs: now,
+      tsIso: new Date(now).toISOString(),
+      level: String(level || 'info'),
+      category: String(category || 'system'),
+      message: sanitizeLogMessage(message),
+      videoId: meta.videoId && isValidYouTubeVideoId(meta.videoId) ? meta.videoId : undefined,
+      latencyMs: Number.isFinite(meta.latencyMs) ? Math.round(meta.latencyMs) : undefined,
+    });
+  }
+
+  function computeCpuUsagePct() {
+    const cpus = os.cpus();
+    let idle = 0;
+    let total = 0;
+    for (const c of cpus) {
+      idle += c.times.idle;
+      total += c.times.user + c.times.nice + c.times.sys + c.times.irq + c.times.idle;
+    }
+    if (!lastCpuSnapshot) {
+      lastCpuSnapshot = { idle, total };
+      const load1 = os.loadavg()[0] || 0;
+      return cpus.length > 0 ? Math.min(100, Math.round((load1 / cpus.length) * 1000) / 10) : 0;
+    }
+    const diffIdle = idle - lastCpuSnapshot.idle;
+    const diffTotal = total - lastCpuSnapshot.total;
+    lastCpuSnapshot = { idle, total };
+    if (diffTotal <= 0) return 0;
+    return Math.max(0, Math.min(100, Math.round(((diffTotal - diffIdle) / diffTotal) * 1000) / 10));
+  }
+
+  function recordTelemetrySample() {
+    const now = Date.now();
+    const mem = readLinuxMemInfo();
+    const cpuPct = computeCpuUsagePct();
+    const dtSec = Math.max(0.5, (now - lastBytesSnapshot.atMs) / 1000);
+    const deltaBytes = Math.max(0, stats.bytesServedTotal - lastBytesSnapshot.bytes);
+    const kbpsOut = Math.round(((deltaBytes / 1024) / dtSec) * 10) / 10;
+    lastBytesSnapshot = { atMs: now, bytes: stats.bytesServedTotal };
+
+    historySamples.push({
+      tsMs: now,
+      tsIso: new Date(now).toISOString(),
+      cpuPct,
+      ramPct: mem.usedPct,
+      ramUsedMb: Math.round(mem.usedBytes / (1024 * 1024)),
+      kbpsOut,
+      activeStreams: stats.activeStreams,
+      extractMs: stats.lastExtractLatencyMs,
+    });
+    if (historySamples.length > MAX_HISTORY_SAMPLES) {
+      historySamples.shift();
+    }
+  }
+
+  recordTelemetrySample();
+  const sampleTimer = customConfig.disableSampleTimer
+    ? null
+    : setInterval(recordTelemetrySample, SAMPLE_INTERVAL_MS);
+  if (sampleTimer && typeof sampleTimer.unref === 'function') sampleTimer.unref();
 
   const extractFn =
     typeof customConfig.extractAudioUrl === 'function'
@@ -272,18 +658,30 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       const cached = urlCache.get(videoId);
       const now = Date.now();
       if (cached && cached.url && cached.expiresAtMs - now > 180_000) {
+        stats.cacheHits += 1;
         return cached.url;
       }
       urlCache.delete(videoId);
     }
 
+    stats.cacheMisses += 1;
     if (inflightExtracts.has(videoId)) {
       return inflightExtracts.get(videoId);
     }
 
+    const startedMs = Date.now();
     const job = (async () => {
       try {
+        stats.ytDlpExtracts += 1;
         const directUrl = await extractFn(videoId);
+        const latencyMs = Date.now() - startedMs;
+        stats.lastExtractLatencyMs = latencyMs;
+        stats.avgExtractLatencyMs =
+          stats.avgExtractLatencyMs > 0
+            ? Math.round(stats.avgExtractLatencyMs * 0.7 + latencyMs * 0.3)
+            : latencyMs;
+        stats.lastSuccessAt = new Date().toISOString();
+
         const now = Date.now();
         const urlExp = extractGoogleVideoExpiryMs(directUrl);
         const maxCacheMs = 3 * 60 * 60 * 1000;
@@ -293,7 +691,16 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           const oldestKey = urlCache.keys().next().value;
           if (oldestKey) urlCache.delete(oldestKey);
         }
+        appendLog('info', 'extract', `Ekstrak audio berhasil (${latencyMs} ms)`, { videoId, latencyMs });
         return directUrl;
+      } catch (err) {
+        stats.ytDlpFailures += 1;
+        stats.lastErrorAt = new Date().toISOString();
+        appendLog('error', 'extract', `Gagal ekstrak audio: ${err?.message || 'error'}`, {
+          videoId,
+          latencyMs: Date.now() - startedMs,
+        });
+        throw err;
       } finally {
         inflightExtracts.delete(videoId);
       }
@@ -301,6 +708,139 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
     inflightExtracts.set(videoId, job);
     return job;
+  }
+
+  function buildCookiesSnapshot() {
+    const activePath = resolveCookiesPath(configuredCookiesPath);
+    if (!activePath) {
+      return {
+        ready: false,
+        path: '',
+        sizeBytes: 0,
+        updatedAtIso: null,
+        parsed: parseAndValidateNetscapeCookies(''),
+      };
+    }
+    try {
+      const stat = fs.statSync(activePath);
+      const raw = fs.readFileSync(activePath, 'utf8');
+      const parsed = parseAndValidateNetscapeCookies(raw);
+      return {
+        ready: parsed.valid && parsed.status !== 'expired',
+        path: activePath,
+        sizeBytes: stat.size,
+        updatedAtIso: stat.mtime.toISOString(),
+        parsed,
+      };
+    } catch {
+      return {
+        ready: false,
+        path: activePath,
+        sizeBytes: 0,
+        updatedAtIso: null,
+        parsed: parseAndValidateNetscapeCookies(''),
+      };
+    }
+  }
+
+  function writeCookiesAtomically(rawCookiesText) {
+    const parsed = parseAndValidateNetscapeCookies(rawCookiesText);
+    if (!parsed.valid) {
+      return {
+        ok: false,
+        error:
+          'Format cookies bukan Netscape HTTP Cookie yang valid atau tidak memiliki domain YouTube/Google.',
+        parsed,
+      };
+    }
+
+    const existing = resolveCookiesPath(configuredCookiesPath);
+    const writeTargets = Array.from(
+      new Set([configuredCookiesPath, existing, '/tmp/c', '/root/c.txt'].filter(Boolean))
+    );
+    const savedPaths = [];
+    for (const target of writeTargets) {
+      try {
+        const dir = path.dirname(target);
+        if (!fs.existsSync(dir)) continue;
+        if (fs.existsSync(target)) {
+          try {
+            fs.copyFileSync(target, `${target}.bak`);
+          } catch {
+            // Ignore backup write errors
+          }
+        }
+        fs.writeFileSync(target, String(rawCookiesText).replace(/\r\n/g, '\n'), 'utf8');
+        savedPaths.push(target);
+      } catch {
+        // Ignore read-only path
+      }
+    }
+    if (savedPaths.length === 0) {
+      return { ok: false, error: 'Tidak ada path cookies yang bisa ditulisi di VPS.' };
+    }
+    urlCache.clear();
+    appendLog('info', 'cookies', `Cookies diperbarui (${parsed.totalCookies} entri, ${savedPaths[0]})`);
+    return { ok: true, savedPaths, cookies: buildCookiesSnapshot() };
+  }
+
+  function buildTelemetrySnapshot() {
+    const now = Date.now();
+    while (logs.length > 0 && now - logs[0].tsMs > LOG_TTL_MS) {
+      logs.shift();
+      totalLogAutoCleaned += 1;
+    }
+    const mem = readLinuxMemInfo();
+    const disk = readDiskInfo('/');
+    const cookies = buildCookiesSnapshot();
+    const cloudflared = detectCloudflaredRunning();
+    const cacheItems = [];
+    for (const [vid, item] of urlCache.entries()) {
+      cacheItems.push({
+        videoId: vid,
+        savedAtIso: new Date(item.savedAtMs).toISOString(),
+        ttlSec: Math.max(0, Math.round((item.expiresAtMs - now) / 1000)),
+      });
+    }
+
+    return {
+      ok: true,
+      capturedAtIso: new Date().toISOString(),
+      system: {
+        hostname: os.hostname(),
+        platform: `${os.platform()}/${os.arch()}`,
+        nodeVersion: process.version,
+        ytBin,
+        cpuCores: os.cpus().length,
+        loadAvg: os.loadavg().map((n) => Math.round(n * 100) / 100),
+        cpuPct: historySamples[historySamples.length - 1]?.cpuPct ?? 0,
+        mem,
+        disk,
+        osUptimeSec: Math.floor(os.uptime()),
+        processUptimeSec: Math.floor(process.uptime()),
+        processRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+        cloudflared,
+      },
+      bridge: {
+        ...stats,
+        cacheSize: urlCache.size,
+        cacheItems: cacheItems.slice(-25).reverse(),
+        secretConfigured: Boolean(secret),
+      },
+      cookies,
+      history: historySamples.slice(),
+      logsPolicy: {
+        maxEntries: MAX_LOGS,
+        maxAgeHours: Math.round(LOG_TTL_MS / 3600000),
+        autoCleanedCount: totalLogAutoCleaned,
+        currentCount: logs.length,
+      },
+      logs: logs.slice().reverse(),
+      systemLogTail: {
+        bridge: tailBoundedLogFile('/tmp/b.log', 20),
+        cloudflared: tailBoundedLogFile('/tmp/cf.log', 20),
+      },
+    };
   }
 
   function sendJson(res, status, data, corsOrigin) {
@@ -313,16 +853,12 @@ export function createAltareYtBridgeServer(customConfig = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
+    stats.totalRequests += 1;
     const corsOrigin = resolveCorsOrigin(req.headers.origin || '', originAllowlist);
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204, buildBridgeCorsHeaders(corsOrigin));
       res.end();
-      return;
-    }
-
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      sendJson(res, 405, { ok: false, error: 'Method not allowed' }, corsOrigin);
       return;
     }
 
@@ -334,7 +870,160 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       return;
     }
 
+    // Authenticated Admin Endpoints (Edge -> VPS via HMAC-SHA256)
+    if (reqUrl.pathname.startsWith('/admin/')) {
+      if (!secret) {
+        sendJson(res, 503, { ok: false, error: 'Bridge secret not configured' }, corsOrigin);
+        return;
+      }
+
+      let rawBody = '';
+      let parsedBody = {};
+      if (req.method === 'POST') {
+        try {
+          const bodyData = await readJsonBody(req);
+          rawBody = bodyData.rawText;
+          parsedBody = bodyData.parsed;
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: err?.message || 'Invalid JSON body' }, corsOrigin);
+          return;
+        }
+      } else if (req.method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'Method not allowed' }, corsOrigin);
+        return;
+      }
+
+      const authCheck = verifyAdminBridgeRequest({
+        method: req.method,
+        pathname: reqUrl.pathname,
+        tsMs: req.headers['x-admin-ts'],
+        nonce: req.headers['x-admin-nonce'],
+        sig: req.headers['x-admin-sig'],
+        bodyText: rawBody,
+        secret,
+        seenNonces: seenAdminNonces,
+      });
+      if (!authCheck.ok) {
+        appendLog('warn', 'auth', `Admin request ditolak (${authCheck.reason})`);
+        sendJson(res, 403, { ok: false, error: `Forbidden (${authCheck.reason})` }, corsOrigin);
+        return;
+      }
+
+      if (reqUrl.pathname === '/admin/telemetry' && req.method === 'GET') {
+        recordTelemetrySample();
+        sendJson(res, 200, buildTelemetrySnapshot(), corsOrigin);
+        return;
+      }
+
+      if (reqUrl.pathname === '/admin/cookies' && req.method === 'POST') {
+        const result = writeCookiesAtomically(parsedBody?.cookiesText || '');
+        sendJson(res, result.ok ? 200 : 400, result, corsOrigin);
+        return;
+      }
+
+      if (reqUrl.pathname === '/admin/test-extract' && req.method === 'POST') {
+        const targetId = extractYouTubeVideoIdInput(parsedBody?.videoId || 'rsaOSb73mO0') || 'rsaOSb73mO0';
+        const t0 = Date.now();
+        try {
+          const mediaUrl = await getCachedOrExtractAudioUrl(targetId, { forceRefresh: true });
+          const extractMs = Date.now() - t0;
+          let mime = '';
+          try {
+            mime = new URL(mediaUrl).searchParams.get('mime') || '';
+          } catch {
+            // Ignore
+          }
+          const tUp = Date.now();
+          const upRes = await fetchUpstream(mediaUrl, {
+            method: 'GET',
+            headers: { 'User-Agent': DEFAULT_USER_AGENT, Range: 'bytes=0-1023' },
+          });
+          try {
+            upRes.body?.cancel?.();
+          } catch {
+            // Ignore
+          }
+          const upstreamMs = Date.now() - tUp;
+          sendJson(
+            res,
+            200,
+            {
+              ok: upRes.ok || upRes.status === 206,
+              videoId: targetId,
+              extractMs,
+              upstreamMs,
+              upstreamStatus: upRes.status,
+              mime: mime || upRes.headers.get('content-type') || 'audio/mp4',
+            },
+            corsOrigin
+          );
+        } catch (err) {
+          sendJson(
+            res,
+            502,
+            {
+              ok: false,
+              videoId: targetId,
+              extractMs: Date.now() - t0,
+              error: sanitizeLogMessage(err?.message || 'Extraction failed'),
+            },
+            corsOrigin
+          );
+        }
+        return;
+      }
+
+      if (reqUrl.pathname === '/admin/cache/clear' && req.method === 'POST') {
+        const cleared = urlCache.size;
+        urlCache.clear();
+        appendLog('info', 'system', `Cache audio dibersihkan (${cleared} entri)`);
+        sendJson(res, 200, { ok: true, cleared }, corsOrigin);
+        return;
+      }
+
+      if (reqUrl.pathname === '/admin/logs/clear' && req.method === 'POST') {
+        const cleared = logs.length;
+        logs.length = 0;
+        appendLog('info', 'system', `Log manual dibersihkan (${cleared} entri lama dihapus)`);
+        sendJson(res, 200, { ok: true, cleared }, corsOrigin);
+        return;
+      }
+
+      if (reqUrl.pathname === '/admin/restart' && req.method === 'POST') {
+        const mode = String(parsedBody?.mode || 'bridge').trim();
+        appendLog('warn', 'system', `Perintah restart diterima (mode=${mode})`);
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            mode,
+            message:
+              mode === 'bridge'
+                ? 'Bridge Node sedang restart (otomatis hidup kembali dalam 2 detik bila berjalan lewat Startup watchdog).'
+                : 'Restart kontainer perlu lewat Altare Panel / API key karena container sandbox tidak menjalankan systemd.',
+          },
+          corsOrigin
+        );
+        if (mode === 'bridge' && typeof customConfig.onRestartBridge === 'function') {
+          setTimeout(() => customConfig.onRestartBridge(), 120);
+        } else if (mode === 'bridge' && isDirectCli) {
+          setTimeout(() => process.exit(42), 180);
+        }
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: 'Admin endpoint not found' }, corsOrigin);
+      return;
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendJson(res, 405, { ok: false, error: 'Method not allowed' }, corsOrigin);
+      return;
+    }
+
     if (reqUrl.pathname === '/health' || reqUrl.pathname === '/') {
+      stats.healthChecks += 1;
       const activeCookies = resolveCookiesPath(configuredCookiesPath);
       const ready = Boolean(secret) && Boolean(activeCookies);
       sendJson(
@@ -375,10 +1064,12 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       secret,
     });
     if (!auth.ok) {
+      appendLog('warn', 'auth', `Stream ditolak (${auth.reason})`, { videoId });
       sendJson(res, 403, { ok: false, error: `Forbidden (${auth.reason})` }, corsOrigin);
       return;
     }
 
+    stats.streamHits += 1;
     const rangeHeader = String(req.headers.range || '').trim();
     const isHead = req.method === 'HEAD';
 
@@ -405,6 +1096,8 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
       let attempt = await doFetch(mediaUrl);
       if (attempt.upstream.status === 403 || attempt.upstream.status === 410) {
+        stats.upstream403Retries += 1;
+        appendLog('warn', 'stream', `Upstream ${attempt.upstream.status}, me-refresh link`, { videoId });
         try {
           attempt.upstream.body?.cancel?.();
         } catch {
@@ -427,6 +1120,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           // Ignore
         }
         res.off('close', abortUpstream);
+        appendLog('error', 'stream', `Upstream HTTP ${upstream.status}`, { videoId });
         sendJson(
           res,
           upstream.status === 416 ? 416 : 502,
@@ -459,17 +1153,32 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         return;
       }
 
+      stats.activeStreams += 1;
+      let streamClosed = false;
+      const finishActiveStream = () => {
+        if (streamClosed) return;
+        streamClosed = true;
+        stats.activeStreams = Math.max(0, stats.activeStreams - 1);
+      };
+
       const nodeStream = Readable.fromWeb(upstream.body);
+      nodeStream.on('data', (chunk) => {
+        stats.bytesServedTotal += chunk.length || 0;
+      });
       nodeStream.on('error', () => {
+        finishActiveStream();
         res.off('close', abortUpstream);
         if (!res.writableEnded) res.end();
       });
       nodeStream.on('end', () => {
+        finishActiveStream();
         res.off('close', abortUpstream);
       });
+      res.on('close', finishActiveStream);
       nodeStream.pipe(res);
     } catch (err) {
       if (err?.name === 'AbortError' || res.writableEnded) return;
+      appendLog('error', 'stream', `Gagal stream: ${err?.message || 'error'}`, { videoId });
       sendJson(res, 502, { ok: false, error: 'Bridge audio extraction/stream error' }, corsOrigin);
     }
   });
@@ -485,6 +1194,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       });
     },
     stop() {
+      if (sampleTimer) clearInterval(sampleTimer);
       return new Promise((resolve) => {
         server.close(() => resolve());
       });
