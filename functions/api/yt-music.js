@@ -1,5 +1,5 @@
 /**
- * Cloudflare Pages Edge Function: /api/yt-music (v137)
+ * Cloudflare Pages Edge Function: /api/yt-music (v138)
  *
  * Zero-dependency Edge API powering Manifestudio YT Music:
  *  - action=search    : Fast unblocked YouTube Music HTML search (music.youtube.com/search) + YT duration enrichment + InnerTube failover
@@ -1741,8 +1741,153 @@ async function resolveSoundCloudEdgeAudio(target) {
   }
 }
 
-export function selectOrderedStreamCandidates({ ytEdge = null, audiusHit = null, scHit = null, skipYtEdge = false } = {}) {
+const BRIDGE_HEALTH_OK_TTL_MS = 20000;
+const BRIDGE_HEALTH_DOWN_TTL_MS = 25000;
+const bridgeHealthCache = new Map();
+
+function readRuntimeEnv(env, key) {
+  if (env && typeof env[key] === 'string' && env[key].trim()) {
+    return env[key].trim();
+  }
+  if (typeof process !== 'undefined' && process.env && typeof process.env[key] === 'string' && process.env[key].trim()) {
+    return process.env[key].trim();
+  }
+  return '';
+}
+
+export function normalizeBridgeBaseUrl(rawUrl = '') {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    const host = parsed.hostname.toLowerCase();
+    const isLocal = host === '127.0.0.1' || host === 'localhost';
+    if (parsed.protocol !== 'https:' && !(isLocal && parsed.protocol === 'http:')) {
+      return '';
+    }
+    if (parsed.username || parsed.password) return '';
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return '';
+  }
+}
+
+function bytesToBase64Url(bytes) {
+  let binary = '';
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  for (let i = 0; i < arr.length; i += 1) {
+    binary += String.fromCharCode(arr[i]);
+  }
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+}
+
+export async function buildSignedBridgeStreamUrl({
+  bridgeUrl = '',
+  videoId = '',
+  secret = '',
+  nowMs = Date.now(),
+  ttlSeconds = 14400,
+} = {}) {
+  const base = normalizeBridgeBaseUrl(bridgeUrl);
+  const cleanId = String(videoId || '').trim();
+  const cleanSecret = String(secret || '').trim();
+  if (!base || !/^[a-zA-Z0-9_-]{11}$/.test(cleanId) || !cleanSecret) {
+    return '';
+  }
+  const expSec = Math.floor(Number(nowMs) / 1000) + Math.max(60, Math.floor(Number(ttlSeconds) || 14400));
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(cleanSecret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(`${cleanId}.${expSec}`));
+  const sig = bytesToBase64Url(new Uint8Array(sigBuf));
+  return `${base}/stream?v=${encodeURIComponent(cleanId)}&exp=${expSec}&sig=${encodeURIComponent(sig)}`;
+}
+
+export function resetBridgeHealthCache() {
+  bridgeHealthCache.clear();
+}
+
+export async function checkYtBridgeAvailability(env = {}, { nowMs = Date.now(), forceProbe = false } = {}) {
+  const base = normalizeBridgeBaseUrl(readRuntimeEnv(env, 'YT_BRIDGE_URL'));
+  const secret = readRuntimeEnv(env, 'YT_BRIDGE_SECRET');
+  if (!base || !secret) {
+    return { available: false, base: '', secret: '', reason: 'not-configured' };
+  }
+
+  const cached = bridgeHealthCache.get(base);
+  if (!forceProbe && cached) {
+    const ttl = cached.available ? BRIDGE_HEALTH_OK_TTL_MS : BRIDGE_HEALTH_DOWN_TTL_MS;
+    if (nowMs - cached.checkedAt < ttl) {
+      return { available: cached.available, base, secret, reason: cached.reason };
+    }
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      `${base}/health`,
+      { headers: { 'User-Agent': 'Manifestudio-Edge/1.0' } },
+      1250
+    );
+    const data = await res.json().catch(() => null);
+    const healthy = Boolean(
+      res.ok &&
+        data?.ok === true &&
+        data?.secretConfigured === true &&
+        data?.cookiesReady !== false
+    );
+    const entry = {
+      available: healthy,
+      checkedAt: Date.now(),
+      reason: healthy ? 'ok' : `unhealthy-${res.status}`,
+    };
+    bridgeHealthCache.set(base, entry);
+    return { available: healthy, base, secret, reason: entry.reason };
+  } catch {
+    bridgeHealthCache.set(base, {
+      available: false,
+      checkedAt: Date.now(),
+      reason: 'unreachable',
+    });
+    return { available: false, base, secret, reason: 'unreachable' };
+  }
+}
+
+async function resolveYtBridgeAudio(videoId, env = {}, target = {}) {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(String(videoId || '').trim())) return null;
+  const status = await checkYtBridgeAvailability(env);
+  if (!status.available) return null;
+  const signedUrl = await buildSignedBridgeStreamUrl({
+    bridgeUrl: status.base,
+    videoId,
+    secret: status.secret,
+  });
+  if (!signedUrl) return null;
+  return {
+    source: 'youtube-bridge',
+    streamType: 'direct',
+    streamUrl: signedUrl,
+    duration: Number(target.duration || 0) || 0,
+    matchedTitle: String(target.title || '').trim(),
+    matchedArtist: String(target.artist || '').trim(),
+    score: 150,
+    verifiedMatch: true,
+  };
+}
+
+export function selectOrderedStreamCandidates({
+  ytBridge = null,
+  ytEdge = null,
+  audiusHit = null,
+  scHit = null,
+  skipYtBridge = false,
+  skipYtEdge = false,
+} = {}) {
   const ordered = [];
+  if (!skipYtBridge && ytBridge?.streamUrl) ordered.push(ytBridge);
   if (!skipYtEdge && ytEdge?.streamUrl) ordered.push(ytEdge);
   if (audiusHit?.streamUrl && scHit?.streamUrl) {
     // Prefer direct progressive Audius when score is competitive, else higher-scoring SoundCloud match
@@ -1759,12 +1904,13 @@ export function selectOrderedStreamCandidates({ ytEdge = null, audiusHit = null,
   return ordered;
 }
 
-async function handleStreamAction(url) {
+async function handleStreamAction(url, env = {}) {
   const videoId = String(url.searchParams.get('videoId') || '').trim();
   const title = String(url.searchParams.get('title') || '').trim().slice(0, 180);
   const artist = String(url.searchParams.get('artist') || '').trim().slice(0, 120);
   const duration = Number(url.searchParams.get('duration') || 0) || 0;
   const skipYtEdge = url.searchParams.get('skipYtEdge') === '1';
+  const skipYtBridge = url.searchParams.get('skipYtBridge') === '1';
 
   if (!videoId && !title) {
     return jsonResponse({ ok: false, error: 'Parameter videoId atau title wajib diisi.' }, 400);
@@ -1772,14 +1918,22 @@ async function handleStreamAction(url) {
 
   const target = { videoId, title, artist, duration };
 
-  // Race verified (>1 MiB) YouTube Edge extraction, Audius full-length match, and SoundCloud full-length match in parallel!
-  const [ytEdge, audiusHit, scHit] = await Promise.all([
+  // Race Altare YT Audio Bridge (100% YT background tracks), Edge YT, Audius, and SoundCloud in parallel!
+  const [ytBridge, ytEdge, audiusHit, scHit] = await Promise.all([
+    !skipYtBridge && videoId ? resolveYtBridgeAudio(videoId, env, target) : Promise.resolve(null),
     !skipYtEdge && videoId ? resolveDirectYoutubeEdgeAudio(videoId) : Promise.resolve(null),
     title ? resolveAudiusEdgeAudio(target) : Promise.resolve(null),
     title ? resolveSoundCloudEdgeAudio(target) : Promise.resolve(null),
   ]);
 
-  const ordered = selectOrderedStreamCandidates({ ytEdge, audiusHit, scHit, skipYtEdge });
+  const ordered = selectOrderedStreamCandidates({
+    ytBridge,
+    ytEdge,
+    audiusHit,
+    scHit,
+    skipYtBridge,
+    skipYtEdge,
+  });
   const winner = ordered[0] || null;
   if (!winner?.streamUrl) {
     return jsonResponse({ ok: false, streamUrl: '', source: 'none', fallbacks: [] }, 200, 'no-store');
@@ -1796,6 +1950,7 @@ async function handleStreamAction(url) {
     verifiedMatch: Boolean(cand.verifiedMatch),
   }));
 
+  const cacheHeader = winner.source === 'youtube-bridge' ? 'no-store' : 'public, max-age=600';
   return jsonResponse(
     {
       ok: true,
@@ -1810,7 +1965,7 @@ async function handleStreamAction(url) {
       fallbacks,
     },
     200,
-    'public, max-age=600'
+    cacheHeader
   );
 }
 
@@ -2212,7 +2367,7 @@ async function handleScMediaProxy(request, url) {
   }
 }
 
-export async function handleYtMusicRequest(request) {
+export async function handleYtMusicRequest(request, env = {}) {
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders() });
   }
@@ -2225,7 +2380,7 @@ export async function handleYtMusicRequest(request) {
 
   if (action === 'search') return handleSearchAction(url);
   if (action === 'trending') return handleTrendingAction(url);
-  if (action === 'stream') return handleStreamAction(url);
+  if (action === 'stream') return handleStreamAction(url, env);
   if (action === 'lyrics') return handleLyricsAction(url);
   if (action === 'sc-hls') return handleScHlsProxy(url);
   if (action === 'sc-media') return handleScMediaProxy(request, url);
@@ -2234,5 +2389,5 @@ export async function handleYtMusicRequest(request) {
 }
 
 export async function onRequest(context) {
-  return handleYtMusicRequest(context.request);
+  return handleYtMusicRequest(context.request, context.env || {});
 }

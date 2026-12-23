@@ -45,6 +45,7 @@ import {
   isStrictAudioMatch,
   isStrictSongMetadataMatch,
   isTrackInWatchLater,
+  isYoutubeBridgeStreamUrl,
   isYoutubeEdgeProxyStreamUrl,
   mergeRealtimeTrendCategories,
   needsCorsAnonymousAudio,
@@ -81,7 +82,7 @@ import {
   shouldSuppressTransientLifecycleBurst,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=137';
+} from './music-logic.js?v=138';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -110,6 +111,7 @@ const trackStreamInFlight = new Map();
 const failedExactVideoIds = new Set();
 const failedStreamUrls = new Set();
 const failedEdgeYoutubeIds = new Set();
+const failedBridgeYoutubeIds = new Set();
 const failedYtIframeVideoIds = new Set();
 let activeUserResolveCount = 0;
 
@@ -1225,12 +1227,29 @@ async function fetchEdgeDailyTrending(dateKey = getLocalDateKey(), { forceRefres
   }
 }
 
-function isEligibleEdgeCandidate(track, cand, { skipYtEdge = false } = {}) {
+function isTrackBridgePoisoned(track, streamUrl = '') {
+  if (!track || !isYoutubeBridgeStreamUrl(streamUrl)) return false;
+  return Boolean(
+    failedBridgeYoutubeIds.has(track.id) || (track.videoId && failedBridgeYoutubeIds.has(track.videoId))
+  );
+}
+
+function isTrackEdgePoisoned(track, streamUrl = '') {
+  if (!track || !isYoutubeEdgeProxyStreamUrl(streamUrl)) return false;
+  return Boolean(
+    failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId))
+  );
+}
+
+function isEligibleEdgeCandidate(track, cand, { skipYtEdge = false, skipYtBridge = false } = {}) {
   const streamUrl = String(cand?.streamUrl || '').trim();
   if (!streamUrl || failedStreamUrls.has(streamUrl) || isBlockedAudioWrapperUrl(streamUrl)) return false;
-  const src = String(cand?.source || '');
-  const isDirectYt = src.startsWith('youtube') || isYoutubeEdgeProxyStreamUrl(streamUrl);
-  if (isDirectYt && skipYtEdge) return false;
+  const src = String(cand?.source || '').toLowerCase();
+  const isBridge = src === 'youtube-bridge' || isYoutubeBridgeStreamUrl(streamUrl);
+  if (isBridge && skipYtBridge) return false;
+  const isEdgeYt = src === 'youtube-edge' || isYoutubeEdgeProxyStreamUrl(streamUrl);
+  if (isEdgeYt && skipYtEdge) return false;
+  const isDirectYt = isBridge || isEdgeYt || src.startsWith('youtube');
   // Never accept an unverified third-party audio match when the user picked a specific real artist.
   if (!isDirectYt && track?.artist && cand?.verifiedMatch === false) return false;
   return true;
@@ -1241,9 +1260,12 @@ function consumeNextFallbackStream(track) {
   const skipYtEdge = Boolean(
     failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId))
   );
+  const skipYtBridge = Boolean(
+    failedBridgeYoutubeIds.has(track.id) || (track.videoId && failedBridgeYoutubeIds.has(track.videoId))
+  );
   while (track._fallbackStreams.length > 0) {
     const next = track._fallbackStreams.shift();
-    if (!isEligibleEdgeCandidate(track, next, { skipYtEdge })) continue;
+    if (!isEligibleEdgeCandidate(track, next, { skipYtEdge, skipYtBridge })) continue;
     const streamUrl = String(next.streamUrl || '').trim();
     if (
       Number(next?.duration) >= MIN_FULL_TRACK_SECONDS &&
@@ -1266,12 +1288,16 @@ async function resolveEdgeAudioStream(track, timeoutMs = 7500) {
   const skipYtEdge = Boolean(
     failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId))
   );
+  const skipYtBridge = Boolean(
+    failedBridgeYoutubeIds.has(track.id) || (track.videoId && failedBridgeYoutubeIds.has(track.videoId))
+  );
   const params = new URLSearchParams({ action: 'stream' });
   if (track.videoId) params.set('videoId', track.videoId);
   if (track.title) params.set('title', String(track.title).slice(0, 140));
   if (track.artist) params.set('artist', String(track.artist).slice(0, 90));
   if (Number(track.duration) > 0) params.set('duration', String(Math.round(Number(track.duration))));
   if (skipYtEdge) params.set('skipYtEdge', '1');
+  if (skipYtBridge) params.set('skipYtBridge', '1');
   const url = `${YT_MUSIC_API_BASE}?${params.toString()}`;
   try {
     const json = await fetchJsonTimeout(url, timeoutMs);
@@ -1292,7 +1318,9 @@ async function resolveEdgeAudioStream(track, timeoutMs = 7500) {
         if (fb?.streamUrl) allCandidates.push(fb);
       }
     }
-    const eligible = allCandidates.filter((cand) => isEligibleEdgeCandidate(track, cand, { skipYtEdge }));
+    const eligible = allCandidates.filter((cand) =>
+      isEligibleEdgeCandidate(track, cand, { skipYtEdge, skipYtBridge })
+    );
     if (eligible.length > 0) {
       const chosen = eligible[0];
       const streamUrl = String(chosen.streamUrl || '').trim();
@@ -1320,13 +1348,12 @@ async function resolveBackgroundStreamForTrack(track, { allowAltYt = true, bypas
   if (!track) return '';
   if (!bypassCache) {
     hydrateTrackStreamFromCache(track);
-    const poisonedCachedEdge =
+    const poisonedCachedYt =
       track.streamUrl &&
-      isYoutubeEdgeProxyStreamUrl(track.streamUrl) &&
-      (failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)));
+      (isTrackEdgePoisoned(track, track.streamUrl) || isTrackBridgePoisoned(track, track.streamUrl));
     if (
       track.streamUrl &&
-      !poisonedCachedEdge &&
+      !poisonedCachedYt &&
       !failedStreamUrls.has(track.streamUrl) &&
       !isBlockedAudioWrapperUrl(track.streamUrl)
     ) {
@@ -1733,6 +1760,13 @@ export function initMusicPlayer() {
     const now = Date.now();
     if (failedUrl) {
       failedStreamUrls.add(failedUrl);
+    }
+    if (
+      String(failedSource || '').toLowerCase() === 'youtube-bridge' ||
+      isYoutubeBridgeStreamUrl(failedUrl)
+    ) {
+      if (tid) failedBridgeYoutubeIds.add(tid);
+      if (vid) failedBridgeYoutubeIds.add(vid);
     }
     if (
       String(failedSource || '').toLowerCase() === 'youtube-edge' ||
@@ -2810,7 +2844,8 @@ export function initMusicPlayer() {
           !isHidden &&
           currentTrack?.streamUrl &&
           !failedStreamUrls.has(currentTrack.streamUrl) &&
-          !(isYoutubeEdgeProxyStreamUrl(currentTrack.streamUrl) && (failedEdgeYoutubeIds.has(currentTrack.id) || failedEdgeYoutubeIds.has(currentTrack.videoId))) &&
+          !isTrackEdgePoisoned(currentTrack, currentTrack.streamUrl) &&
+          !isTrackBridgePoisoned(currentTrack, currentTrack.streamUrl) &&
           canHandoffCurrentTrack('fg-watchdog-upgrade')
         ) {
           handoffToBackgroundSafeAudio('fg-watchdog-upgrade');
@@ -3013,20 +3048,18 @@ export function initMusicPlayer() {
     backgroundHandoffInFlight = true;
     lastHandoffAttemptAtByTrackId.set(target.id, Date.now());
     try {
-      const targetUrlFailedEdge =
+      const targetUrlPoisoned =
         target.streamUrl &&
-        isYoutubeEdgeProxyStreamUrl(target.streamUrl) &&
-        (failedEdgeYoutubeIds.has(target.id) || (target.videoId && failedEdgeYoutubeIds.has(target.videoId)));
-      if (target.streamUrl && (failedStreamUrls.has(target.streamUrl) || targetUrlFailedEdge)) {
+        (isTrackEdgePoisoned(target, target.streamUrl) || isTrackBridgePoisoned(target, target.streamUrl));
+      if (target.streamUrl && (failedStreamUrls.has(target.streamUrl) || targetUrlPoisoned)) {
         target.streamUrl = '';
       }
       if (!target.streamUrl) {
         await resolveBackgroundStreamForTrack(target, { allowAltYt: true, priority: true });
       }
-      const postUrlFailedEdge =
+      const postUrlPoisoned =
         target.streamUrl &&
-        isYoutubeEdgeProxyStreamUrl(target.streamUrl) &&
-        (failedEdgeYoutubeIds.has(target.id) || (target.videoId && failedEdgeYoutubeIds.has(target.videoId)));
+        (isTrackEdgePoisoned(target, target.streamUrl) || isTrackBridgePoisoned(target, target.streamUrl));
       // Strictly abort handoff if user changed track, paused, or stream is poisoned
       if (
         myEpoch !== playbackEpoch ||
@@ -3034,7 +3067,7 @@ export function initMusicPlayer() {
         currentTrack?.id !== target.id ||
         !target.streamUrl ||
         failedStreamUrls.has(target.streamUrl) ||
-        postUrlFailedEdge
+        postUrlPoisoned
       ) {
         backgroundAttemptDoneForTrackId = target.id;
         const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
@@ -3044,7 +3077,7 @@ export function initMusicPlayer() {
           shouldStopSilentHoldAndPauseNotification({
             activeEngine,
             isSilentHold,
-            resolvedStreamUrl: postUrlFailedEdge ? '' : target.streamUrl,
+            resolvedStreamUrl: postUrlPoisoned ? '' : target.streamUrl,
             isHidden: isHiddenNow,
             explicitPaused,
             timedOutOrFailed: true,
@@ -3396,6 +3429,9 @@ export function initMusicPlayer() {
                     edgeYoutubeFailed:
                       failedEdgeYoutubeIds.has(failedTrack.id) ||
                       (failedTrack.videoId && failedEdgeYoutubeIds.has(failedTrack.videoId)),
+                    bridgeYoutubeFailed:
+                      failedBridgeYoutubeIds.has(failedTrack.id) ||
+                      (failedTrack.videoId && failedBridgeYoutubeIds.has(failedTrack.videoId)),
                     retryCount: retriesSoFar,
                     maxRetries: 1,
                   })
@@ -3618,11 +3654,10 @@ export function initMusicPlayer() {
       trackSelectionSource,
     });
 
-    const trackUrlIsPoisonedEdge =
+    const trackUrlIsPoisonedYt =
       track.streamUrl &&
-      isYoutubeEdgeProxyStreamUrl(track.streamUrl) &&
-      (failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)));
-    if (trackUrlIsPoisonedEdge) {
+      (isTrackEdgePoisoned(track, track.streamUrl) || isTrackBridgePoisoned(track, track.streamUrl));
+    if (trackUrlIsPoisonedYt) {
       track.streamUrl = '';
     }
     // Always prefer native HTML5 <audio> whenever a valid direct streamUrl exists so playback
@@ -3727,6 +3762,8 @@ export function initMusicPlayer() {
               streamUrl: queuedFallback,
               edgeYoutubeFailed:
                 failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)),
+              bridgeYoutubeFailed:
+                failedBridgeYoutubeIds.has(track.id) || (track.videoId && failedBridgeYoutubeIds.has(track.videoId)),
               retryCount: retriesSoFar,
               maxRetries: 2,
             })
@@ -3754,6 +3791,8 @@ export function initMusicPlayer() {
                     streamUrl: freshUrl,
                     edgeYoutubeFailed:
                       failedEdgeYoutubeIds.has(track.id) || (track.videoId && failedEdgeYoutubeIds.has(track.videoId)),
+                    bridgeYoutubeFailed:
+                      failedBridgeYoutubeIds.has(track.id) || (track.videoId && failedBridgeYoutubeIds.has(track.videoId)),
                     retryCount: retriesSoFar,
                     maxRetries: 2,
                   })
@@ -5907,6 +5946,8 @@ export function initMusicPlayer() {
           streamUrl: altResolved,
           edgeYoutubeFailed:
             failedEdgeYoutubeIds.has(failedTrack.id) || (failedTrack.videoId && failedEdgeYoutubeIds.has(failedTrack.videoId)),
+          bridgeYoutubeFailed:
+            failedBridgeYoutubeIds.has(failedTrack.id) || (failedTrack.videoId && failedBridgeYoutubeIds.has(failedTrack.videoId)),
           retryCount: retriesSoFar,
           maxRetries: 2,
         })

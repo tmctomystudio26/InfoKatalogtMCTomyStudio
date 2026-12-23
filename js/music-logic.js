@@ -340,15 +340,22 @@ export function isHlsAudioStreamUrl(rawUrl = '') {
   return /action=sc-hls\b|\.m3u8(?:[?#]|$)/i.test(s);
 }
 
+export function isYoutubeBridgeStreamUrl(rawUrl = '') {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  return /^https?:\/\/[^/]+\/stream\?(?:[^#]*&)?v=[a-zA-Z0-9_-]{11}(?:&|$)/i.test(s);
+}
+
 /**
  * Returns false for cross-origin media hosts (like Audius creator nodes) that omit CORS headers
  * on Range fetch() even though native <audio src="..."> plays them seamlessly, as well as
- * same-origin /api/yt-music endpoints already verified server-side.
+ * same-origin /api/yt-music endpoints and Altare YT Bridge /stream endpoints already verified server-side.
  */
 export function shouldProbeViaFetch(rawUrl = '') {
   const s = String(rawUrl || '').trim();
   if (!s) return false;
   if (/^\/api\/yt-music\?/i.test(s)) return false;
+  if (isYoutubeBridgeStreamUrl(s)) return false;
   if (/^https?:\/\/(?:[^/]+\.)?audius\.co\//i.test(s)) return false;
   if (isHlsAudioStreamUrl(s)) return false;
   return true;
@@ -1119,7 +1126,7 @@ export function extractStreamExpiryMs(rawUrl = '') {
     // Ignore malformed URL
   }
   for (const candidate of decodeLoop) {
-    const match = String(candidate).match(/[?&]expire=(\d{9,12})(?:&|$)/i);
+    const match = String(candidate).match(/[?&](?:expire|exp)=(\d{9,12})(?:&|$)/i);
     if (match) {
       const sec = Number(match[1]);
       if (Number.isFinite(sec) && sec > 1000000000) {
@@ -1943,6 +1950,7 @@ export function isCorsSafeForWebAudioEq(streamUrl, currentOrigin = '') {
   if (!raw) return false;
   if (raw.startsWith('/api/yt-music')) return true;
   if (raw.startsWith('blob:') || raw.startsWith('data:')) return true;
+  if (isYoutubeBridgeStreamUrl(raw)) return true;
   try {
     const parsed = new URL(raw, currentOrigin || 'https://manifestudio.my.id');
     if (currentOrigin && parsed.origin === currentOrigin) return true;
@@ -2006,8 +2014,8 @@ export function getAudioSourceBadgeMeta(activeEngine, streamSource = '', verifie
     return { label: 'YouTube Asli', tone: 'native', title: 'Diputar langsung dari pemutar YouTube asli' };
   }
   const src = String(streamSource || '').toLowerCase();
-  if (src === 'youtube-edge') {
-    return { label: 'Audio Asli YT', tone: 'native', title: 'Aliran audio langsung dari YouTube' };
+  if (src === 'youtube-bridge' || src === 'youtube-edge') {
+    return { label: 'Audio Asli YT', tone: 'native', title: 'Aliran audio penuh langsung dari YouTube' };
   }
   if (src === 'soundcloud-mp3' || src === 'soundcloud-hls') {
     return verifiedMatch
@@ -2358,6 +2366,7 @@ export function shouldAllowSameTrackAudioRetry({
   streamSource = '',
   streamUrl = '',
   edgeYoutubeFailed = false,
+  bridgeYoutubeFailed = false,
   retryCount = 0,
   maxRetries = 1,
 } = {}) {
@@ -2365,6 +2374,10 @@ export function shouldAllowSameTrackAudioRetry({
     return false;
   }
   const src = String(streamSource || '').trim().toLowerCase();
+  const isBridgeYt = src === 'youtube-bridge' || isYoutubeBridgeStreamUrl(streamUrl);
+  if (bridgeYoutubeFailed && isBridgeYt) {
+    return false;
+  }
   const isEdgeYt = src === 'youtube-edge' || isYoutubeEdgeProxyStreamUrl(streamUrl);
   if (edgeYoutubeFailed && isEdgeYt) {
     return false;

@@ -2,10 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildEdgeAudioLookupQueries,
+  buildSignedBridgeStreamUrl,
+  checkYtBridgeAvailability,
   extractEffectiveArtistForMatch,
   extractPrimarySongTitle,
+  handleYtMusicRequest,
   isAllowedAudioProxyUrl,
   mergeYtAndYtmSearchItems,
+  normalizeBridgeBaseUrl,
   normalizeMediaProxyRangeHeader,
   parseFlexibleDurationSeconds,
   parseSyncedLrcLines,
@@ -13,6 +17,7 @@ import {
   parseYoutubeWebSearchItems,
   parseYtmHtmlSearchItems,
   parseYtmInnerTubeItems,
+  resetBridgeHealthCache,
   rewriteHlsManifest,
   scoreAudioCandidateMatch,
   selectOrderedStreamCandidates,
@@ -26,6 +31,7 @@ import {
   clampEqGainDb,
   computeLyricsScrollTop,
   computeVideoPreviewSyncActions,
+  extractStreamExpiryMs,
   findActiveLyricIndex,
   getAudioSourceBadgeMeta,
   getLocalDateKey,
@@ -33,6 +39,7 @@ import {
   isCorsSafeForWebAudioEq,
   isHlsAudioStreamUrl,
   isStrictSongMetadataMatch,
+  isYoutubeBridgeStreamUrl,
   isYoutubeEdgeProxyStreamUrl,
   normalizeEqState,
   parseDurationSeconds,
@@ -49,6 +56,14 @@ import {
   shouldProbeViaFetch,
   shouldSuppressTransientLifecycleBurst,
 } from './music-logic.js';
+import {
+  buildYtDlpExtractArgs,
+  createAltareYtBridgeServer,
+  parseBridgeEnvText,
+  resolveCorsOrigin,
+  signBridgeToken,
+  verifyBridgeToken,
+} from '../scripts/altare-yt-bridge.mjs';
 
 test('parseFlexibleDurationSeconds and parseDurationSeconds handle colon, Indonesian dot, and numeric values', () => {
   assert.equal(parseFlexibleDurationSeconds('3:45'), 225);
@@ -1239,6 +1254,256 @@ test('parseYtmHtmlSearchItems decodes initialData.push and inherits artist from 
   assert.equal(items[0].artist, 'Denny Caknan');
   assert.equal(items[0].duration, 305);
 });
+
+test('Altare YT bridge HMAC token signing, env parsing, and CORS allowlist match Edge signer', async () => {
+  const parsedEnv = parseBridgeEnvText('# comment\nBRIDGE_SECRET="top-secret-123"\nBRIDGE_PORT=8787\n');
+  assert.equal(parsedEnv.BRIDGE_SECRET, 'top-secret-123');
+  assert.equal(parsedEnv.BRIDGE_PORT, '8787');
+
+  assert.equal(normalizeBridgeBaseUrl('https://audio.manifestudio.my.id/'), 'https://audio.manifestudio.my.id');
+  assert.equal(normalizeBridgeBaseUrl('http://evil.example.com/'), '');
+  assert.equal(normalizeBridgeBaseUrl('https://user:pass@audio.manifestudio.my.id/'), '');
+  assert.equal(normalizeBridgeBaseUrl('http://127.0.0.1:8787/'), 'http://127.0.0.1:8787');
+
+  const secret = 'test-bridge-hmac-secret-999';
+  const nowMs = 1_750_000_000_000;
+  const signedUrl = await buildSignedBridgeStreamUrl({
+    bridgeUrl: 'https://audio.manifestudio.my.id/',
+    videoId: 'rsaOSb73mO0',
+    secret,
+    nowMs,
+    ttlSeconds: 3600,
+  });
+  const parsed = new URL(signedUrl);
+  assert.equal(parsed.origin, 'https://audio.manifestudio.my.id');
+  assert.equal(parsed.pathname, '/stream');
+  assert.equal(parsed.searchParams.get('v'), 'rsaOSb73mO0');
+
+  const verified = verifyBridgeToken({
+    videoId: parsed.searchParams.get('v'),
+    exp: parsed.searchParams.get('exp'),
+    sig: parsed.searchParams.get('sig'),
+    secret,
+    nowMs: nowMs + 1000,
+  });
+  assert.equal(verified.ok, true);
+
+  // Tampered videoId or expired timestamp must be rejected
+  assert.equal(
+    verifyBridgeToken({
+      videoId: 'dQw4w9WgXcQ',
+      exp: parsed.searchParams.get('exp'),
+      sig: parsed.searchParams.get('sig'),
+      secret,
+      nowMs: nowMs + 1000,
+    }).ok,
+    false
+  );
+  assert.equal(
+    verifyBridgeToken({
+      videoId: 'rsaOSb73mO0',
+      exp: parsed.searchParams.get('exp'),
+      sig: parsed.searchParams.get('sig'),
+      secret,
+      nowMs: nowMs + 4000 * 1000,
+    }).reason,
+    'expired'
+  );
+
+  // Safe yt-dlp args & CORS checks
+  const ytArgs = buildYtDlpExtractArgs('rsaOSb73mO0', '/tmp/c');
+  assert.ok(ytArgs.includes('--cookies') && ytArgs.includes('/tmp/c'));
+  assert.ok(ytArgs.includes('--js-runtimes') && ytArgs.includes('node'));
+  assert.ok(ytArgs.includes('ba[ext=m4a]/ba[acodec!=none]/ba'));
+
+  assert.equal(resolveCorsOrigin('https://manifestudio.my.id'), 'https://manifestudio.my.id');
+  assert.equal(resolveCorsOrigin('https://evil.example.com'), '');
+
+  // Compatible Node HMAC vs Web Crypto HMAC
+  const nodeSig = signBridgeToken({
+    videoId: 'rsaOSb73mO0',
+    expSec: Number(parsed.searchParams.get('exp')),
+    secret,
+  });
+  assert.equal(nodeSig, parsed.searchParams.get('sig'));
+});
+
+test('Altare YT bridge HTTP server handles /health, 403 auth, 206 Partial Content, HEAD, and 403 upstream refresh', async () => {
+  const payloadBytes = Buffer.from('0123456789ABCDEF_AUDIO_STREAM_DATA');
+  let extractCount = 0;
+
+  const bridge = createAltareYtBridgeServer({
+    port: 0,
+    secret: 'unit-test-secret-xyz',
+    cookiesPath: new URL(import.meta.url).pathname,
+    extractAudioUrl: async (videoId) => {
+      extractCount += 1;
+      return `https://fake-gv.googlevideo.com/videoplayback?id=${videoId}&attempt=${extractCount}&expire=2000000000`;
+    },
+    fetchUpstream: async (targetUrl, init = {}) => {
+      // Simulate stale URL returning 403 on first attempt, then fresh URL succeeding on retry
+      if (String(targetUrl).includes('attempt=1') && extractCount === 1) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const rangeHeader = String(init.headers?.Range || '');
+      const match = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader);
+      if (match) {
+        const start = Number(match[1]);
+        const end = match[2] ? Math.min(Number(match[2]), payloadBytes.length - 1) : payloadBytes.length - 1;
+        const slice = payloadBytes.subarray(start, end + 1);
+        return new Response(init.method === 'HEAD' ? null : slice, {
+          status: 206,
+          headers: {
+            'Content-Type': 'audio/mp4',
+            'Content-Range': `bytes ${start}-${end}/${payloadBytes.length}`,
+            'Content-Length': String(slice.length),
+            'Accept-Ranges': 'bytes',
+          },
+        });
+      }
+      return new Response(init.method === 'HEAD' ? null : payloadBytes, {
+        status: 200,
+        headers: {
+          'Content-Type': 'audio/mp4',
+          'Content-Length': String(payloadBytes.length),
+          'Accept-Ranges': 'bytes',
+        },
+      });
+    },
+  });
+
+  const { port } = await bridge.start();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const healthRes = await fetch(`${baseUrl}/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.secretConfigured, true);
+
+    // Unauthorized request must fail with 403
+    const unauthRes = await fetch(`${baseUrl}/stream?v=rsaOSb73mO0&exp=9999999999&sig=${'a'.repeat(43)}`);
+    assert.equal(unauthRes.status, 403);
+
+    // Invalid videoId must fail with 400
+    const badIdRes = await fetch(`${baseUrl}/stream?v=invalid`);
+    assert.equal(badIdRes.status, 400);
+
+    // Valid Edge-signed stream URL + HTTP Range 206 (triggers auto-retry after attempt=1 403)
+    const signed = await buildSignedBridgeStreamUrl({
+      bridgeUrl: baseUrl,
+      videoId: 'rsaOSb73mO0',
+      secret: 'unit-test-secret-xyz',
+    });
+    const rangeRes = await fetch(signed, {
+      headers: {
+        Origin: 'https://manifestudio.my.id',
+        Range: 'bytes=10-15',
+      },
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get('access-control-allow-origin'), 'https://manifestudio.my.id');
+    assert.equal(rangeRes.headers.get('content-range'), `bytes 10-15/${payloadBytes.length}`);
+    assert.equal(await rangeRes.text(), 'ABCDEF');
+    assert.equal(extractCount, 2, 'Expired/403 upstream URL should auto-refresh once');
+
+    // HEAD request uses cached URL without extra yt-dlp call
+    const headRes = await fetch(signed, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get('content-length'), String(payloadBytes.length));
+    assert.equal(extractCount, 2, 'Subsequent HEAD request should reuse cached URL');
+
+    // Edge API integration: checkYtBridgeAvailability + handleYtMusicRequest stream route
+    resetBridgeHealthCache();
+    const avail = await checkYtBridgeAvailability({
+      YT_BRIDGE_URL: baseUrl,
+      YT_BRIDGE_SECRET: 'unit-test-secret-xyz',
+    });
+    assert.equal(avail.available, true);
+
+    const apiRes = await handleYtMusicRequest(
+      new Request('https://manifestudio.my.id/api/yt-music?action=stream&videoId=rsaOSb73mO0&title=Ndoro+Ayu'),
+      { YT_BRIDGE_URL: baseUrl, YT_BRIDGE_SECRET: 'unit-test-secret-xyz' }
+    );
+    assert.equal(apiRes.status, 200);
+    const apiJson = await apiRes.json();
+    assert.equal(apiJson.ok, true);
+    assert.equal(apiJson.source, 'youtube-bridge');
+    assert.ok(isYoutubeBridgeStreamUrl(apiJson.streamUrl));
+
+    // When bridge fails health check / unreachable, checkYtBridgeAvailability returns false cleanly
+    resetBridgeHealthCache();
+    await bridge.stop();
+    const downStatus = await checkYtBridgeAvailability({
+      YT_BRIDGE_URL: baseUrl,
+      YT_BRIDGE_SECRET: 'unit-test-secret-xyz',
+    });
+    assert.equal(downStatus.available, false);
+  } finally {
+    await bridge.stop().catch(() => {});
+    resetBridgeHealthCache();
+  }
+});
+
+test('selectOrderedStreamCandidates prioritizes youtube-bridge and music-logic handles bridge URLs cleanly', () => {
+  const ytBridge = {
+    source: 'youtube-bridge',
+    streamUrl: 'https://audio.manifestudio.my.id/stream?v=rsaOSb73mO0&exp=1900000000&sig=abc123',
+    score: 150,
+  };
+  const ytEdge = {
+    source: 'youtube-edge',
+    streamUrl: '/api/yt-music?action=sc-media&u=https%3A%2F%2Frr1.googlevideo.com%2Fx',
+    score: 120,
+  };
+  const scHit = {
+    source: 'soundcloud-mp3',
+    streamUrl: '/api/yt-music?action=sc-media&u=https%3A%2F%2Fcf-media.sndcdn.com%2Fx.mp3',
+    score: 90,
+  };
+
+  assert.deepEqual(
+    selectOrderedStreamCandidates({ ytBridge, ytEdge, scHit }).map((x) => x.source),
+    ['youtube-bridge', 'youtube-edge', 'soundcloud-mp3']
+  );
+  assert.deepEqual(
+    selectOrderedStreamCandidates({ ytBridge, ytEdge, scHit, skipYtBridge: true }).map((x) => x.source),
+    ['youtube-edge', 'soundcloud-mp3']
+  );
+
+  assert.equal(isYoutubeBridgeStreamUrl(ytBridge.streamUrl), true);
+  assert.equal(isYoutubeBridgeStreamUrl('https://api.audius.co/v1/tracks/1/stream'), false);
+  assert.equal(isBlockedAudioWrapperUrl(ytBridge.streamUrl), false);
+  assert.equal(shouldProbeViaFetch(ytBridge.streamUrl), false);
+  assert.equal(isCorsSafeForWebAudioEq(ytBridge.streamUrl, 'https://manifestudio.my.id'), true);
+  assert.equal(extractStreamExpiryMs(ytBridge.streamUrl), 1900000000 * 1000);
+
+  const bridgeBadge = getAudioSourceBadgeMeta('audio-el', 'youtube-bridge', true);
+  assert.equal(bridgeBadge.label, 'Audio Asli YT');
+  assert.equal(bridgeBadge.tone, 'native');
+
+  assert.equal(
+    shouldAllowSameTrackAudioRetry({
+      streamSource: 'youtube-bridge',
+      streamUrl: ytBridge.streamUrl,
+      bridgeYoutubeFailed: true,
+      retryCount: 0,
+      maxRetries: 2,
+    }),
+    false
+  );
+  assert.equal(
+    shouldAllowSameTrackAudioRetry({
+      streamSource: 'soundcloud-mp3',
+      streamUrl: scHit.streamUrl,
+      bridgeYoutubeFailed: true,
+      retryCount: 0,
+      maxRetries: 2,
+    }),
+    true
+  );
+});
+
 
 
 
