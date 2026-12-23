@@ -341,6 +341,9 @@ describe('music-admin-core edge API & subdomain middleware', () => {
       env: {
         ASSETS: {
           async fetch(req) {
+            if (req.url.endsWith('/music-admin')) {
+              return new Response(null, { status: 308, headers: { Location: '/music-admin.html' } });
+            }
             assert.ok(req.url.endsWith('/music-admin.html'));
             return new Response('<h1>Admin</h1>', { headers: { 'Content-Type': 'text/html' } });
           },
@@ -348,8 +351,18 @@ describe('music-admin-core edge API & subdomain middleware', () => {
       },
       next: async () => new Response('fallback'),
     });
+    assert.equal(resAdmin.status, 200);
     assert.equal(resAdmin.headers.get('X-Robots-Tag'), 'noindex, nofollow');
     assert.equal(await resAdmin.text(), '<h1>Admin</h1>');
+
+    const resPretty = await handleMusicAdminMiddleware({
+      request: new Request('https://music-admin.manifestudio.my.id/music-admin'),
+      env: {},
+      next: async () => new Response('<h1>DirectAdmin</h1>', { status: 200 }),
+    });
+    assert.equal(resPretty.status, 200);
+    assert.equal(resPretty.headers.get('X-Robots-Tag'), 'noindex, nofollow');
+    assert.equal(await resPretty.text(), '<h1>DirectAdmin</h1>');
   });
 
   it('supports bootstrap claim once when unconfigured & enforces IP rate limit', async () => {

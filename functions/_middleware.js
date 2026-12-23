@@ -53,23 +53,55 @@ export async function handleMusicAdminMiddleware(context) {
     return next();
   }
   const lowerPath = url.pathname.toLowerCase();
-  if (lowerPath !== '/' && lowerPath !== '/index.html' && lowerPath !== '/music-admin') {
+
+  const attachAdminHeaders = (res) => {
+    const headers = new Headers(res.headers);
+    headers.set('X-Robots-Tag', 'noindex, nofollow');
+    headers.set('Cache-Control', 'no-store, must-revalidate');
+    return new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  };
+
+  // Serve /music-admin directly without rewriting back into /music-admin.html
+  if (lowerPath === '/music-admin' || lowerPath === '/music-admin/') {
+    const res = await next();
+    if (res.status >= 300 && res.status < 400 && env?.ASSETS?.fetch) {
+      const loc = res.headers.get('location');
+      if (loc) {
+        const nextUrl = new URL(loc, url.origin);
+        const followRes = await env.ASSETS.fetch(new Request(nextUrl.toString(), request));
+        return attachAdminHeaders(followRes);
+      }
+    }
+    return attachAdminHeaders(res);
+  }
+
+  if (lowerPath !== '/' && lowerPath !== '/index.html') {
     return next();
   }
   if (!env?.ASSETS || typeof env.ASSETS.fetch !== 'function') {
     return next();
   }
-  const rewriteUrl = new URL('/music-admin.html', url.origin);
-  rewriteUrl.search = url.search;
-  const assetRes = await env.ASSETS.fetch(new Request(rewriteUrl.toString(), request));
-  const headers = new Headers(assetRes.headers);
-  headers.set('X-Robots-Tag', 'noindex, nofollow');
-  headers.set('Cache-Control', 'no-store, must-revalidate');
-  return new Response(assetRes.body, {
-    status: assetRes.status,
-    statusText: assetRes.statusText,
-    headers,
-  });
+
+  // Try Pretty URL first (/music-admin) and follow up to 2 internal redirects (never send 308 loop to browser)
+  let targetUrl = new URL('/music-admin', url.origin);
+  targetUrl.search = url.search;
+  let assetRes = await env.ASSETS.fetch(new Request(targetUrl.toString(), request));
+  for (let hop = 0; hop < 2 && assetRes.status >= 300 && assetRes.status < 400; hop += 1) {
+    const loc = assetRes.headers.get('location');
+    if (!loc) break;
+    targetUrl = new URL(loc, url.origin);
+    assetRes = await env.ASSETS.fetch(new Request(targetUrl.toString(), request));
+  }
+  if (assetRes.status === 404) {
+    const fallbackUrl = new URL('/music-admin.html', url.origin);
+    fallbackUrl.search = url.search;
+    assetRes = await env.ASSETS.fetch(new Request(fallbackUrl.toString(), request));
+  }
+  return attachAdminHeaders(assetRes);
 }
 
 function sanitizeCatalogForUtilitiesHost(rawCatalog) {
