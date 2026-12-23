@@ -79,19 +79,37 @@ if [ "$BRIDGE_WATCH_ALIVE" -eq 0 ] && ! is_running_pattern "node /root/b.mjs"; t
   sleep 1
 fi
 
-# Pastikan Cloudflare Tunnel berjalan jika belum aktif
-if ! is_comm_running "cloudflared"; then
+# Pastikan Cloudflare Tunnel berjalan dengan loop auto-restart 3 detik
+CF_PID_FILE="/tmp/cf-watch.pid"
+CF_WATCH_ALIVE=0
+if [ -f "$CF_PID_FILE" ]; then
+  CPID="$(cat "$CF_PID_FILE" 2>/dev/null || true)"
+  if [ -n "$CPID" ] && kill -0 "$CPID" 2>/dev/null; then
+    CF_WATCH_ALIVE=1
+  fi
+fi
+
+if [ "$CF_WATCH_ALIVE" -eq 0 ] && ! is_comm_running "cloudflared"; then
   TOK_FILE=""
-  for tf in /root/cf.tok /cf.tok; do
+  for tf in /cf.tok /root/cf.tok; do
     if [ -s "$tf" ]; then
       TOK_FILE="$tf"
       break
     fi
   done
   if [ -n "$TOK_FILE" ]; then
-    TOKEN="$(tr -d '\r\n' < "$TOK_FILE" | grep -o 'eyJ[A-Za-z0-9+/=_-]*' | head -n1)"
+    TOKEN="$(tr -d '\r\n ' < "$TOK_FILE" | grep -o 'eyJ[A-Za-z0-9+/=_-]*' | head -n1)"
     if [ -n "$TOKEN" ]; then
-      nohup cloudflared tunnel run --token "$TOKEN" >> /tmp/cf.log 2>&1 &
+      CF_TOKEN="$TOKEN" nohup bash -c '
+        echo $$ > /tmp/cf-watch.pid
+        while true; do
+          f=/tmp/cf.log
+          [ -f "$f" ] && [ "$(wc -c < "$f" 2>/dev/null || echo 0)" -gt 262144 ] && tail -c 65536 "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+          cloudflared tunnel run --token "$CF_TOKEN" >> "$f" 2>&1
+          sleep 3
+        done
+      ' >/dev/null 2>&1 &
+      sleep 2
     fi
   fi
 fi
