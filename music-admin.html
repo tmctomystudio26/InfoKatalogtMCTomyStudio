@@ -13,7 +13,7 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./css/music-admin.css?v=139" />
+    <link rel="stylesheet" href="./css/music-admin.css?v=140" />
   </head>
   <body>
     <header class="ma-topbar">
@@ -40,7 +40,7 @@
       <section class="ma-gate-panel" aria-labelledby="ma-gate-heading">
         <h1 id="ma-gate-heading" class="ma-gate-title">Masuk Konsol Musik Admin</h1>
         <p id="ma-gate-subtitle" class="ma-gate-desc">
-          Masukkan <span class="tabular">YT_BRIDGE_SECRET</span>, <span class="tabular">ADMIN_MASTER_SECRET</span>, atau token GitHub repo untuk mengelola bridge VPS dan cookies.
+          Masukkan password admin konsol, <span class="tabular">MUSIC_ADMIN_SECRET</span>, <span class="tabular">YT_BRIDGE_SECRET</span>, atau token GitHub repo.
         </p>
 
         <form id="ma-auth-form">
@@ -75,6 +75,7 @@
           <button type="button" role="tab" class="ma-nav-btn" data-tab="logs">Log Terbatas</button>
           <button type="button" role="tab" class="ma-nav-btn" data-tab="cookies">Cookies &amp; Akun</button>
           <button type="button" role="tab" class="ma-nav-btn" data-tab="ops">Kontrol VPS &amp; Migrasi</button>
+          <button type="button" role="tab" class="ma-nav-btn" data-tab="security">Keamanan &amp; Password</button>
         </div>
 
         <div class="ma-sidebar-meta">
@@ -170,7 +171,7 @@
               <div>Saat ini: <strong class="tabular" id="chart-stat-now">-</strong></div>
               <div>Rata-rata: <strong class="tabular" id="chart-stat-avg">-</strong></div>
               <div>Puncak: <strong class="tabular" id="chart-stat-peak">-</strong></div>
-              <div>Sampel tersimpan: <strong class="tabular" id="chart-stat-count">0 / 60</strong></div>
+              <div>Sampel: <strong class="tabular" id="chart-stat-count">0 / 60</strong></div>
             </div>
           </div>
 
@@ -195,7 +196,7 @@
                 <button type="button" class="ma-btn ma-btn-sm" id="ma-clear-cache-btn-1">Hapus Cache</button>
               </div>
               <div class="ma-table-scroll">
-                <table class="ma-table">
+                <table class="ma-table ma-table-compact">
                   <thead>
                     <tr>
                       <th>Video ID</th>
@@ -294,7 +295,7 @@
               </div>
               <form id="ma-probe-form" class="ma-field">
                 <label for="ma-probe-input">Link YouTube atau Video ID</label>
-                <div class="ma-input-group">
+                <div class="ma-input-group ma-input-group-stack">
                   <input type="text" id="ma-probe-input" class="ma-input tabular" value="rsaOSb73mO0" placeholder="https://youtu.be/... atau 11 karakter Video ID" />
                   <button type="submit" class="ma-btn ma-btn-primary" id="ma-probe-btn">Tes Ekstraksi</button>
                   <button type="button" class="ma-btn" id="ma-play-probe-btn">Putar</button>
@@ -337,7 +338,7 @@
               <div class="ma-section-head">
                 <h2 class="ma-section-title">Kendali Failover Website &amp; Restart VPS</h2>
               </div>
-              <p class="ma-meta-line" style="margin-bottom: 14px">
+              <p class="ma-desc" style="margin-bottom: 14px">
                 Mode Otomatis memprioritaskan VPS Altare lalu berpindah otomatis ke fallback bila VPS mati. Mode Bypass berguna saat sedang maintenance.
               </p>
               <div class="ma-toolbar" style="margin-bottom: 16px">
@@ -365,7 +366,7 @@ U=$U/InfoKatalogtMCTomyStudio/main/scripts
 curl -fsSL "$U/altare-yt-bridge.mjs" -o /root/b.mjs
 curl -fsSL "$U/altare-startup.sh" -o /root/run.sh
 chmod +x /root/b.mjs /root/run.sh</pre>
-              <p class="ma-meta-line" style="margin-top: 10px">
+              <p class="ma-desc" style="margin-top: 10px">
                 2. Di panel Altare menu <strong>Startup</strong>, isi Startup Command dengan: <strong class="tabular">bash /root/run.sh</strong> (otomatis menyalakan ulang bridge &amp; tunnel jika kontainer restart).
               </p>
             </div>
@@ -394,11 +395,115 @@ curl -fsSL "$U/InfoKatalogtMCTomyStudio/main/scripts/setup-yt-bridge.sh" -o setu
 bash setup.sh</pre>
           </div>
         </section>
+        <!-- TAB 5: KEAMANAN & PASSWORD ADMIN -->
+        <section id="tab-security" class="ma-tab-panel" hidden>
+          <div class="ma-two-col">
+            <div class="ma-surface">
+              <div class="ma-section-head">
+                <h2 class="ma-section-title">Ganti Password Admin Konsol</h2>
+              </div>
+              <p class="ma-desc" style="margin-bottom: 14px">
+                Atur password yang mudah diingat untuk masuk ke konsol ini tanpa mengubah <span class="tabular">YT_BRIDGE_SECRET</span> atau mengganggu koneksi VPS.
+              </p>
+
+              <form id="ma-pw-form">
+                <div class="ma-field">
+                  <label for="ma-pw-current">Password / Kunci Saat Ini</label>
+                  <div class="ma-input-group">
+                    <input
+                      type="password"
+                      id="ma-pw-current"
+                      class="ma-input"
+                      placeholder="Password saat ini atau secret server"
+                      autocomplete="current-password"
+                      required
+                    />
+                    <button type="button" class="ma-btn ma-btn-sm" data-toggle-pw="ma-pw-current">Lihat</button>
+                  </div>
+                </div>
+
+                <div class="ma-field">
+                  <label for="ma-pw-new">Password Baru (min. 8 karakter)</label>
+                  <div class="ma-input-group">
+                    <input
+                      type="password"
+                      id="ma-pw-new"
+                      class="ma-input"
+                      placeholder="Buat password baru yang mudah diingat"
+                      autocomplete="new-password"
+                      minlength="8"
+                      maxlength="128"
+                      required
+                    />
+                    <button type="button" class="ma-btn ma-btn-sm" data-toggle-pw="ma-pw-new">Lihat</button>
+                  </div>
+                </div>
+
+                <div class="ma-field">
+                  <label for="ma-pw-confirm">Ulangi Password Baru</label>
+                  <div class="ma-input-group">
+                    <input
+                      type="password"
+                      id="ma-pw-confirm"
+                      class="ma-input"
+                      placeholder="Ketik ulang password baru"
+                      autocomplete="new-password"
+                      minlength="8"
+                      maxlength="128"
+                      required
+                    />
+                    <button type="button" class="ma-btn ma-btn-sm" data-toggle-pw="ma-pw-confirm">Lihat</button>
+                  </div>
+                </div>
+
+                <button type="submit" class="ma-btn ma-btn-primary" id="ma-pw-submit-btn" style="width: 100%">
+                  Simpan Password Baru
+                </button>
+                <div id="ma-pw-feedback" class="ma-notice" style="margin-top: 14px; margin-bottom: 0" hidden></div>
+              </form>
+            </div>
+
+            <div class="ma-surface">
+              <div class="ma-section-head">
+                <h2 class="ma-section-title">Status Keamanan Akses</h2>
+                <span id="ma-sec-badge" class="ma-status-warn tabular">-</span>
+              </div>
+              <dl class="ma-kv-list" style="margin-bottom: 14px">
+                <div class="ma-kv-item">
+                  <dt>Password Kustom Konsol</dt>
+                  <dd id="ma-sec-mode" class="tabular">-</dd>
+                </div>
+                <div class="ma-kv-item">
+                  <dt>Terakhir Diubah</dt>
+                  <dd id="ma-sec-updated" class="tabular">-</dd>
+                </div>
+                <div class="ma-kv-item">
+                  <dt>Kunci Pemulihan Server</dt>
+                  <dd id="ma-sec-recovery" class="tabular">-</dd>
+                </div>
+                <div class="ma-kv-item">
+                  <dt>Penyimpanan Permanen KV</dt>
+                  <dd id="ma-sec-kv" class="tabular">-</dd>
+                </div>
+              </dl>
+
+              <p class="ma-desc" style="margin-bottom: 14px">
+                Password di-hash dengan <span class="tabular">PBKDF2-SHA256</span> di server (tidak pernah disimpan sebagai teks biasa). Mengganti password otomatis mencabut sesi login lama di perangkat lain.
+              </p>
+
+              <div id="ma-pw-reset-wrap" hidden>
+                <button type="button" class="ma-btn ma-btn-danger" id="ma-pw-reset-btn" style="width: 100%">
+                  Hapus Password Kustom (Pakai Secret Server Saja)
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
 
     <div id="ma-toast" class="ma-toast" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/music-admin.js?v=139"></script>
+    <script type="module" src="./js/music-admin.js?v=140"></script>
   </body>
 </html>

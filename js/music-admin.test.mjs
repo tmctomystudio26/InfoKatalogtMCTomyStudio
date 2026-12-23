@@ -485,4 +485,169 @@ describe('music-admin-core edge API & subdomain middleware', () => {
     assert.equal(bridgeStatus.available, false);
     assert.equal(bridgeStatus.reason, 'paused-by-admin');
   });
+
+  it('supports in-console password change, session revocation, server secret recovery, and reset', async () => {
+    const kv = makeKvMock();
+    const env = {
+      STORE_ACCESS_KV: kv,
+      MUSIC_ADMIN_SECRET: 'server-secret-master-123',
+      YT_BRIDGE_SECRET: 'bridge-secret-xyz-123',
+    };
+
+    const loginServer = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({ password: 'server-secret-master-123' }),
+      }),
+      env,
+      { nowSec: 1700000000 }
+    );
+    assert.equal(loginServer.status, 200);
+    const { token: oldToken } = await loginServer.json();
+    assert.ok(oldToken);
+
+    // Reject wrong current password
+    const badCurrent = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=password-change', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${oldToken}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({
+          currentPassword: 'wrong-password',
+          newPassword: 'PasswordMudah123!',
+          confirmPassword: 'PasswordMudah123!',
+        }),
+      }),
+      env,
+      { nowSec: 1700000001 }
+    );
+    assert.equal(badCurrent.status, 403);
+
+    // Reject mismatched confirm password
+    const mismatch = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=password-change', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${oldToken}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({
+          currentPassword: 'server-secret-master-123',
+          newPassword: 'PasswordMudah123!',
+          confirmPassword: 'PasswordBeda123!',
+        }),
+      }),
+      env,
+      { nowSec: 1700000002 }
+    );
+    assert.equal(mismatch.status, 400);
+
+    // Valid password change
+    const changed = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=password-change', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${oldToken}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({
+          currentPassword: 'server-secret-master-123',
+          newPassword: 'PasswordMudah123!',
+          confirmPassword: 'PasswordMudah123!',
+        }),
+      }),
+      env,
+      { nowSec: 1700000010 }
+    );
+    assert.equal(changed.status, 200);
+    const changedJson = await changed.json();
+    assert.ok(changedJson.token);
+    assert.equal(changedJson.security.hasCustomPassword, true);
+    assert.equal(changedJson.security.hasEnvRecoverySecret, true);
+
+    // Old token must be revoked (401)
+    const oldSessionRes = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=telemetry', {
+        headers: { Authorization: `Bearer ${oldToken}` },
+      }),
+      env,
+      { nowSec: 1700000011 }
+    );
+    assert.equal(oldSessionRes.status, 401);
+
+    // New token stays valid (200)
+    const newSessionRes = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=telemetry', {
+        headers: { Authorization: `Bearer ${changedJson.token}` },
+      }),
+      env,
+      { nowSec: 1700000011 }
+    );
+    assert.equal(newSessionRes.status, 200);
+
+    // Plaintext password must never be stored in KV
+    const storedRaw = await kv.get('music_admin:custom_password:v1');
+    assert.ok(storedRaw);
+    assert.equal(storedRaw.includes('PasswordMudah123!'), false);
+
+    // Can log in with the new memorable password
+    const loginNew = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({ password: 'PasswordMudah123!' }),
+      }),
+      env,
+      { nowSec: 1700000020 }
+    );
+    assert.equal(loginNew.status, 200);
+    const loginNewJson = await loginNew.json();
+    assert.equal(loginNewJson.actor, 'custom-password');
+
+    // Emergency recovery via server secret still works
+    const loginRecovery = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({ password: 'bridge-secret-xyz-123' }),
+      }),
+      env,
+      { nowSec: 1700000021 }
+    );
+    assert.equal(loginRecovery.status, 200);
+
+    // Reset clears custom password cleanly
+    const resetRes = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=password-reset', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${changedJson.token}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({ currentPassword: 'PasswordMudah123!' }),
+      }),
+      env,
+      { nowSec: 1700000030 }
+    );
+    assert.equal(resetRes.status, 200);
+    const resetJson = await resetRes.json();
+    assert.equal(resetJson.security.hasCustomPassword, false);
+    assert.equal(await kv.get('music_admin:custom_password:v1'), null);
+  });
 });

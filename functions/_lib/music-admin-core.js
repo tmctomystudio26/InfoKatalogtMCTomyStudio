@@ -26,6 +26,7 @@ import {
 export const MUSIC_ADMIN_CONSTANTS = Object.freeze({
   kvRoutingKey: 'yt_bridge:routing:v1',
   kvClaimKey: 'music_admin:claim:v1',
+  kvCustomPasswordKey: 'music_admin:custom_password:v1',
   rateLimitPrefix: 'rl:music_admin:',
   csrfHeaderName: 'x-requested-with',
   csrfHeaderValue: 'Manifestudio-Music-Admin',
@@ -80,6 +81,16 @@ async function kvPutJson(env, key, value) {
   } else {
     memoryState.set(key, serialized);
   }
+}
+
+async function kvDeleteKey(env, key) {
+  const kv = getKv(env);
+  if (kv && typeof kv.delete === 'function') {
+    await kv.delete(key);
+  } else if (kv) {
+    await kv.put(key, '');
+  }
+  memoryState.delete(key);
 }
 
 export function resetMusicAdminMemoryState() {
@@ -147,7 +158,7 @@ async function signSessionToken(payloadObj, signingBytes) {
   return `${payloadB64}.${bytesToBase64Url(new Uint8Array(sigBuf))}`;
 }
 
-async function verifySessionToken(token, signingBytes, reqHost, nowSec) {
+async function verifySessionToken(token, signingBytes, reqHost, nowSec, minPwVer = 0) {
   const clean = String(token || '').trim();
   const dot = clean.indexOf('.');
   if (dot <= 0) return null;
@@ -170,6 +181,7 @@ async function verifySessionToken(token, signingBytes, reqHost, nowSec) {
     if (!payload || payload.scope !== 'music-admin') return null;
     if (Number(payload.exp || 0) <= nowSec) return null;
     if (payload.host && reqHost && payload.host !== reqHost) return null;
+    if (minPwVer > 0 && Number(payload.pwv || 0) < minPwVer) return null;
     return payload;
   } catch {
     return null;
@@ -204,6 +216,24 @@ async function verifyCredentialAgainstServer(candidate, env, fetchImpl = fetch) 
   for (const item of configuredSecrets) {
     if (timingSafeEqualBytes(encoder.encode(clean), encoder.encode(item.val))) {
       return { ok: true, actor: item.name.toLowerCase() };
+    }
+  }
+
+  // Verify custom in-console admin password hash stored in KV (PBKDF2-SHA256)
+  const customPw = await kvGetJson(env, MUSIC_ADMIN_CONSTANTS.kvCustomPasswordKey);
+  if (customPw?.hash && customPw?.salt) {
+    try {
+      const saltBytes = base64UrlToBytes(customPw.salt);
+      const actualHash = await hashPasswordPbkdf2(
+        clean,
+        saltBytes,
+        Number(customPw.iterations) || MUSIC_ADMIN_CONSTANTS.pbkdf2Iterations
+      );
+      if (timingSafeEqualBytes(encoder.encode(actualHash), encoder.encode(customPw.hash))) {
+        return { ok: true, actor: 'custom-password' };
+      }
+    } catch {
+      // Ignore malformed stored hash
     }
   }
 
@@ -409,20 +439,28 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
 
   const envSecrets = getConfiguredEnvAdminSecrets(env);
   const hasEnvAuth = envSecrets.length > 0;
+  const customPwRecord = await kvGetJson(env, MUSIC_ADMIN_CONSTANTS.kvCustomPasswordKey);
+  const hasCustomPassword = Boolean(customPwRecord?.hash && customPwRecord?.salt);
+  const currentPwVer = Number(customPwRecord?.pwVer || 0);
   const existingClaim = !hasEnvAuth ? await kvGetJson(env, MUSIC_ADMIN_CONSTANTS.kvClaimKey) : null;
-  const needsBootstrapClaim = !hasEnvAuth && !existingClaim?.hash;
+  const needsBootstrapClaim = !hasEnvAuth && !existingClaim?.hash && !hasCustomPassword;
+  const kvBound = Boolean(getKv(env));
 
   // Public auth status check (returns zero sensitive values)
   if (request.method === 'GET' && url.searchParams.get('action') === 'auth-status') {
     const authHeader = (request.headers.get('authorization') || '').trim();
     const bearer = authHeader.match(/^Bearer\s+(.+)$/i)?.[1] || '';
-    const session = bearer ? await verifySessionToken(bearer, signingBytes, reqHost, nowSec) : null;
+    const session = bearer ? await verifySessionToken(bearer, signingBytes, reqHost, nowSec, currentPwVer) : null;
     return adminJsonResponse(request, {
       ok: true,
       authenticated: Boolean(session),
       actor: session?.actor || null,
-      authMode: hasEnvAuth ? 'env-secret' : needsBootstrapClaim ? 'bootstrap-claim' : 'claimed-password',
+      authMode: hasCustomPassword ? 'custom-password' : hasEnvAuth ? 'env-secret' : needsBootstrapClaim ? 'bootstrap-claim' : 'claimed-password',
       needsBootstrapClaim,
+      hasCustomPassword,
+      customPasswordUpdatedAt: customPwRecord?.updatedAt || null,
+      hasEnvRecoverySecret: hasEnvAuth,
+      kvBound,
       bridgeConfigured: Boolean(readEnv(env, 'YT_BRIDGE_URL') && readEnv(env, 'YT_BRIDGE_SECRET')),
     });
   }
@@ -513,7 +551,14 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
       }
 
       const sessionToken = await signSessionToken(
-        { scope: 'music-admin', actor: auth.actor, host: reqHost, iat: nowSec, exp: nowSec + MUSIC_ADMIN_CONSTANTS.sessionTtlSec },
+        {
+          scope: 'music-admin',
+          actor: auth.actor,
+          host: reqHost,
+          pwv: currentPwVer,
+          iat: nowSec,
+          exp: nowSec + MUSIC_ADMIN_CONSTANTS.sessionTtlSec,
+        },
         signingBytes
       );
       return adminJsonResponse(request, {
@@ -528,7 +573,7 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
   // All subsequent operations require valid Bearer session token (or direct valid env secret for API clients)
   const authHeader = (request.headers.get('authorization') || '').trim();
   const bearer = authHeader.match(/^Bearer\s+(.+)$/i)?.[1] || '';
-  const session = bearer ? await verifySessionToken(bearer, signingBytes, reqHost, nowSec) : null;
+  const session = bearer ? await verifySessionToken(bearer, signingBytes, reqHost, nowSec, currentPwVer) : null;
   if (!session) {
     return adminJsonResponse(request, { ok: false, reason: 'unauthorized' }, 401);
   }
@@ -542,7 +587,6 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
   );
 
   if (request.method === 'GET' && (action === 'telemetry' || action === 'ping')) {
-    const targetPath = action === 'ping' ? '/health' : '/admin/telemetry';
     const bridgeRes =
       action === 'ping'
         ? await (async () => {
@@ -574,6 +618,12 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
       bridgeStatus: bridgeRes.status,
       routing,
       altarePanelConfigured,
+      security: {
+        hasCustomPassword,
+        customPasswordUpdatedAt: customPwRecord?.updatedAt || null,
+        hasEnvRecoverySecret: hasEnvAuth,
+        kvBound,
+      },
       telemetry: bridgeRes.data,
     });
   }
@@ -583,6 +633,159 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
   }
 
   const body = await request.json().catch(() => ({}));
+
+  if (action === 'password-change') {
+    const rl = await checkRateLimit(env, rlKey, nowSec);
+    if (rl.locked) {
+      return adminJsonResponse(
+        request,
+        { ok: false, reason: 'rate_limited', error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${rl.retryAfterSec} detik.` },
+        429,
+        { 'Retry-After': String(rl.retryAfterSec) }
+      );
+    }
+
+    const currentPassword = String(body?.currentPassword || '').trim();
+    const newPassword = String(body?.newPassword || '').trim();
+    const confirmPassword = String(body?.confirmPassword || '').trim();
+
+    if (!currentPassword) {
+      return adminJsonResponse(request, { ok: false, error: 'Masukkan password atau kunci akses saat ini.' }, 400);
+    }
+    const authCheck = await verifyCredentialAgainstServer(currentPassword, env, fetchImpl);
+    if (!authCheck.ok) {
+      const fail = await recordRateLimitFailure(env, rlKey, {
+        maxFails: VAULT_CONSTANTS.adminMaxFails,
+        lockoutSec: VAULT_CONSTANTS.adminLockoutSeconds,
+        nowSec,
+      });
+      return adminJsonResponse(
+        request,
+        {
+          ok: false,
+          reason: fail.locked ? 'rate_limited' : 'invalid_current_password',
+          error: fail.locked
+            ? `Terlalu banyak percobaan salah. Coba lagi dalam ${fail.retryAfterSec} detik.`
+            : 'Password atau kunci saat ini tidak cocok.',
+        },
+        fail.locked ? 429 : 403
+      );
+    }
+
+    if (
+      newPassword.length < MUSIC_ADMIN_CONSTANTS.minClaimPasswordLength ||
+      newPassword.length > MUSIC_ADMIN_CONSTANTS.maxClaimPasswordLength
+    ) {
+      return adminJsonResponse(
+        request,
+        { ok: false, error: `Password baru harus ${MUSIC_ADMIN_CONSTANTS.minClaimPasswordLength}-${MUSIC_ADMIN_CONSTANTS.maxClaimPasswordLength} karakter.` },
+        400
+      );
+    }
+    if (newPassword !== confirmPassword) {
+      return adminJsonResponse(request, { ok: false, error: 'Konfirmasi password baru tidak cocok.' }, 400);
+    }
+
+    const saltBytes = randomBytes(16);
+    const hash = await hashPasswordPbkdf2(newPassword, saltBytes, MUSIC_ADMIN_CONSTANTS.pbkdf2Iterations);
+    const nextPwVer = Math.max(nowSec, currentPwVer + 1);
+    const updatedAt = new Date(nowSec * 1000).toISOString();
+
+    await kvPutJson(env, MUSIC_ADMIN_CONSTANTS.kvCustomPasswordKey, {
+      hash,
+      salt: bytesToBase64Url(saltBytes),
+      iterations: MUSIC_ADMIN_CONSTANTS.pbkdf2Iterations,
+      pwVer: nextPwVer,
+      updatedAt,
+      updatedBy: session.actor,
+    });
+
+    const refreshedToken = await signSessionToken(
+      {
+        scope: 'music-admin',
+        actor: 'custom-password',
+        host: reqHost,
+        pwv: nextPwVer,
+        iat: nowSec,
+        exp: nowSec + MUSIC_ADMIN_CONSTANTS.sessionTtlSec,
+      },
+      signingBytes
+    );
+
+    return adminJsonResponse(request, {
+      ok: true,
+      token: refreshedToken,
+      actor: 'custom-password',
+      message: kvBound
+        ? 'Password admin berhasil diperbarui dan sesi lama pada perangkat lain telah dicabut.'
+        : 'Password diperbarui sementara di memori (tambahkan binding STORE_ACCESS_KV agar permanen lintas deploy).',
+      security: {
+        hasCustomPassword: true,
+        customPasswordUpdatedAt: updatedAt,
+        hasEnvRecoverySecret: hasEnvAuth,
+        kvBound,
+      },
+    });
+  }
+
+  if (action === 'password-reset') {
+    if (!hasEnvAuth) {
+      return adminJsonResponse(
+        request,
+        { ok: false, error: 'Reset tidak tersedia karena belum ada secret server (MUSIC_ADMIN_SECRET / YT_BRIDGE_SECRET).' },
+        400
+      );
+    }
+    const rl = await checkRateLimit(env, rlKey, nowSec);
+    if (rl.locked) {
+      return adminJsonResponse(
+        request,
+        { ok: false, reason: 'rate_limited', error: `Terlalu banyak percobaan gagal. Coba lagi dalam ${rl.retryAfterSec} detik.` },
+        429,
+        { 'Retry-After': String(rl.retryAfterSec) }
+      );
+    }
+    const currentPassword = String(body?.currentPassword || '').trim();
+    const authCheck = await verifyCredentialAgainstServer(currentPassword, env, fetchImpl);
+    if (!authCheck.ok) {
+      const fail = await recordRateLimitFailure(env, rlKey, {
+        maxFails: VAULT_CONSTANTS.adminMaxFails,
+        lockoutSec: VAULT_CONSTANTS.adminLockoutSeconds,
+        nowSec,
+      });
+      return adminJsonResponse(
+        request,
+        { ok: false, error: fail.locked ? 'Terlalu banyak percobaan salah.' : 'Password atau kunci saat ini tidak cocok.' },
+        fail.locked ? 429 : 403
+      );
+    }
+
+    await kvDeleteKey(env, MUSIC_ADMIN_CONSTANTS.kvCustomPasswordKey);
+    const refreshedToken = await signSessionToken(
+      {
+        scope: 'music-admin',
+        actor: authCheck.actor === 'custom-password' ? 'env-secret' : authCheck.actor,
+        host: reqHost,
+        pwv: 0,
+        iat: nowSec,
+        exp: nowSec + MUSIC_ADMIN_CONSTANTS.sessionTtlSec,
+      },
+      signingBytes
+    );
+
+    return adminJsonResponse(request, {
+      ok: true,
+      token: refreshedToken,
+      actor: authCheck.actor === 'custom-password' ? 'env-secret' : authCheck.actor,
+      message: 'Password kustom dihapus. Login kembali memakai secret server Cloudflare Pages.',
+      security: {
+        hasCustomPassword: false,
+        customPasswordUpdatedAt: null,
+        hasEnvRecoverySecret: hasEnvAuth,
+        kvBound,
+      },
+    });
+  }
 
   if (action === 'routing') {
     const mode = body?.mode === 'fallback_only' ? 'fallback_only' : 'auto';

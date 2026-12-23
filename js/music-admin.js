@@ -123,8 +123,8 @@ async function refreshAuthStatus() {
   } else {
     heading.textContent = 'Masuk Konsol Musik Admin';
     sub.textContent =
-      'Masukkan YT_BRIDGE_SECRET, ADMIN_MASTER_SECRET, atau token GitHub repo untuk mengelola bridge VPS dan cookies.';
-    label.textContent = 'Kunci Akses Admin';
+      'Masukkan password admin konsol, MUSIC_ADMIN_SECRET, YT_BRIDGE_SECRET, atau token GitHub repo.';
+    label.textContent = 'Password / Kunci Akses';
     submit.textContent = 'Buka Konsol';
   }
 }
@@ -251,6 +251,7 @@ function renderDashboard(payload) {
   renderLogs(payload.telemetry);
   renderCookiesSection(payload.telemetry?.cookies);
   renderRoutingButtons(payload.routing?.mode || 'auto');
+  if (payload.security) renderSecuritySection(payload.security);
 }
 
 function renderChart() {
@@ -434,6 +435,29 @@ function renderRoutingButtons(mode) {
   $('ma-route-auto-btn')?.classList.toggle('is-primary', !isBypass);
   $('ma-route-auto-btn')?.classList.toggle('ma-btn-primary', !isBypass);
   $('ma-route-bypass-btn')?.classList.toggle('ma-btn-primary', isBypass);
+}
+
+function renderSecuritySection(sec = {}) {
+  const badge = $('ma-sec-badge');
+  const hasCustom = Boolean(sec.hasCustomPassword);
+  if (badge) {
+    badge.textContent = hasCustom ? 'Password Kustom Aktif' : 'Secret Server';
+    badge.className = `${hasCustom ? 'ma-status-ok' : 'ma-status-warn'} tabular`;
+  }
+  if ($('ma-sec-mode')) $('ma-sec-mode').textContent = hasCustom ? 'Aktif (PBKDF2)' : 'Belum diatur';
+  if ($('ma-sec-updated')) {
+    $('ma-sec-updated').textContent = sec.customPasswordUpdatedAt
+      ? new Date(sec.customPasswordUpdatedAt).toLocaleString('id-ID')
+      : '-';
+  }
+  if ($('ma-sec-recovery')) {
+    $('ma-sec-recovery').textContent = sec.hasEnvRecoverySecret ? 'Tersedia (Backup)' : 'Belum ada';
+  }
+  if ($('ma-sec-kv')) {
+    $('ma-sec-kv').textContent = sec.kvBound ? 'STORE_ACCESS_KV aktif' : 'Sementara (memori)';
+  }
+  const resetWrap = $('ma-pw-reset-wrap');
+  if (resetWrap) resetWrap.hidden = !(hasCustom && sec.hasEnvRecoverySecret);
 }
 
 function bindEvents() {
@@ -652,6 +676,98 @@ function bindEvents() {
   };
   $('ma-copy-startup-btn')?.addEventListener('click', () => copyCode('ma-startup-code', 'Perintah Startup'));
   $('ma-copy-migrate-btn')?.addEventListener('click', () => copyCode('ma-migrate-code', 'Perintah Migrasi'));
+
+  document.querySelectorAll('[data-toggle-pw]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = $(btn.dataset.togglePw);
+      if (!target) return;
+      const isPass = target.type === 'password';
+      target.type = isPass ? 'text' : 'password';
+      btn.textContent = isPass ? 'Sembunyi' : 'Lihat';
+    });
+  });
+
+  $('ma-pw-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const feedback = $('ma-pw-feedback');
+    const currentPassword = ($('ma-pw-current')?.value || '').trim();
+    const newPassword = ($('ma-pw-new')?.value || '').trim();
+    const confirmPassword = ($('ma-pw-confirm')?.value || '').trim();
+    feedback.hidden = false;
+
+    if (newPassword.length < 8) {
+      feedback.textContent = 'Password baru minimal 8 karakter.';
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      feedback.textContent = 'Konfirmasi password baru tidak cocok.';
+      return;
+    }
+
+    const btn = $('ma-pw-submit-btn');
+    btn.disabled = true;
+    const res = await apiRequest('password-change', {
+      method: 'POST',
+      body: { currentPassword, newPassword, confirmPassword },
+    });
+    btn.disabled = false;
+
+    if (!res.ok) {
+      feedback.textContent = res.data?.error || 'Gagal mengganti password.';
+      showToast(feedback.textContent);
+      return;
+    }
+
+    if (res.data?.token) {
+      state.sessionToken = res.data.token;
+    }
+    if (res.data?.actor) {
+      state.actor = res.data.actor;
+      if ($('ma-meta-actor')) $('ma-meta-actor').textContent = state.actor;
+    }
+    if (res.data?.security) renderSecuritySection(res.data.security);
+
+    $('ma-pw-current').value = '';
+    $('ma-pw-new').value = '';
+    $('ma-pw-confirm').value = '';
+    feedback.textContent = res.data?.message || 'Password admin berhasil diperbarui.';
+    showToast('Password admin berhasil diperbarui.');
+  });
+
+  $('ma-pw-reset-btn')?.addEventListener('click', async () => {
+    const feedback = $('ma-pw-feedback');
+    const currentPassword = ($('ma-pw-current')?.value || '').trim();
+    feedback.hidden = false;
+    if (!currentPassword) {
+      feedback.textContent = 'Masukkan password saat ini atau secret server di kolom pertama untuk mereset.';
+      $('ma-pw-current')?.focus();
+      return;
+    }
+
+    const btn = $('ma-pw-reset-btn');
+    btn.disabled = true;
+    const res = await apiRequest('password-reset', {
+      method: 'POST',
+      body: { currentPassword },
+    });
+    btn.disabled = false;
+
+    if (!res.ok) {
+      feedback.textContent = res.data?.error || 'Gagal mereset password kustom.';
+      showToast(feedback.textContent);
+      return;
+    }
+
+    if (res.data?.token) state.sessionToken = res.data.token;
+    if (res.data?.actor) {
+      state.actor = res.data.actor;
+      if ($('ma-meta-actor')) $('ma-meta-actor').textContent = state.actor;
+    }
+    if (res.data?.security) renderSecuritySection(res.data.security);
+    $('ma-pw-current').value = '';
+    feedback.textContent = res.data?.message || 'Password kustom berhasil dihapus.';
+    showToast('Password dikembalikan ke secret server.');
+  });
 }
 
 initTheme();
