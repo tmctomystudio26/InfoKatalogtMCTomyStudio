@@ -689,6 +689,10 @@ describe('music-admin-core edge API & subdomain middleware', () => {
     assert.ok(args.includes('--socket-timeout'));
     assert.ok(args.includes('--retries'));
     assert.equal(args.includes('--no-warnings'), false);
+    assert.equal(args.includes('--extractor-args'), false);
+    const potArgs = buildYtDlpExtractArgs('rsaOSb73mO0', '/tmp/ck.txt', { usePotAlways: true });
+    assert.ok(potArgs.includes('--extractor-args'));
+    assert.ok(potArgs.includes('youtube:fetch_pot=always'));
 
     const stderrText = extractYtDlpFailureText({
       message: 'Command failed: /bin/yt --cookies /tmp/secret.txt',

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Manifestudio Altare YT Audio Bridge (v143 — Zero-Dependency Node 22+ Agent)
+ * Manifestudio Altare YT Audio Bridge (v144 — Zero-Dependency Node 22+ Agent)
  *
  * Runs locally on the Altare VPS (bound to 127.0.0.1:8787 behind Cloudflare Tunnel).
  * Capabilities:
@@ -411,10 +411,13 @@ export function buildBridgeCorsHeaders(origin = '*', extra = {}) {
   return headers;
 }
 
-export function buildYtDlpExtractArgs(videoId, cookiesPath = '') {
+export function buildYtDlpExtractArgs(videoId, cookiesPath = '', { usePotAlways = false } = {}) {
   const args = [];
   if (cookiesPath) {
     args.push('--cookies', cookiesPath);
+  }
+  if (usePotAlways) {
+    args.push('--extractor-args', 'youtube:fetch_pot=always');
   }
   args.push(
     '--ignore-config',
@@ -767,11 +770,37 @@ export function createAltareYtBridgeServer(customConfig = {}) {
     : setInterval(recordTelemetrySample, SAMPLE_INTERVAL_MS);
   if (sampleTimer && typeof sampleTimer.unref === 'function') sampleTimer.unref();
 
+  const potPingUrl = String(customConfig.potPingUrl ?? env.POT_PING_URL ?? 'http://127.0.0.1:4416/ping').trim();
+  let potHealthCache = { active: false, checkedAtMs: 0 };
+  const POT_CACHE_TTL_MS = 30_000;
+
+  async function checkPotServerActive({ force = false } = {}) {
+    if (!potPingUrl) return false;
+    const now = Date.now();
+    if (!force && potHealthCache.checkedAtMs > 0 && now - potHealthCache.checkedAtMs < POT_CACHE_TTL_MS) {
+      return potHealthCache.active;
+    }
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 500);
+    let active = false;
+    try {
+      const r = await fetch(potPingUrl, { signal: ac.signal });
+      active = r.ok;
+    } catch {
+      active = false;
+    } finally {
+      clearTimeout(timer);
+    }
+    potHealthCache = { active, checkedAtMs: Date.now() };
+    return active;
+  }
+
   const extractFn =
     typeof customConfig.extractAudioUrl === 'function'
       ? customConfig.extractAudioUrl
       : async (videoId) => {
           const masterCookiesPath = getCachedCookiesPath();
+          const usePotAlways = await checkPotServerActive();
           const parseUrl = (stdout) =>
             String(stdout || '')
               .split(/\r?\n/)
@@ -781,7 +810,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           let primaryErrText = '';
           try {
             const execRes = await withReadOnlyCookiesCopy(masterCookiesPath, async (scratchCookies) => {
-              const args = buildYtDlpExtractArgs(videoId, scratchCookies);
+              const args = buildYtDlpExtractArgs(videoId, scratchCookies, { usePotAlways });
               return execFileAsync(ytBin, args, {
                 timeout: 15000,
                 maxBuffer: 1024 * 1024,
@@ -795,11 +824,11 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           }
 
           // When cookies are rejected/rotated, retry once without cookies so a PO-token provider
-          // (e.g. bgutil-ytdlp-pot-provider) or clean anonymous client can still serve public audio.
+          // (e.g. bgutil-pot) or clean anonymous client can still serve public audio.
           const primaryClassified = classifyYtDlpError(primaryErrText);
           if (masterCookiesPath && primaryClassified.isAuthIssue) {
             try {
-              const anonRes = await execFileAsync(ytBin, buildYtDlpExtractArgs(videoId, ''), {
+              const anonRes = await execFileAsync(ytBin, buildYtDlpExtractArgs(videoId, '', { usePotAlways }), {
                 timeout: 15000,
                 maxBuffer: 1024 * 1024,
               });
@@ -1018,6 +1047,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         cacheSize: urlCache.size,
         cacheItems: cacheItems.slice(-25).reverse(),
         secretConfigured: Boolean(secret),
+        potServerActive: potHealthCache.active,
       },
       cookies,
       history: historySamples.slice(),
@@ -1241,6 +1271,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           ok: ready,
           secretConfigured: Boolean(secret),
           cookiesReady: Boolean(activeCookies),
+          potReady: potHealthCache.active,
           cacheSize: urlCache.size,
           uptimeSec: Math.floor(process.uptime()),
           authAlertCode: lastAuthAlert?.code || null,
