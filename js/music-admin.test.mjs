@@ -20,6 +20,7 @@ import {
   sanitizeLogMessage,
   signAdminBridgeRequest,
   verifyAdminBridgeRequest,
+  withReadOnlyCookiesCopy,
 } from '../scripts/altare-yt-bridge.mjs';
 import {
   handleMusicAdminRequest,
@@ -207,6 +208,32 @@ describe('altare-yt-bridge HMAC admin & bounded telemetry', () => {
     assert.ok(!msg.includes('secret123'));
     assert.ok(!msg.includes('=abc'));
     assert.ok(!msg.includes('eyJhbGci'));
+  });
+
+  it('protects master cookies from yt-dlp in-place mutation using disposable scratch copy', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-cookie-guard-'));
+    const masterFile = path.join(tmpDir, 'c.txt');
+    const originalContent = buildSampleCookies();
+    fs.writeFileSync(masterFile, originalContent, 'utf8');
+
+    let usedScratchPath = '';
+    const result = await withReadOnlyCookiesCopy(
+      masterFile,
+      async (scratchPath) => {
+        usedScratchPath = scratchPath;
+        assert.notEqual(scratchPath, masterFile);
+        assert.equal(fs.readFileSync(scratchPath, 'utf8'), originalContent);
+        // Simulate yt-dlp overwriting/stripping cookies in place
+        fs.writeFileSync(scratchPath, '# stripped by yt-dlp\n', 'utf8');
+        return 'ok';
+      },
+      { tempDir: tmpDir }
+    );
+
+    assert.equal(result, 'ok');
+    assert.equal(fs.readFileSync(masterFile, 'utf8'), originalContent);
+    assert.equal(fs.existsSync(usedScratchPath), false);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('serves signed /admin/telemetry, /admin/test-extract, /admin/cookies & caps logs <= 150', async () => {

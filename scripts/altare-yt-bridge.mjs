@@ -217,25 +217,57 @@ export function verifyAdminBridgeRequest({
 }
 
 export function resolveCookiesPath(explicitPath = '') {
-  const candidates = [
-    explicitPath,
-    '/tmp/c',
-    '/root/c.txt',
-    '/c.txt',
-    './c.txt',
-  ].filter(Boolean);
+  const candidates = Array.from(
+    new Set([explicitPath, '/root/c.txt', '/tmp/c', '/c.txt', './c.txt'].filter(Boolean))
+  );
 
+  let firstExisting = '';
   for (const p of candidates) {
     try {
       const stat = fs.statSync(p);
-      if (stat.isFile() && stat.size > 32) {
+      if (!stat.isFile() || stat.size <= 32) continue;
+      if (!firstExisting) firstExisting = p;
+      const raw = fs.readFileSync(p, 'utf8');
+      const parsed = parseAndValidateNetscapeCookies(raw);
+      if (parsed.valid && (parsed.status === 'healthy' || parsed.status === 'expiring_soon')) {
         return p;
       }
     } catch {
       // Try next candidate
     }
   }
-  return '';
+  return firstExisting;
+}
+
+/**
+ * yt-dlp mutates the file passed via --cookies on exit (often stripping YouTube
+ * login cookies on datacenter IPs). Always pass a disposable 0600 copy so the
+ * master cookies file remains byte-for-byte intact.
+ */
+export async function withReadOnlyCookiesCopy(masterPath, fn, { tempDir = os.tmpdir() } = {}) {
+  const cleanMaster = String(masterPath || '').trim();
+  if (!cleanMaster) {
+    return fn('');
+  }
+  const scratchPath = path.join(
+    tempDir,
+    `yt-ck-${process.pid}-${crypto.randomBytes(6).toString('hex')}.txt`
+  );
+  fs.copyFileSync(cleanMaster, scratchPath);
+  try {
+    fs.chmodSync(scratchPath, 0o600);
+  } catch {
+    // Ignore chmod error on filesystems without POSIX perms
+  }
+  try {
+    return await fn(scratchPath);
+  } finally {
+    try {
+      fs.unlinkSync(scratchPath);
+    } catch {
+      // Ignore cleanup error if already removed
+    }
+  }
 }
 
 export function parseAndValidateNetscapeCookies(rawText = '', { nowSec = Math.floor(Date.now() / 1000) } = {}) {
@@ -635,11 +667,13 @@ export function createAltareYtBridgeServer(customConfig = {}) {
     typeof customConfig.extractAudioUrl === 'function'
       ? customConfig.extractAudioUrl
       : async (videoId) => {
-          const cookiesPath = resolveCookiesPath(configuredCookiesPath);
-          const args = buildYtDlpExtractArgs(videoId, cookiesPath);
-          const { stdout } = await execFileAsync(ytBin, args, {
-            timeout: 15000,
-            maxBuffer: 1024 * 1024,
+          const masterCookiesPath = resolveCookiesPath(configuredCookiesPath);
+          const { stdout } = await withReadOnlyCookiesCopy(masterCookiesPath, async (scratchCookies) => {
+            const args = buildYtDlpExtractArgs(videoId, scratchCookies);
+            return execFileAsync(ytBin, args, {
+              timeout: 15000,
+              maxBuffer: 1024 * 1024,
+            });
           });
           const line = String(stdout || '')
             .split(/\r?\n/)
@@ -770,7 +804,15 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             // Ignore backup write errors
           }
         }
-        fs.writeFileSync(target, String(rawCookiesText).replace(/\r\n/g, '\n'), 'utf8');
+        fs.writeFileSync(target, String(rawCookiesText).replace(/\r\n/g, '\n'), {
+          encoding: 'utf8',
+          mode: 0o600,
+        });
+        try {
+          fs.chmodSync(target, 0o600);
+        } catch {
+          // Ignore chmod error
+        }
         savedPaths.push(target);
       } catch {
         // Ignore read-only path
