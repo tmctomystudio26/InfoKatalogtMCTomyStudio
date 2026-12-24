@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Manifestudio Altare YT Audio Bridge (v142 — Zero-Dependency Node 22+ Agent)
+ * Manifestudio Altare YT Audio Bridge (v143 — Zero-Dependency Node 22+ Agent)
  *
  * Runs locally on the Altare VPS (bound to 127.0.0.1:8787 behind Cloudflare Tunnel).
  * Capabilities:
@@ -420,7 +420,6 @@ export function buildYtDlpExtractArgs(videoId, cookiesPath = '') {
     '--ignore-config',
     '--no-cache-dir',
     '--no-playlist',
-    '--no-warnings',
     '--socket-timeout',
     '8',
     '--retries',
@@ -773,7 +772,13 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       ? customConfig.extractAudioUrl
       : async (videoId) => {
           const masterCookiesPath = getCachedCookiesPath();
-          let stdout = '';
+          const parseUrl = (stdout) =>
+            String(stdout || '')
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .find((s) => /^https:\/\//i.test(s));
+
+          let primaryErrText = '';
           try {
             const execRes = await withReadOnlyCookiesCopy(masterCookiesPath, async (scratchCookies) => {
               const args = buildYtDlpExtractArgs(videoId, scratchCookies);
@@ -782,18 +787,35 @@ export function createAltareYtBridgeServer(customConfig = {}) {
                 maxBuffer: 1024 * 1024,
               });
             });
-            stdout = execRes?.stdout || '';
+            const line = parseUrl(execRes?.stdout);
+            if (line) return line;
+            primaryErrText = 'yt-dlp returned empty audio URL';
           } catch (err) {
-            throw new Error(extractYtDlpFailureText(err));
+            primaryErrText = extractYtDlpFailureText(err);
           }
-          const line = String(stdout || '')
-            .split(/\r?\n/)
-            .map((s) => s.trim())
-            .find((s) => /^https:\/\//i.test(s));
-          if (!line) {
-            throw new Error('yt-dlp returned empty audio URL');
+
+          // When cookies are rejected/rotated, retry once without cookies so a PO-token provider
+          // (e.g. bgutil-ytdlp-pot-provider) or clean anonymous client can still serve public audio.
+          const primaryClassified = classifyYtDlpError(primaryErrText);
+          if (masterCookiesPath && primaryClassified.isAuthIssue) {
+            try {
+              const anonRes = await execFileAsync(ytBin, buildYtDlpExtractArgs(videoId, ''), {
+                timeout: 15000,
+                maxBuffer: 1024 * 1024,
+              });
+              const anonLine = parseUrl(anonRes?.stdout);
+              if (anonLine) {
+                appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies`, {
+                  videoId,
+                });
+                return anonLine;
+              }
+            } catch {
+              // Preserve the primary cookie-rejection message so admin sees the real cause.
+            }
           }
-          return line;
+
+          throw new Error(primaryErrText);
         };
 
   const fetchUpstream = typeof customConfig.fetchUpstream === 'function' ? customConfig.fetchUpstream : fetch;

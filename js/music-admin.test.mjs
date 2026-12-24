@@ -688,6 +688,7 @@ describe('music-admin-core edge API & subdomain middleware', () => {
     assert.ok(args.includes('--no-cache-dir'));
     assert.ok(args.includes('--socket-timeout'));
     assert.ok(args.includes('--retries'));
+    assert.equal(args.includes('--no-warnings'), false);
 
     const stderrText = extractYtDlpFailureText({
       message: 'Command failed: /bin/yt --cookies /tmp/secret.txt',
