@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * Manifestudio Altare YT Audio Bridge (v139 — Zero-Dependency Node 22+ Agent)
+ * Manifestudio Altare YT Audio Bridge (v142 — Zero-Dependency Node 22+ Agent)
  *
  * Runs locally on the Altare VPS (bound to 127.0.0.1:8787 behind Cloudflare Tunnel).
  * Capabilities:
  *  - Full-length YouTube audio extraction (yt-dlp + spare cookies) & HTTP 206 Range streaming
- *  - HMAC-SHA256 signed /stream URL verification
+ *  - HMAC-SHA256 signed /stream & /prefetch URL verification
  *  - HMAC-SHA256 signed /admin/* telemetry, log viewer, cookies updater, probe & restart endpoints
  *  - Bounded ring-buffered logs & rolling metrics (auto-cleaning, zero disk/RAM bloat)
  */
@@ -417,16 +417,108 @@ export function buildYtDlpExtractArgs(videoId, cookiesPath = '') {
     args.push('--cookies', cookiesPath);
   }
   args.push(
-    '--js-runtimes',
-    'node',
+    '--ignore-config',
+    '--no-cache-dir',
     '--no-playlist',
     '--no-warnings',
+    '--socket-timeout',
+    '8',
+    '--retries',
+    '1',
+    '--js-runtimes',
+    'node',
     '-f',
     'ba[ext=m4a]/ba[acodec!=none]/ba',
     '-g',
     `https://www.youtube.com/watch?v=${videoId}`
   );
   return args;
+}
+
+export function extractYtDlpFailureText(err) {
+  const stderr = String(err?.stderr || '').trim();
+  const stdout = String(err?.stdout || '').trim();
+  const lines = `${stderr}\n${stdout}`
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const priorityLine =
+    lines.find((l) => /cookies are no longer valid|likely been rotated|sign in to confirm|not a bot|http error 429/i.test(l)) ||
+    lines.find((l) => /^ERROR:/i.test(l)) ||
+    lines.find((l) => /^WARNING:/i.test(l)) ||
+    lines[lines.length - 1] ||
+    String(err?.message || 'yt-dlp extraction failed').replace(/^Command failed:[^\n]*\n?/i, '').trim() ||
+    'yt-dlp extraction failed';
+
+  return sanitizeLogMessage(priorityLine);
+}
+
+export function classifyYtDlpError(rawError = '') {
+  const detail = sanitizeLogMessage(rawError || 'Extraction failed');
+  const lower = detail.toLowerCase();
+
+  if (/cookies are no longer valid|likely been rotated|cookies.*expired|cookie.*invalid/.test(lower)) {
+    return {
+      code: 'cookies_rotated',
+      title: 'Cookies Ditolak / Terotasi YouTube',
+      detail,
+      hint: 'YouTube menolak atau merotasi cookies akun ini. Ekspor ulang cookies segar dari tab Incognito (youtube.com/robots.txt) lalu unggah di tab Cookies & Akun.',
+      isAuthIssue: true,
+    };
+  }
+  if (/sign in to confirm|not a bot|confirm you.?re not a bot/.test(lower)) {
+    return {
+      code: 'bot_check',
+      title: 'Terkena Verifikasi Bot YouTube',
+      detail,
+      hint: 'YouTube meminta verifikasi login/bot untuk IP VPS ini. Perbarui cookies segar dari tab Incognito (youtube.com/robots.txt) atau gunakan akun sekunder.',
+      isAuthIssue: true,
+    };
+  }
+  if (/http error 429|too many requests|rate.?limit/.test(lower)) {
+    return {
+      code: 'rate_limited',
+      title: 'Batas Permintaan YouTube (HTTP 429)',
+      detail,
+      hint: 'Terlalu banyak permintaan dalam waktu singkat. Tunggu beberapa menit sebelum mencoba ekstrak ulang.',
+      isAuthIssue: false,
+    };
+  }
+  if (/cookies.*(missing|not found)|no such file.*cookie/.test(lower)) {
+    return {
+      code: 'cookies_missing',
+      title: 'File Cookies Tidak Ditemukan',
+      detail,
+      hint: 'Unggah file cookies Netscape .txt melalui form di tab Cookies & Akun.',
+      isAuthIssue: true,
+    };
+  }
+  if (/timed? ?out|etimedout|killed|sigterm/.test(lower)) {
+    return {
+      code: 'timeout',
+      title: 'Timeout Ekstraksi yt-dlp',
+      detail,
+      hint: 'Proses yt-dlp melewati batas waktu. Coba lagi dalam beberapa detik atau cek beban CPU VPS.',
+      isAuthIssue: false,
+    };
+  }
+  if (/video unavailable|private video|removed|not available in your country|age-restricted/.test(lower)) {
+    return {
+      code: 'unavailable',
+      title: 'Video Tidak Tersedia',
+      detail,
+      hint: 'Video ini privat, dihapus, atau dibatasi wilayah/umur. Coba tes dengan Video ID publik lain.',
+      isAuthIssue: false,
+    };
+  }
+  return {
+    code: 'extract_failed',
+    title: 'Ekstraksi Gagal',
+    detail,
+    hint: 'Periksa detail error yt-dlp di atas dan tab Log Terbatas untuk informasi lengkap.',
+    isAuthIssue: false,
+  };
 }
 
 export function sanitizeLogMessage(text = '') {
@@ -571,6 +663,19 @@ export function createAltareYtBridgeServer(customConfig = {}) {
   let totalLogAutoCleaned = 0;
   let lastCpuSnapshot = null;
   let lastBytesSnapshot = { atMs: Date.now(), bytes: 0 };
+  let lastAuthAlert = null;
+  let cookiesPathCache = { value: '', checkedAtMs: 0 };
+  const COOKIES_PATH_CACHE_TTL_MS = 15_000;
+
+  function getCachedCookiesPath({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && cookiesPathCache.checkedAtMs > 0 && now - cookiesPathCache.checkedAtMs < COOKIES_PATH_CACHE_TTL_MS) {
+      return cookiesPathCache.value;
+    }
+    const resolved = resolveCookiesPath(configuredCookiesPath);
+    cookiesPathCache = { value: resolved, checkedAtMs: now };
+    return resolved;
+  }
 
   const stats = {
     startedAtIso: new Date().toISOString(),
@@ -667,14 +772,20 @@ export function createAltareYtBridgeServer(customConfig = {}) {
     typeof customConfig.extractAudioUrl === 'function'
       ? customConfig.extractAudioUrl
       : async (videoId) => {
-          const masterCookiesPath = resolveCookiesPath(configuredCookiesPath);
-          const { stdout } = await withReadOnlyCookiesCopy(masterCookiesPath, async (scratchCookies) => {
-            const args = buildYtDlpExtractArgs(videoId, scratchCookies);
-            return execFileAsync(ytBin, args, {
-              timeout: 15000,
-              maxBuffer: 1024 * 1024,
+          const masterCookiesPath = getCachedCookiesPath();
+          let stdout = '';
+          try {
+            const execRes = await withReadOnlyCookiesCopy(masterCookiesPath, async (scratchCookies) => {
+              const args = buildYtDlpExtractArgs(videoId, scratchCookies);
+              return execFileAsync(ytBin, args, {
+                timeout: 15000,
+                maxBuffer: 1024 * 1024,
+              });
             });
-          });
+            stdout = execRes?.stdout || '';
+          } catch (err) {
+            throw new Error(extractYtDlpFailureText(err));
+          }
           const line = String(stdout || '')
             .split(/\r?\n/)
             .map((s) => s.trim())
@@ -725,12 +836,24 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           const oldestKey = urlCache.keys().next().value;
           if (oldestKey) urlCache.delete(oldestKey);
         }
+        lastAuthAlert = null;
         appendLog('info', 'extract', `Ekstrak audio berhasil (${latencyMs} ms)`, { videoId, latencyMs });
         return directUrl;
       } catch (err) {
         stats.ytDlpFailures += 1;
         stats.lastErrorAt = new Date().toISOString();
-        appendLog('error', 'extract', `Gagal ekstrak audio: ${err?.message || 'error'}`, {
+        const classified = classifyYtDlpError(err?.message || 'error');
+        if (classified.isAuthIssue || classified.code === 'rate_limited') {
+          lastAuthAlert = {
+            code: classified.code,
+            title: classified.title,
+            detail: classified.detail,
+            hint: classified.hint,
+            videoId,
+            atIso: stats.lastErrorAt,
+          };
+        }
+        appendLog('error', 'extract', `Gagal ekstrak audio (${classified.code}): ${classified.detail}`, {
           videoId,
           latencyMs: Date.now() - startedMs,
         });
@@ -745,7 +868,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
   }
 
   function buildCookiesSnapshot() {
-    const activePath = resolveCookiesPath(configuredCookiesPath);
+    const activePath = getCachedCookiesPath({ force: true });
     if (!activePath) {
       return {
         ready: false,
@@ -753,6 +876,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         sizeBytes: 0,
         updatedAtIso: null,
         parsed: parseAndValidateNetscapeCookies(''),
+        authAlert: lastAuthAlert,
       };
     }
     try {
@@ -765,6 +889,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         sizeBytes: stat.size,
         updatedAtIso: stat.mtime.toISOString(),
         parsed,
+        authAlert: lastAuthAlert,
       };
     } catch {
       return {
@@ -773,6 +898,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         sizeBytes: 0,
         updatedAtIso: null,
         parsed: parseAndValidateNetscapeCookies(''),
+        authAlert: lastAuthAlert,
       };
     }
   }
@@ -822,6 +948,8 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       return { ok: false, error: 'Tidak ada path cookies yang bisa ditulisi di VPS.' };
     }
     urlCache.clear();
+    lastAuthAlert = null;
+    cookiesPathCache = { value: savedPaths[0], checkedAtMs: Date.now() };
     appendLog('info', 'cookies', `Cookies diperbarui (${parsed.totalCookies} entri, ${savedPaths[0]})`);
     return { ok: true, savedPaths, cookies: buildCookiesSnapshot() };
   }
@@ -986,28 +1114,44 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             // Ignore
           }
           const upstreamMs = Date.now() - tUp;
+          const upOk = upRes.ok || upRes.status === 206;
           sendJson(
             res,
-            200,
+            upOk ? 200 : 422,
             {
-              ok: upRes.ok || upRes.status === 206,
+              ok: upOk,
               videoId: targetId,
               extractMs,
               upstreamMs,
               upstreamStatus: upRes.status,
               mime: mime || upRes.headers.get('content-type') || 'audio/mp4',
+              ...(upOk
+                ? { authAlert: null }
+                : {
+                    error: `Upstream GoogleVideo menolak HTTP ${upRes.status}`,
+                    errorCode: 'upstream_rejected',
+                    errorTitle: `Upstream HTTP ${upRes.status}`,
+                    hint: 'URL audio berhasil diekstrak tetapi ditolak server GoogleVideo. Coba ulangi atau perbarui cookies.',
+                    authAlert: lastAuthAlert,
+                  }),
             },
             corsOrigin
           );
         } catch (err) {
+          const classified = classifyYtDlpError(err?.message || 'Extraction failed');
+          // Use HTTP 422 (not 502) so Cloudflare Proxy preserves the JSON error body verbatim.
           sendJson(
             res,
-            502,
+            422,
             {
               ok: false,
               videoId: targetId,
               extractMs: Date.now() - t0,
-              error: sanitizeLogMessage(err?.message || 'Extraction failed'),
+              error: classified.detail,
+              errorCode: classified.code,
+              errorTitle: classified.title,
+              hint: classified.hint,
+              authAlert: lastAuthAlert,
             },
             corsOrigin
           );
@@ -1066,7 +1210,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
     if (reqUrl.pathname === '/health' || reqUrl.pathname === '/') {
       stats.healthChecks += 1;
-      const activeCookies = resolveCookiesPath(configuredCookiesPath);
+      const activeCookies = getCachedCookiesPath();
       const ready = Boolean(secret) && Boolean(activeCookies);
       sendJson(
         res,
@@ -1077,9 +1221,48 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           cookiesReady: Boolean(activeCookies),
           cacheSize: urlCache.size,
           uptimeSec: Math.floor(process.uptime()),
+          authAlertCode: lastAuthAlert?.code || null,
         },
         corsOrigin
       );
+      return;
+    }
+
+    if (reqUrl.pathname === '/prefetch') {
+      if (!secret) {
+        sendJson(res, 503, { ok: false, error: 'Bridge secret not configured' }, corsOrigin);
+        return;
+      }
+      const videoId = String(reqUrl.searchParams.get('v') || reqUrl.searchParams.get('videoId') || '').trim();
+      if (!isValidYouTubeVideoId(videoId)) {
+        sendJson(res, 400, { ok: false, error: 'Invalid videoId' }, corsOrigin);
+        return;
+      }
+      const auth = verifyBridgeToken({
+        videoId,
+        exp: reqUrl.searchParams.get('exp'),
+        sig: reqUrl.searchParams.get('sig'),
+        secret,
+      });
+      if (!auth.ok) {
+        sendJson(res, 403, { ok: false, error: `Forbidden (${auth.reason})` }, corsOrigin);
+        return;
+      }
+      const cached = urlCache.get(videoId);
+      if (cached && cached.url && cached.expiresAtMs - Date.now() > 180_000) {
+        sendJson(res, 200, { ok: true, status: 'cached', videoId }, corsOrigin);
+        return;
+      }
+      if (inflightExtracts.has(videoId)) {
+        sendJson(res, 202, { ok: true, status: 'inflight', videoId }, corsOrigin);
+        return;
+      }
+      if (inflightExtracts.size >= 2) {
+        sendJson(res, 202, { ok: true, status: 'busy', videoId }, corsOrigin);
+        return;
+      }
+      getCachedOrExtractAudioUrl(videoId).catch(() => {});
+      sendJson(res, 202, { ok: true, status: 'warming', videoId }, corsOrigin);
       return;
     }
 

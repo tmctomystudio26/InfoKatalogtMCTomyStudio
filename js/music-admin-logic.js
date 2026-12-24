@@ -202,8 +202,28 @@ export function deriveHealthSummary(payload = {}) {
   if (!payload.bridgeReachable) {
     return {
       tone: 'danger',
-      label: 'VPS Terputus (Failover Aktif)',
+      label: 'VPS / Tunnel Offline',
       detail: payload.bridgeError || 'Tunnel tidak merespons. Website otomatis memakai jalur fallback.',
+    };
+  }
+  const authAlert = payload.telemetry?.cookies?.authAlert;
+  if (
+    authAlert &&
+    (authAlert.code === 'cookies_rotated' ||
+      authAlert.code === 'bot_check' ||
+      authAlert.code === 'cookies_missing')
+  ) {
+    return {
+      tone: 'danger',
+      label: 'Cookies Ditolak YouTube',
+      detail: authAlert.hint || authAlert.detail || 'YouTube menolak cookies saat ekstraksi terakhir. Ekspor ulang cookies segar dari tab Incognito.',
+    };
+  }
+  if (authAlert && authAlert.code === 'rate_limited') {
+    return {
+      tone: 'warn',
+      label: 'YouTube Membatasi (HTTP 429)',
+      detail: authAlert.hint || 'Terlalu banyak permintaan sementara waktu. Tunggu beberapa menit sebelum mencoba lagi.',
     };
   }
   const cookieStatus = payload.telemetry?.cookies?.parsed?.status || 'missing';

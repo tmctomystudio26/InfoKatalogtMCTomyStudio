@@ -1,5 +1,5 @@
 /**
- * Frontend Controller for Manifestudio Music Bridge Operations Console (v139)
+ * Frontend Controller for Manifestudio Music Bridge Operations Console (v142)
  * Security boundary: session Bearer token stays strictly in JS memory (never localStorage).
  */
 
@@ -13,7 +13,7 @@ import {
   mergeLiveHistorySample,
   parseVideoIdOrUrl,
   validateCookiesUploadClient,
-} from './music-admin-logic.js?v=139';
+} from './music-admin-logic.js?v=142';
 
 const API_BASE = '/api/music-admin';
 const CSRF_HEADER = 'Manifestudio-Music-Admin';
@@ -413,9 +413,34 @@ function renderCookiesSection(cookies) {
     incomplete: ['Tidak Lengkap', 'ma-status-danger'],
     missing: ['Belum Ada', 'ma-status-danger'],
   };
-  const [label, cls] = statusMap[parsed.status] || ['Tidak Diketahui', 'ma-status-warn'];
-  badge.textContent = label;
-  badge.className = `${cls} tabular`;
+  const authAlertEl = $('cookies-auth-alert');
+  const authAlert = cookies?.authAlert;
+  if (authAlertEl) {
+    if (authAlert) {
+      const whenText = authAlert.atIso ? new Date(authAlert.atIso).toLocaleTimeString('id-ID') : '';
+      const header = [authAlert.title || 'Peringatan Cookies', authAlert.videoId ? `(${authAlert.videoId})` : '', whenText]
+        .filter(Boolean)
+        .join(' · ');
+      authAlertEl.textContent = `${header}\n${authAlert.detail || ''}\nSaran: ${authAlert.hint || 'Perbarui cookies segar dari tab Incognito.'}`;
+      authAlertEl.style.whiteSpace = 'pre-line';
+      authAlertEl.hidden = false;
+    } else {
+      authAlertEl.hidden = true;
+      authAlertEl.textContent = '';
+    }
+  }
+
+  if (authAlert && (authAlert.code === 'cookies_rotated' || authAlert.code === 'bot_check' || authAlert.code === 'cookies_missing')) {
+    badge.textContent = 'Ditolak YouTube';
+    badge.className = 'ma-status-danger tabular';
+  } else if (authAlert && authAlert.code === 'rate_limited') {
+    badge.textContent = 'Limit HTTP 429';
+    badge.className = 'ma-status-warn tabular';
+  } else {
+    const [label, cls] = statusMap[parsed.status] || ['Tidak Diketahui', 'ma-status-warn'];
+    badge.textContent = label;
+    badge.className = `${cls} tabular`;
+  }
 
   $('cookies-path').textContent = cookies.path || 'Belum terdeteksi';
   $('cookies-meta').textContent = cookies.sizeBytes
@@ -611,9 +636,15 @@ function bindEvents() {
     btn.disabled = true;
     const res = await apiRequest('test-extract', { method: 'POST', body: { videoId: vid } });
     btn.disabled = false;
-    resBox.textContent = res.ok
-      ? `SUKSES (${res.data.videoId}): yt-dlp ${res.data.extractMs} ms · Upstream HTTP ${res.data.upstreamStatus} (${res.data.upstreamMs} ms) · Edge-VPS ${res.data.edgeToVpsMs} ms · ${res.data.mime}`
-      : `GAGAL: ${res.data?.error || 'Ekstraksi gagal'}`;
+    resBox.style.whiteSpace = 'pre-line';
+    if (res.ok) {
+      resBox.textContent = `SUKSES (${res.data.videoId}): yt-dlp ${res.data.extractMs} ms · Upstream HTTP ${res.data.upstreamStatus} (${res.data.upstreamMs} ms) · Edge-VPS ${res.data.edgeToVpsMs} ms · ${res.data.mime}`;
+    } else {
+      const heading = res.data?.errorTitle ? `GAGAL [${res.data.errorTitle}]` : 'GAGAL';
+      const detail = res.data?.error || `HTTP ${res.status || 0} (Ekstraksi gagal)`;
+      const hintLine = res.data?.hint ? `\nSaran: ${res.data.hint}` : '';
+      resBox.textContent = `${heading}: ${detail}${hintLine}`;
+    }
     fetchTelemetry({ silent: true });
   });
 

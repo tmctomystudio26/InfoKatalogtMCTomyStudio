@@ -3535,6 +3535,28 @@ export function initMusicPlayer() {
 
   let prewarmLoopRunning = false;
   let prewarmPendingTrigger = false;
+  const prefetchedBridgeIds = new Map();
+  const BRIDGE_PREFETCH_TTL_MS = 12 * 60 * 1000;
+
+  function triggerBridgePrefetchQuietly(streamUrl, videoId = '') {
+    if (!streamUrl || !isYoutubeBridgeStreamUrl(streamUrl)) return;
+    const key = String(videoId || streamUrl).trim();
+    const now = Date.now();
+    const prevAt = prefetchedBridgeIds.get(key) || 0;
+    if (now - prevAt < BRIDGE_PREFETCH_TTL_MS) return;
+    prefetchedBridgeIds.set(key, now);
+    if (prefetchedBridgeIds.size > 60) {
+      const oldest = prefetchedBridgeIds.keys().next().value;
+      if (oldest) prefetchedBridgeIds.delete(oldest);
+    }
+    try {
+      const parsed = new URL(streamUrl);
+      parsed.pathname = parsed.pathname.replace(/\/stream\/?$/, '/prefetch');
+      fetch(parsed.toString(), { method: 'GET', mode: 'cors', credentials: 'omit' }).catch(() => {});
+    } catch {
+      // Ignore malformed URL
+    }
+  }
 
   function propagateResolvedStreamToPools(targetTrack, resolvedUrl) {
     if (!targetTrack || !resolvedUrl || failedStreamUrls.has(resolvedUrl)) return;
@@ -3580,6 +3602,8 @@ export function initMusicPlayer() {
             limit: 6,
           });
           // Serialized spaced prewarm (1 worker) so Audius never throws 429 rate-limit spikes
+          // Only trigger VPS yt-dlp /prefetch for the top 2 upcoming youtube-bridge tracks to avoid bot pressure.
+          let bridgePrefetchBudget = 2;
           for (const cand of candidates) {
             if (!cand) continue;
             if (activeUserResolveCount > 0) {
@@ -3590,6 +3614,10 @@ export function initMusicPlayer() {
             hydrateTrackStreamFromCache(cand);
             if (cand.streamUrl && !failedStreamUrls.has(cand.streamUrl)) {
               propagateResolvedStreamToPools(cand, cand.streamUrl);
+              if (bridgePrefetchBudget > 0 && isYoutubeBridgeStreamUrl(cand.streamUrl)) {
+                triggerBridgePrefetchQuietly(cand.streamUrl, cand.videoId || cand.id);
+                bridgePrefetchBudget -= 1;
+              }
               continue;
             }
             const resolved = await resolveBackgroundStreamForTrack(cand, {
@@ -3598,6 +3626,10 @@ export function initMusicPlayer() {
             }).catch(() => '');
             if (resolved) {
               propagateResolvedStreamToPools(cand, resolved);
+              if (bridgePrefetchBudget > 0 && isYoutubeBridgeStreamUrl(resolved)) {
+                triggerBridgePrefetchQuietly(resolved, cand.videoId || cand.id);
+                bridgePrefetchBudget -= 1;
+              }
             }
             await new Promise((r) => setTimeout(r, 380));
           }

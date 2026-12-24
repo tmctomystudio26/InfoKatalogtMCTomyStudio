@@ -21,7 +21,7 @@
         <a href="./music-admin.html" class="ma-brand">Music Bridge Console</a>
 
         <div class="ma-topnav" id="ma-topnav" hidden>
-          <span class="ma-meta-line tabular" id="ma-top-status-text">Bridge Operations Console · v139</span>
+          <span class="ma-meta-line tabular" id="ma-top-status-text">Bridge Operations Console · v142</span>
         </div>
 
         <div class="ma-top-actions">
@@ -287,6 +287,7 @@
                 <div class="ma-kv-item"><dt>Kunci Autentikasi Terdeteksi</dt><dd id="cookies-keys-ok" class="tabular">-</dd></div>
                 <div class="ma-kv-item"><dt>Kunci Tidak Ada</dt><dd id="cookies-keys-missing" class="tabular">-</dd></div>
               </div>
+              <div id="cookies-auth-alert" class="ma-notice" style="margin-top: 12px" hidden></div>
             </div>
 
             <div class="ma-surface">
@@ -359,15 +360,11 @@
                 <button type="button" class="ma-btn ma-btn-sm" id="ma-copy-startup-btn">Salin Perintah</button>
               </div>
               <p class="ma-meta-line" style="margin-bottom: 8px">
-                1. Jalankan perintah ini di Console Altare untuk update ke versi konsol v139 + pasang auto-heal watchdog:
+                1. Jalankan perintah 1 baris ini di Console Altare untuk update bridge ke versi v142 &amp; jalankan watchdog:
               </p>
-              <pre class="ma-code-block" id="ma-startup-code">U=https://raw.githubusercontent.com/tmctomystudio26
-U=$U/InfoKatalogtMCTomyStudio/main/scripts
-curl -fsSL "$U/altare-yt-bridge.mjs" -o /root/b.mjs
-curl -fsSL "$U/altare-startup.sh" -o /root/run.sh
-chmod +x /root/b.mjs /root/run.sh</pre>
+              <pre class="ma-code-block" id="ma-startup-code">curl -fsSL https://raw.githubusercontent.com/tmctomystudio26/InfoKatalogtMCTomyStudio/main/scripts/altare-yt-bridge.mjs -o /root/b.mjs &amp;&amp; pkill -f 'b.mjs' || true; sleep 2; bash /root/keep.sh</pre>
               <p class="ma-desc" style="margin-top: 10px">
-                2. Di panel Altare menu <strong>Startup</strong>, isi Startup Command dengan: <strong class="tabular">bash /root/run.sh</strong> (otomatis menyalakan ulang bridge &amp; tunnel jika kontainer restart).
+                2. Karena Altare Sandbox mengunci Startup Command ke <strong class="tabular">./.sandbox/start.sh</strong>, pastikan menu <strong>Schedules → YT Bridge KeepAlive</strong> berisi task <strong class="tabular">bash /root/keep.sh</strong> agar bridge otomatis hidup kembali setelah restart kontainer.
               </p>
             </div>
           </div>
@@ -504,6 +501,6 @@ bash setup.sh</pre>
 
     <div id="ma-toast" class="ma-toast" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/music-admin.js?v=140"></script>
+    <script type="module" src="./js/music-admin.js?v=142"></script>
   </body>
 </html>

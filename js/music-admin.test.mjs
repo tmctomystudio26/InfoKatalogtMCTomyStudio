@@ -15,7 +15,10 @@ import {
   validateCookiesUploadClient,
 } from './music-admin-logic.js';
 import {
+  buildYtDlpExtractArgs,
+  classifyYtDlpError,
   createAltareYtBridgeServer,
+  extractYtDlpFailureText,
   parseAndValidateNetscapeCookies,
   sanitizeLogMessage,
   signAdminBridgeRequest,
@@ -32,6 +35,7 @@ import {
   isMusicAdminHostname,
 } from '../functions/_middleware.js';
 import {
+  buildSignedBridgeStreamUrl,
   checkYtBridgeAvailability,
   resetBridgeHealthCache,
 } from '../functions/api/yt-music.js';
@@ -676,5 +680,209 @@ describe('music-admin-core edge API & subdomain middleware', () => {
     const resetJson = await resetRes.json();
     assert.equal(resetJson.security.hasCustomPassword, false);
     assert.equal(await kv.get('music_admin:custom_password:v1'), null);
+  });
+
+  it('classifies yt-dlp failures accurately, preserves fast flags, and exposes VPS offline/authAlert summaries', () => {
+    const args = buildYtDlpExtractArgs('rsaOSb73mO0', '/tmp/ck.txt');
+    assert.ok(args.includes('--ignore-config'));
+    assert.ok(args.includes('--no-cache-dir'));
+    assert.ok(args.includes('--socket-timeout'));
+    assert.ok(args.includes('--retries'));
+
+    const stderrText = extractYtDlpFailureText({
+      message: 'Command failed: /bin/yt --cookies /tmp/secret.txt',
+      stderr:
+        'WARNING: [youtube:tab] The provided YouTube account cookies are no longer valid. They have likely been rotated in the browser as a security measure.\nERROR: Sign in to confirm you’re not a bot',
+    });
+    assert.match(stderrText, /cookies are no longer valid/i);
+    assert.equal(stderrText.includes('/tmp/secret.txt'), false);
+
+    const rotated = classifyYtDlpError(stderrText);
+    assert.equal(rotated.code, 'cookies_rotated');
+    assert.equal(rotated.isAuthIssue, true);
+    assert.ok(rotated.hint.includes('Incognito'));
+
+    const bot = classifyYtDlpError('ERROR: Sign in to confirm you are not a bot');
+    assert.equal(bot.code, 'bot_check');
+    assert.equal(bot.isAuthIssue, true);
+
+    const limited = classifyYtDlpError('ERROR: HTTP Error 429: Too Many Requests');
+    assert.equal(limited.code, 'rate_limited');
+    assert.equal(limited.isAuthIssue, false);
+
+    const offline = deriveHealthSummary({
+      bridgeConfigured: true,
+      bridgeReachable: false,
+      bridgeError: 'HTTP 530',
+    });
+    assert.equal(offline.tone, 'danger');
+    assert.equal(offline.label, 'VPS / Tunnel Offline');
+
+    const rejected = deriveHealthSummary({
+      bridgeConfigured: true,
+      bridgeReachable: true,
+      telemetry: {
+        cookies: {
+          parsed: { status: 'healthy' },
+          authAlert: { code: 'cookies_rotated', hint: 'Ekspor ulang dari Incognito.' },
+        },
+      },
+    });
+    assert.equal(rejected.tone, 'danger');
+    assert.equal(rejected.label, 'Cookies Ditolak YouTube');
+
+    const throttled = deriveHealthSummary({
+      bridgeConfigured: true,
+      bridgeReachable: true,
+      telemetry: {
+        cookies: {
+          parsed: { status: 'healthy' },
+          authAlert: { code: 'rate_limited', hint: 'Tunggu sebentar.' },
+        },
+      },
+    });
+    assert.equal(throttled.tone, 'warn');
+    assert.equal(throttled.label, 'YouTube Membatasi (HTTP 429)');
+  });
+
+  it('returns HTTP 422 with real error details, tracks/clears authAlert, and supports signed /prefetch', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ma-v142-'));
+    const cookiesFile = path.join(tmpDir, 'c.txt');
+    fs.writeFileSync(cookiesFile, buildSampleCookies(), 'utf8');
+
+    let shouldFail = true;
+    const bridge = createAltareYtBridgeServer({
+      secret: 'test-v142-secret-key',
+      port: 0,
+      host: '127.0.0.1',
+      cookiesPath: cookiesFile,
+      disableSampleTimer: true,
+      extractAudioUrl: async (videoId) => {
+        if (shouldFail) {
+          throw new Error(
+            'WARNING: The provided YouTube account cookies are no longer valid. They have likely been rotated.'
+          );
+        }
+        return `https://rr1---sn.googlevideo.com/videoplayback?id=${videoId}&mime=audio/mp4`;
+      },
+      fetchUpstream: async () => new Response('audio', { status: 206, headers: { 'content-type': 'audio/mp4' } }),
+    });
+
+    const { host, port } = await bridge.start();
+    const baseUrl = `http://${host}:${port}`;
+    try {
+      // 1. Failing /admin/test-extract returns HTTP 422 (NOT 502) and sets cookies.authAlert
+      const body1 = JSON.stringify({ videoId: 'rsaOSb73mO0' });
+      const h1 = await signAdminBridgeHeaders({
+        method: 'POST',
+        pathname: '/admin/test-extract',
+        bodyText: body1,
+        secret: 'test-v142-secret-key',
+      });
+      const probeFail = await fetch(`${baseUrl}/admin/test-extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...h1 },
+        body: body1,
+      });
+      assert.equal(probeFail.status, 422);
+      const probeFailJson = await probeFail.json();
+      assert.equal(probeFailJson.ok, false);
+      assert.equal(probeFailJson.errorCode, 'cookies_rotated');
+      assert.match(probeFailJson.error, /cookies are no longer valid/i);
+      assert.ok(probeFailJson.hint);
+      assert.equal(probeFailJson.authAlert.code, 'cookies_rotated');
+
+      // 2. Telemetry exposes authAlert
+      const ht = await signAdminBridgeHeaders({
+        method: 'GET',
+        pathname: '/admin/telemetry',
+        secret: 'test-v142-secret-key',
+      });
+      const telRes = await fetch(`${baseUrl}/admin/telemetry`, { headers: ht });
+      const telJson = await telRes.json();
+      assert.equal(telJson.cookies.authAlert.code, 'cookies_rotated');
+
+      // 3. Successful extract clears authAlert
+      shouldFail = false;
+      const h2 = await signAdminBridgeHeaders({
+        method: 'POST',
+        pathname: '/admin/test-extract',
+        bodyText: body1,
+        secret: 'test-v142-secret-key',
+      });
+      const probeOk = await fetch(`${baseUrl}/admin/test-extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...h2 },
+        body: body1,
+      });
+      assert.equal(probeOk.status, 200);
+      const probeOkJson = await probeOk.json();
+      assert.equal(probeOkJson.ok, true);
+      assert.equal(probeOkJson.authAlert, null);
+
+      // 4. Signed /prefetch returns 200 cached for already-extracted videoId, 202 warming for new ID, and 403 for invalid sig
+      const badPrefetch = await fetch(`${baseUrl}/prefetch?v=rsaOSb73mO0&exp=9999999999&sig=bad`);
+      assert.equal(badPrefetch.status, 403);
+
+      const cachedStreamUrl = await buildSignedBridgeStreamUrl({
+        bridgeUrl: baseUrl,
+        videoId: 'rsaOSb73mO0',
+        secret: 'test-v142-secret-key',
+      });
+      const cachedPrefetch = await fetch(cachedStreamUrl.replace('/stream?', '/prefetch?'));
+      assert.equal(cachedPrefetch.status, 200);
+      assert.equal((await cachedPrefetch.json()).status, 'cached');
+
+      const newStreamUrl = await buildSignedBridgeStreamUrl({
+        bridgeUrl: baseUrl,
+        videoId: 'dQw4w9WgXcQ',
+        secret: 'test-v142-secret-key',
+      });
+      const warmPrefetch = await fetch(newStreamUrl.replace('/stream?', '/prefetch?'));
+      assert.equal(warmPrefetch.status, 202);
+      assert.equal((await warmPrefetch.json()).status, 'warming');
+
+      // 5. Edge proxy maps reachable 502 with JSON body to 422 so Cloudflare never strips the message
+      const kv = makeKvMock();
+      const env = {
+        STORE_ACCESS_KV: kv,
+        YT_BRIDGE_URL: 'https://audio.manifestudio.my.id',
+        YT_BRIDGE_SECRET: 'bridge-secret-xyz-123',
+      };
+      const loginRes = await handleMusicAdminRequest(
+        new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'Manifestudio-Music-Admin',
+          },
+          body: JSON.stringify({ password: 'bridge-secret-xyz-123' }),
+        }),
+        env
+      );
+      const { token } = await loginRes.json();
+      const edgeProbe = await handleMusicAdminRequest(
+        new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=test-extract', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'Manifestudio-Music-Admin',
+          },
+          body: JSON.stringify({ videoId: 'rsaOSb73mO0' }),
+        }),
+        env,
+        {
+          fetchImpl: async () =>
+            new Response(JSON.stringify({ ok: false, error: 'Cookies rotated real error' }), { status: 502 }),
+        }
+      );
+      assert.equal(edgeProbe.status, 422);
+      const edgeProbeJson = await edgeProbe.json();
+      assert.equal(edgeProbeJson.error, 'Cookies rotated real error');
+    } finally {
+      await bridge.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

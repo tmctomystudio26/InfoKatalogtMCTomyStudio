@@ -827,12 +827,20 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
       fetchImpl,
       timeoutMs: 18000,
     });
+    const ok = Boolean(bridgeRes.reachable && bridgeRes.data?.ok);
+    const outStatus = ok
+      ? 200
+      : bridgeRes.reachable && bridgeRes.data
+        ? bridgeRes.status >= 500 || !bridgeRes.status
+          ? 422
+          : bridgeRes.status
+        : 502;
     return adminJsonResponse(request, {
-      ok: Boolean(bridgeRes.reachable && bridgeRes.data?.ok),
+      ok,
       edgeToVpsMs: bridgeRes.latencyMs,
       ...(bridgeRes.data || {}),
       error: bridgeRes.data?.error || bridgeRes.error || null,
-    }, bridgeRes.reachable && bridgeRes.data?.ok ? 200 : bridgeRes.status || 502);
+    }, outStatus);
   }
 
   if (action === 'probe-stream-url') {
