@@ -19,8 +19,10 @@ import {
   buildYtDlpExtractArgs,
   classifyYtDlpError,
   createAltareYtBridgeServer,
+  extractFetchErrorMessage,
   extractYtDlpFailureText,
   parseAndValidateNetscapeCookies,
+  parseCurlHeaderBlock,
   sanitizeLogMessage,
   signAdminBridgeRequest,
   verifyAdminBridgeRequest,
@@ -988,5 +990,29 @@ describe('music-admin-core edge API & subdomain middleware', () => {
     const bad = normalizeCookiesInputToNetscape('not-cookies-at-all');
     assert.equal(bad.ok, false);
     assert.equal(bad.error.includes('not-cookies-at-all'), false);
+  });
+
+  it('parses curl response header blocks and surfaces fetch cause details (v146)', () => {
+    const parsed = parseCurlHeaderBlock(
+      'HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Length: 1024\r\nContent-Range: bytes 0-1023/4764623'
+    );
+    assert.equal(parsed.status, 206);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.headers.get('content-type'), 'audio/mp4');
+    assert.equal(parsed.headers.get('content-length'), '1024');
+    assert.equal(parsed.headers.get('content-range'), 'bytes 0-1023/4764623');
+
+    const redirect = parseCurlHeaderBlock(
+      'HTTP/1.1 302 Found\r\nLocation: https://rr1---sn-test.googlevideo.com/videoplayback'
+    );
+    assert.equal(redirect.status, 302);
+    assert.equal(redirect.ok, false);
+    assert.ok(redirect.headers.has('location'));
+
+    const err = new Error('fetch failed');
+    err.cause = { code: 'ETIMEDOUT', message: 'connect ETIMEDOUT' };
+    const formatted = extractFetchErrorMessage(err);
+    assert.match(formatted, /fetch failed/);
+    assert.match(formatted, /ETIMEDOUT/);
   });
 });

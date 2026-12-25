@@ -1,24 +1,24 @@
 #!/usr/bin/env node
 /**
- * Manifestudio Altare YT Audio Bridge (v145 — Zero-Dependency Node 22+ Agent)
+ * Manifestudio Altare YT Audio Bridge (v146 — Zero-Dependency Node 22+ Agent)
  *
  * Runs locally on the Altare VPS (bound to 127.0.0.1:8787 behind Cloudflare Tunnel).
  * Capabilities:
  *  - Full-length YouTube audio extraction (yt-dlp + spare cookies) & HTTP 206 Range streaming
- *  - Optional local bgutil-pot + Cloudflare WARP IPv4 (tv_simply) fallback for public tracks
+ *  - Optional local bgutil-pot + Cloudflare WARP IPv4 (tv_simply) fallback with matched SOCKS5 streaming
  *  - HMAC-SHA256 signed /stream & /prefetch URL verification
  *  - HMAC-SHA256 signed /admin/* telemetry, log viewer, cookies updater, probe & restart endpoints
  *  - Bounded ring-buffered logs & rolling metrics (auto-cleaning, zero disk/RAM bloat)
  */
 
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -453,6 +453,41 @@ export function buildYtDlpExtractArgs(
   return args;
 }
 
+export function parseCurlHeaderBlock(rawBlock = '') {
+  const lines = String(rawBlock || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const statusLine = lines[0] || '';
+  const m = statusLine.match(/^HTTP\/[0-9.]+\s+(\d{3})/i);
+  const status = m ? Number(m[1]) : 0;
+  const headers = new Headers();
+  for (let i = 1; i < lines.length; i += 1) {
+    const colon = lines[i].indexOf(':');
+    if (colon <= 0) continue;
+    const key = lines[i].slice(0, colon).trim();
+    const val = lines[i].slice(colon + 1).trim();
+    if (key) {
+      try {
+        headers.set(key, val);
+      } catch {
+        // Ignore invalid header names/values
+      }
+    }
+  }
+  return { status, ok: status >= 200 && status < 300, headers };
+}
+
+export function extractFetchErrorMessage(err) {
+  const base = String(err?.message || 'fetch failed').trim();
+  const causeCode = String(err?.cause?.code || '').trim();
+  const causeMsg = String(err?.cause?.message || '').trim();
+  const parts = [base];
+  if (causeCode && !base.includes(causeCode)) parts.push(causeCode);
+  if (causeMsg && causeMsg !== base && !base.includes(causeMsg)) parts.push(causeMsg);
+  return parts.join(' — ');
+}
+
 export function extractYtDlpFailureText(err) {
   const stderr = String(err?.stderr || '').trim();
   const stdout = String(err?.stdout || '').trim();
@@ -817,6 +852,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
   let warpHealthCache = { active: false, checkedAtMs: 0 };
   const WARP_CACHE_TTL_MS = 30_000;
   const fallbackAlertByVideoId = new Map();
+  const viaWarpByVideoId = new Map();
 
   function parseProxyHostPort(rawProxyUrl) {
     try {
@@ -858,6 +894,153 @@ export function createAltareYtBridgeServer(customConfig = {}) {
     });
   }
 
+  function curlUpstreamFetch(targetUrl, { method = 'GET', headers = {}, proxyUrl = '', signal } = {}) {
+    return new Promise((resolve, reject) => {
+      const args = [
+        '-sS',
+        '-L',
+        '--max-redirs',
+        '6',
+        '--connect-timeout',
+        '8',
+        '--max-time',
+        '300',
+        '-D',
+        '-',
+      ];
+      if (proxyUrl) {
+        const target = parseProxyHostPort(proxyUrl);
+        if (target) {
+          args.push('--socks5', `${target.host}:${target.port}`);
+        }
+      } else {
+        args.push('-4');
+      }
+      if (method === 'HEAD') {
+        args.push('-I');
+      }
+      for (const [k, v] of Object.entries(headers || {})) {
+        const cleanVal = String(v ?? '').replace(/[\r\n]+/g, '').trim();
+        if (!cleanVal) continue;
+        args.push('-H', `${k}: ${cleanVal}`);
+      }
+      args.push(targetUrl);
+
+      const child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const bodyPass = new PassThrough();
+      let headerBuf = Buffer.alloc(0);
+      let headerDone = false;
+      let settled = false;
+      let stderrText = '';
+
+      const onAbort = () => {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Ignore
+        }
+        bodyPass.destroy();
+        if (!settled) {
+          settled = true;
+          const abortErr = new Error('The operation was aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        }
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const cleanupSignal = () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+      };
+
+      const findHeaderEnd = (buf) => {
+        const crlf = buf.indexOf('\r\n\r\n');
+        if (crlf !== -1) return { idx: crlf, sepLen: 4 };
+        const lf = buf.indexOf('\n\n');
+        if (lf !== -1) return { idx: lf, sepLen: 2 };
+        return null;
+      };
+
+      child.stderr.on('data', (chunk) => {
+        if (stderrText.length < 1024) stderrText += chunk.toString('utf8');
+      });
+
+      child.stdout.on('data', (chunk) => {
+        if (headerDone) {
+          bodyPass.write(chunk);
+          return;
+        }
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        while (!headerDone) {
+          const endInfo = findHeaderEnd(headerBuf);
+          if (!endInfo) {
+            if (headerBuf.length > 64 * 1024) {
+              headerDone = true;
+              settled = true;
+              cleanupSignal();
+              child.kill('SIGTERM');
+              reject(new Error('curl header block exceeded 64KB'));
+            }
+            return;
+          }
+          const rawBlock = headerBuf.subarray(0, endInfo.idx).toString('latin1');
+          headerBuf = headerBuf.subarray(endInfo.idx + endInfo.sepLen);
+          const parsed = parseCurlHeaderBlock(rawBlock);
+          if (!parsed.status) continue;
+          const isIntermediate =
+            (parsed.status >= 100 && parsed.status < 200) ||
+            (parsed.status >= 300 && parsed.status < 400 && parsed.headers.has('location'));
+          if (isIntermediate) continue;
+
+          headerDone = true;
+          settled = true;
+          const webBody = method === 'HEAD' ? null : Readable.toWeb(bodyPass);
+          if (method !== 'HEAD' && headerBuf.length > 0) {
+            bodyPass.write(headerBuf);
+          }
+          headerBuf = Buffer.alloc(0);
+          resolve({
+            status: parsed.status,
+            ok: parsed.ok,
+            headers: parsed.headers,
+            body: webBody,
+          });
+          if (method === 'HEAD') {
+            bodyPass.end();
+          }
+        }
+      });
+
+      child.on('error', (err) => {
+        cleanupSignal();
+        bodyPass.destroy(err);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+
+      child.on('close', (code) => {
+        cleanupSignal();
+        if (!settled) {
+          settled = true;
+          const detail = stderrText.trim() || `curl exited with code ${code}`;
+          reject(new Error(detail));
+          bodyPass.destroy();
+          return;
+        }
+        bodyPass.end();
+      });
+    });
+  }
+
   const extractFn =
     typeof customConfig.extractAudioUrl === 'function'
       ? customConfig.extractAudioUrl
@@ -886,6 +1069,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
               const line = parseUrl(execRes?.stdout);
               if (line) {
                 fallbackAlertByVideoId.delete(videoId);
+                viaWarpByVideoId.set(videoId, false);
                 return line;
               }
               primaryErrText = 'yt-dlp returned empty audio URL';
@@ -915,6 +1099,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
                 const warpLine = parseUrl(warpRes?.stdout);
                 if (warpLine) {
                   fallbackAlertByVideoId.set(videoId, primaryClassified);
+                  viaWarpByVideoId.set(videoId, true);
                   appendLog(
                     'warn',
                     'extract',
@@ -937,6 +1122,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
                 const anonLine = parseUrl(anonRes?.stdout);
                 if (anonLine) {
                   fallbackAlertByVideoId.set(videoId, primaryClassified);
+                  viaWarpByVideoId.set(videoId, false);
                   appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies`, {
                     videoId,
                   });
@@ -949,10 +1135,28 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           }
 
           fallbackAlertByVideoId.delete(videoId);
+          viaWarpByVideoId.delete(videoId);
           throw new Error(primaryErrText);
         };
 
-  const fetchUpstream = typeof customConfig.fetchUpstream === 'function' ? customConfig.fetchUpstream : fetch;
+  const hasCustomFetchUpstream = typeof customConfig.fetchUpstream === 'function';
+  const fetchUpstream = hasCustomFetchUpstream ? customConfig.fetchUpstream : fetch;
+
+  async function fetchUpstreamSmart(targetUrl, opts = {}, { viaWarp = false } = {}) {
+    if (hasCustomFetchUpstream) {
+      return fetchUpstream(targetUrl, opts);
+    }
+    if (viaWarp && warpProxyUrl) {
+      return curlUpstreamFetch(targetUrl, { ...opts, proxyUrl: warpProxyUrl });
+    }
+    try {
+      return await fetch(targetUrl, opts);
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      // Altare container Node.js fetch() can hit dual-stack/IPv6 ETIMEDOUT on GoogleVideo redirects.
+      return curlUpstreamFetch(targetUrl, { ...opts, proxyUrl: '' });
+    }
+  }
 
   async function getCachedOrExtractAudioUrl(videoId, { forceRefresh = false } = {}) {
     if (!forceRefresh && urlCache.has(videoId)) {
@@ -987,7 +1191,9 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         const urlExp = extractGoogleVideoExpiryMs(directUrl);
         const maxCacheMs = 3 * 60 * 60 * 1000;
         const expiresAtMs = urlExp > now ? Math.min(urlExp, now + maxCacheMs) : now + maxCacheMs;
-        urlCache.set(videoId, { url: directUrl, savedAtMs: now, expiresAtMs });
+        const viaWarp = Boolean(viaWarpByVideoId.get(videoId));
+        viaWarpByVideoId.delete(videoId);
+        urlCache.set(videoId, { url: directUrl, savedAtMs: now, expiresAtMs, viaWarp });
         if (urlCache.size > 400) {
           const oldestKey = urlCache.keys().next().value;
           if (oldestKey) urlCache.delete(oldestKey);
@@ -1006,7 +1212,10 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         } else {
           lastAuthAlert = null;
         }
-        appendLog('info', 'extract', `Ekstrak audio berhasil (${latencyMs} ms)`, { videoId, latencyMs });
+        appendLog('info', 'extract', `Ekstrak audio berhasil (${latencyMs} ms${viaWarp ? ' · WARP' : ''})`, {
+          videoId,
+          latencyMs,
+        });
         return directUrl;
       } catch (err) {
         stats.ytDlpFailures += 1;
@@ -1274,11 +1483,16 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           } catch {
             // Ignore
           }
+          const viaWarp = Boolean(urlCache.get(targetId)?.viaWarp);
           const tUp = Date.now();
-          const upRes = await fetchUpstream(mediaUrl, {
-            method: 'GET',
-            headers: { 'User-Agent': DEFAULT_USER_AGENT, Range: 'bytes=0-1023' },
-          });
+          const upRes = await fetchUpstreamSmart(
+            mediaUrl,
+            {
+              method: 'GET',
+              headers: { 'User-Agent': DEFAULT_USER_AGENT, Range: 'bytes=0-1023' },
+            },
+            { viaWarp }
+          );
           try {
             upRes.body?.cancel?.();
           } catch {
@@ -1292,12 +1506,13 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             {
               ok: upOk,
               videoId: targetId,
+              viaWarp,
               extractMs,
               upstreamMs,
               upstreamStatus: upRes.status,
               mime: mime || upRes.headers.get('content-type') || 'audio/mp4',
               ...(upOk
-                ? { authAlert: null }
+                ? { authAlert: lastAuthAlert }
                 : {
                     error: `Upstream GoogleVideo menolak HTTP ${upRes.status}`,
                     errorCode: 'upstream_rejected',
@@ -1309,7 +1524,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             corsOrigin
           );
         } catch (err) {
-          const classified = classifyYtDlpError(err?.message || 'Extraction failed');
+          const classified = classifyYtDlpError(extractFetchErrorMessage(err));
           // Use HTTP 422 (not 502) so Cloudflare Proxy preserves the JSON error body verbatim.
           sendJson(
             res,
@@ -1473,18 +1688,22 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
     const fetchAudioWithRetry = async () => {
       let mediaUrl = await getCachedOrExtractAudioUrl(videoId);
-      const doFetch = async (targetUrl) => {
+      const doFetch = async (targetUrl, viaWarp = false) => {
         const ac = new AbortController();
         const abortUpstream = () => ac.abort();
         res.on('close', abortUpstream);
         try {
           const headers = { 'User-Agent': DEFAULT_USER_AGENT };
           if (rangeHeader) headers.Range = rangeHeader;
-          const upstream = await fetchUpstream(targetUrl, {
-            method: isHead ? 'HEAD' : 'GET',
-            headers,
-            signal: ac.signal,
-          });
+          const upstream = await fetchUpstreamSmart(
+            targetUrl,
+            {
+              method: isHead ? 'HEAD' : 'GET',
+              headers,
+              signal: ac.signal,
+            },
+            { viaWarp }
+          );
           return { upstream, ac, abortUpstream };
         } catch (err) {
           res.off('close', abortUpstream);
@@ -1492,7 +1711,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         }
       };
 
-      let attempt = await doFetch(mediaUrl);
+      let attempt = await doFetch(mediaUrl, Boolean(urlCache.get(videoId)?.viaWarp));
       if (attempt.upstream.status === 403 || attempt.upstream.status === 410) {
         stats.upstream403Retries += 1;
         appendLog('warn', 'stream', `Upstream ${attempt.upstream.status}, me-refresh link`, { videoId });
@@ -1504,7 +1723,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         res.off('close', attempt.abortUpstream);
         urlCache.delete(videoId);
         mediaUrl = await getCachedOrExtractAudioUrl(videoId, { forceRefresh: true });
-        attempt = await doFetch(mediaUrl);
+        attempt = await doFetch(mediaUrl, Boolean(urlCache.get(videoId)?.viaWarp));
       }
       return attempt;
     };

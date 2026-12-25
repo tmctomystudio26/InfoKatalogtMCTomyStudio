@@ -659,7 +659,8 @@ function bindEvents() {
     btn.disabled = false;
     resBox.style.whiteSpace = 'pre-line';
     if (res.ok) {
-      resBox.textContent = `SUKSES (${res.data.videoId}): yt-dlp ${res.data.extractMs} ms · Upstream HTTP ${res.data.upstreamStatus} (${res.data.upstreamMs} ms) · Edge-VPS ${res.data.edgeToVpsMs} ms · ${res.data.mime}`;
+      const warpTag = res.data.viaWarp ? ' · via WARP' : '';
+      resBox.textContent = `SUKSES (${res.data.videoId}${warpTag}): yt-dlp ${res.data.extractMs} ms · Upstream HTTP ${res.data.upstreamStatus} (${res.data.upstreamMs} ms) · Edge-VPS ${res.data.edgeToVpsMs} ms · ${res.data.mime}`;
     } else {
       const heading = res.data?.errorTitle ? `GAGAL [${res.data.errorTitle}]` : 'GAGAL';
       const detail = res.data?.error || `HTTP ${res.status || 0} (Ekstraksi gagal)`;
