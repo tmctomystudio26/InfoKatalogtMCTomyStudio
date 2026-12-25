@@ -55,13 +55,124 @@ export function parseVideoIdOrUrl(input = '') {
   return '';
 }
 
-export function validateCookiesUploadClient(rawText = '') {
-  const text = String(rawText || '').replace(/\r\n/g, '\n');
-  const lines = text.split('\n');
-  let totalCookies = 0;
-  let ytCount = 0;
+const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-  for (const line of lines) {
+function sanitizeCookieField(value = '') {
+  return String(value ?? '').replace(/[\r\n\t]+/g, '').trim();
+}
+
+export function normalizeCookiesInputToNetscape(rawText = '') {
+  const normalizedRaw = String(rawText || '').replace(/\r\n/g, '\n').trim();
+  if (!normalizedRaw) {
+    return {
+      ok: false,
+      format: 'empty',
+      netscapeText: '',
+      totalCookies: 0,
+      ytCount: 0,
+      warning: '',
+      error: 'Input cookies kosong. Tempel Netscape (.txt), JSON Cookie-Editor, atau header Cookie:.',
+    };
+  }
+
+  // 1) JSON array (Cookie-Editor / EditThisCookie export)
+  if (normalizedRaw.startsWith('[') || normalizedRaw.startsWith('{')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(normalizedRaw);
+    } catch {
+      return {
+        ok: false,
+        format: 'json',
+        netscapeText: '',
+        totalCookies: 0,
+        ytCount: 0,
+        warning: '',
+        error: 'JSON cookies tidak valid. Pastikan salinan JSON lengkap dari ekstensi Cookie-Editor.',
+      };
+    }
+
+    const list = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.cookies)
+        ? parsed.cookies
+        : null;
+
+    if (!list) {
+      return {
+        ok: false,
+        format: 'json',
+        netscapeText: '',
+        totalCookies: 0,
+        ytCount: 0,
+        warning: '',
+        error: 'Format JSON harus berupa array cookies ([{ domain, name, value, ... }]).',
+      };
+    }
+
+    const outLines = ['# Netscape HTTP Cookie File'];
+    let totalCookies = 0;
+    let ytCount = 0;
+
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const domain = sanitizeCookieField(item.domain);
+      const name = sanitizeCookieField(item.name);
+      const value = sanitizeCookieField(item.value);
+      if (!domain || !name) continue;
+      const includeSubdomains = domain.startsWith('.') || item.hostOnly === false ? 'TRUE' : 'FALSE';
+      const cookiePath = sanitizeCookieField(item.path) || '/';
+      const secure = item.secure ? 'TRUE' : 'FALSE';
+      const expRaw = Number(item.expirationDate ?? item.expires ?? 0);
+      const expires = Number.isFinite(expRaw) && expRaw > 0 ? Math.floor(expRaw) : 0;
+      const prefix = item.httpOnly ? '#HttpOnly_' : '';
+      outLines.push(`${prefix}${domain}\t${includeSubdomains}\t${cookiePath}\t${secure}\t${expires}\t${name}\t${value}`);
+      totalCookies += 1;
+      const dLow = domain.toLowerCase();
+      if (dLow.includes('youtube.com') || dLow.includes('google.com')) {
+        ytCount += 1;
+      }
+    }
+
+    if (totalCookies < 4) {
+      return {
+        ok: false,
+        format: 'json',
+        netscapeText: '',
+        totalCookies,
+        ytCount,
+        warning: '',
+        error: 'Data JSON terlalu sedikit (minimal 4 entri cookies).',
+      };
+    }
+    if (ytCount === 0) {
+      return {
+        ok: false,
+        format: 'json',
+        netscapeText: '',
+        totalCookies,
+        ytCount,
+        warning: '',
+        error: 'Tidak ditemukan domain youtube.com atau google.com di JSON cookies.',
+      };
+    }
+
+    return {
+      ok: true,
+      format: 'json',
+      netscapeText: `${outLines.join('\n')}\n`,
+      totalCookies,
+      ytCount,
+      warning: '',
+      error: '',
+    };
+  }
+
+  // 2) Netscape (.txt) format check (contains 7-column tab-separated rows)
+  const rawLines = normalizedRaw.split('\n');
+  let netscapeTotal = 0;
+  let netscapeYt = 0;
+  for (const line of rawLines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (trimmed.startsWith('#') && !trimmed.startsWith('#HttpOnly_')) continue;
@@ -71,29 +182,114 @@ export function validateCookiesUploadClient(rawText = '') {
     const domain = cols[0].trim().toLowerCase();
     const name = cols[5].trim();
     if (!domain || !name) continue;
-    totalCookies += 1;
+    netscapeTotal += 1;
     if (domain.includes('youtube.com') || domain.includes('google.com')) {
-      ytCount += 1;
+      netscapeYt += 1;
     }
   }
 
-  if (totalCookies < 4) {
+  if (netscapeTotal > 0 || /^#\s*Netscape HTTP Cookie File/im.test(normalizedRaw)) {
+    if (netscapeTotal < 4) {
+      return {
+        ok: false,
+        format: 'netscape',
+        netscapeText: '',
+        totalCookies: netscapeTotal,
+        ytCount: netscapeYt,
+        warning: '',
+        error: 'Format cookies tidak valid. Ekspor ulang sebagai format Netscape (.txt), JSON Cookie-Editor, atau header Cookie:.',
+      };
+    }
+    if (netscapeYt === 0) {
+      return {
+        ok: false,
+        format: 'netscape',
+        netscapeText: '',
+        totalCookies: netscapeTotal,
+        ytCount: netscapeYt,
+        warning: '',
+        error: 'Tidak ditemukan domain youtube.com atau google.com di file cookies.',
+      };
+    }
     return {
-      valid: false,
-      totalCookies,
-      ytCount,
-      error: 'Format cookies tidak valid. Ekspor ulang sebagai format Netscape (.txt) dari youtube.com.',
+      ok: true,
+      format: 'netscape',
+      netscapeText: `${rawLines.join('\n')}\n`,
+      totalCookies: netscapeTotal,
+      ytCount: netscapeYt,
+      warning: '',
+      error: '',
     };
   }
-  if (ytCount === 0) {
+
+  // 3) Raw HTTP Cookie header string (e.g. "Cookie: SID=...; SAPISID=..." or "SID=...; ...")
+  const headerBody = normalizedRaw.replace(/^\s*cookie\s*:\s*/i, '').replace(/\n+/g, '; ');
+  if (headerBody.includes('=')) {
+    const fallbackExp = Math.floor(Date.now() / 1000) + 30 * 86400;
+    const pairs = headerBody.split(';');
+    const outLines = ['# Netscape HTTP Cookie File'];
+    const seen = new Set();
+    let totalCookies = 0;
+
+    for (const pair of pairs) {
+      const part = pair.trim();
+      if (!part) continue;
+      const eqIdx = part.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const name = sanitizeCookieField(part.slice(0, eqIdx));
+      const value = sanitizeCookieField(part.slice(eqIdx + 1));
+      if (!COOKIE_NAME_RE.test(name) || seen.has(name)) continue;
+      seen.add(name);
+      outLines.push(`.youtube.com\tTRUE\t/\tTRUE\t${fallbackExp}\t${name}\t${value}`);
+      totalCookies += 1;
+    }
+
+    if (totalCookies >= 4) {
+      return {
+        ok: true,
+        format: 'header',
+        netscapeText: `${outLines.join('\n')}\n`,
+        totalCookies,
+        ytCount: totalCookies,
+        warning:
+          'Format header Cookie: otomatis dikonversi ke .youtube.com, namun cookies .google.com mungkin tidak ikut terbawa. Jika ditolak, pakai JSON Cookie-Editor atau Netscape (.txt).',
+        error: '',
+      };
+    }
+
     return {
-      valid: false,
+      ok: false,
+      format: 'header',
+      netscapeText: '',
       totalCookies,
-      ytCount,
-      error: 'Tidak ditemukan domain youtube.com atau google.com di file cookies.',
+      ytCount: totalCookies,
+      warning: '',
+      error: 'Header Cookie: terlalu sedikit atau tidak valid (minimal 4 pasangan nama=nilai).',
     };
   }
-  return { valid: true, totalCookies, ytCount, error: '' };
+
+  return {
+    ok: false,
+    format: 'unknown',
+    netscapeText: '',
+    totalCookies: 0,
+    ytCount: 0,
+    warning: '',
+    error: 'Format cookies tidak dikenali. Gunakan Netscape (.txt), JSON Cookie-Editor, atau header Cookie:.',
+  };
+}
+
+export function validateCookiesUploadClient(rawText = '') {
+  const normalized = normalizeCookiesInputToNetscape(rawText);
+  return {
+    valid: normalized.ok,
+    totalCookies: normalized.totalCookies,
+    ytCount: normalized.ytCount,
+    detectedFormat: normalized.format,
+    netscapeText: normalized.netscapeText,
+    warning: normalized.warning,
+    error: normalized.error,
+  };
 }
 
 export function filterAdminLogs(logs = [], { level = 'all', query = '' } = {}) {

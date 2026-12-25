@@ -1,5 +1,5 @@
 /**
- * Frontend Controller for Manifestudio Music Bridge Operations Console (v142)
+ * Frontend Controller for Manifestudio Music Bridge Operations Console (v145)
  * Security boundary: session Bearer token stays strictly in JS memory (never localStorage).
  */
 
@@ -11,9 +11,10 @@ import {
   formatDurationUptime,
   formatKbps,
   mergeLiveHistorySample,
+  normalizeCookiesInputToNetscape,
   parseVideoIdOrUrl,
   validateCookiesUploadClient,
-} from './music-admin-logic.js?v=142';
+} from './music-admin-logic.js?v=145';
 
 const API_BASE = '/api/music-admin';
 const CSRF_HEADER = 'Manifestudio-Music-Admin';
@@ -581,6 +582,17 @@ function bindEvents() {
   $('ma-clear-cache-btn-1')?.addEventListener('click', handleClearCache);
   $('ma-clear-cache-btn-2')?.addEventListener('click', handleClearCache);
 
+  const formatCookiesPreviewLabel = (check, readyVerb = 'Format valid') => {
+    const fmtLabel =
+      check.detectedFormat === 'json'
+        ? 'JSON Cookie-Editor → Netscape'
+        : check.detectedFormat === 'header'
+          ? 'Header Cookie: → Netscape'
+          : 'Netscape .txt';
+    const base = `${readyVerb} [${fmtLabel}] (${check.totalCookies} entri · ${check.ytCount} YouTube)`;
+    return check.warning ? `${base} — ${check.warning}` : base;
+  };
+
   $('ma-cookie-file')?.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -588,7 +600,7 @@ function bindEvents() {
     $('ma-cookies-textarea').value = text;
     const check = validateCookiesUploadClient(text);
     $('ma-cookie-preview-status').textContent = check.valid
-      ? `Siap disimpan (${check.totalCookies} entri · ${check.ytCount} YouTube)`
+      ? formatCookiesPreviewLabel(check, 'Siap disimpan')
       : check.error;
   });
 
@@ -600,26 +612,35 @@ function bindEvents() {
     }
     const check = validateCookiesUploadClient(val);
     $('ma-cookie-preview-status').textContent = check.valid
-      ? `Format valid (${check.totalCookies} entri · ${check.ytCount} YouTube)`
+      ? formatCookiesPreviewLabel(check, 'Format valid')
       : check.error;
   });
 
   $('ma-cookies-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const raw = ($('ma-cookies-textarea')?.value || '').trim();
-    const check = validateCookiesUploadClient(raw);
-    if (!check.valid) {
-      showToast(check.error);
+    const converted = normalizeCookiesInputToNetscape(raw);
+    if (!converted.ok) {
+      showToast(converted.error);
       return;
     }
     const btn = $('ma-save-cookies-btn');
     btn.disabled = true;
-    const res = await apiRequest('cookies', { method: 'POST', body: { cookiesText: raw } });
+    const res = await apiRequest('cookies', {
+      method: 'POST',
+      body: { cookiesText: converted.netscapeText },
+    });
     btn.disabled = false;
     if (res.ok) {
       $('ma-cookies-textarea').value = '';
-      $('ma-cookie-preview-status').textContent = 'Cookies berhasil diperbarui di VPS.';
-      showToast('Cookies baru disimpan dan cache lama dibersihkan.');
+      const fmtSuffix =
+        converted.format === 'json'
+          ? ' (dikonversi dari JSON)'
+          : converted.format === 'header'
+            ? ' (dikonversi dari header Cookie:)'
+            : '';
+      $('ma-cookie-preview-status').textContent = `Cookies berhasil diperbarui di VPS${fmtSuffix}.`;
+      showToast(`Cookies baru disimpan${fmtSuffix} dan cache lama dibersihkan.`);
       fetchTelemetry({ silent: true });
     } else {
       showToast(res.data?.error || 'Gagal menyimpan cookies.');

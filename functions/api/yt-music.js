@@ -1848,16 +1848,26 @@ export async function checkYtBridgeAvailability(env = {}, { nowMs = Date.now(), 
       1250
     );
     const data = await res.json().catch(() => null);
+    const authAlertCode = String(data?.authAlertCode || '').trim();
+    const blockingAuthAlert =
+      authAlertCode === 'cookies_rotated' ||
+      authAlertCode === 'bot_check' ||
+      authAlertCode === 'cookies_missing';
     const healthy = Boolean(
       res.ok &&
         data?.ok === true &&
         data?.secretConfigured === true &&
-        data?.cookiesReady !== false
+        data?.cookiesReady !== false &&
+        !blockingAuthAlert
     );
     const entry = {
       available: healthy,
       checkedAt: Date.now(),
-      reason: healthy ? 'ok' : `unhealthy-${res.status}`,
+      reason: healthy
+        ? 'ok'
+        : blockingAuthAlert
+          ? `auth-alert-${authAlertCode}`
+          : `unhealthy-${res.status}`,
     };
     bridgeHealthCache.set(base, entry);
     return { available: healthy, base, secret, reason: entry.reason };

@@ -21,7 +21,7 @@
         <a href="./music-admin.html" class="ma-brand">Music Bridge Console</a>
 
         <div class="ma-topnav" id="ma-topnav" hidden>
-          <span class="ma-meta-line tabular" id="ma-top-status-text">Bridge Operations Console · v142</span>
+          <span class="ma-meta-line tabular" id="ma-top-status-text">Bridge Operations Console · v145</span>
         </div>
 
         <div class="ma-top-actions">
@@ -310,19 +310,19 @@
           <div class="ma-surface">
             <div class="ma-section-head">
               <div>
-                <h2 class="ma-section-title">Perbarui atau Ganti Cookies (Format Netscape .txt)</h2>
-                <div class="ma-meta-line">Nilai cookies tidak pernah ditampilkan kembali ke browser dan langsung disimpan ke VPS terenkripsi lewat tunnel.</div>
+                <h2 class="ma-section-title">Perbarui atau Ganti Cookies (Netscape .txt / JSON / Header)</h2>
+                <div class="ma-meta-line">Mendukung ekspor Netscape (.txt), array JSON Cookie-Editor, atau string header Cookie: — otomatis dikonversi sebelum dikirim ke VPS.</div>
               </div>
               <label class="ma-btn ma-btn-sm" for="ma-cookie-file">
-                Pilih File .txt
-                <input type="file" id="ma-cookie-file" accept=".txt,text/plain" hidden />
+                Pilih File .txt / .json
+                <input type="file" id="ma-cookie-file" accept=".txt,.json,text/plain,application/json" hidden />
               </label>
             </div>
 
             <form id="ma-cookies-form">
               <div class="ma-field">
-                <label for="ma-cookies-textarea">Tempel Isi Cookies Netscape (<span class="tabular"># Netscape HTTP Cookie File</span>)</label>
-                <textarea id="ma-cookies-textarea" rows="7" class="ma-textarea" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com&#9;TRUE&#9;/&#9;TRUE&#9;..."></textarea>
+                <label for="ma-cookies-textarea">Tempel Cookies (Netscape <span class="tabular">.txt</span>, JSON <span class="tabular">Cookie-Editor</span>, atau <span class="tabular">Cookie: ...</span>)</label>
+                <textarea id="ma-cookies-textarea" rows="7" class="ma-textarea" placeholder="Opsi 1: # Netscape HTTP Cookie File ...&#10;Opsi 2: [{&quot;domain&quot;:&quot;.youtube.com&quot;,&quot;name&quot;:&quot;...&quot;,&quot;value&quot;:&quot;...&quot;}]&#10;Opsi 3: Cookie: SID=...; SAPISID=...; ..."></textarea>
               </div>
               <div class="ma-toolbar">
                 <button type="submit" class="ma-btn ma-btn-primary" id="ma-save-cookies-btn">Simpan &amp; Terapkan Cookies</button>
@@ -360,7 +360,7 @@
                 <button type="button" class="ma-btn ma-btn-sm" id="ma-copy-startup-btn">Salin Perintah</button>
               </div>
               <p class="ma-meta-line" style="margin-bottom: 8px">
-                1. Jalankan perintah 1 baris ini di Console Altare untuk update bridge ke versi v142 &amp; jalankan watchdog:
+                1. Jalankan perintah 1 baris ini di Console Altare untuk update bridge ke versi v145 &amp; jalankan watchdog:
               </p>
               <pre class="ma-code-block" id="ma-startup-code">curl -fsSL https://raw.githubusercontent.com/tmctomystudio26/InfoKatalogtMCTomyStudio/main/scripts/altare-yt-bridge.mjs -o /root/b.mjs &amp;&amp; pkill -f 'b.mjs' || true; sleep 2; bash /root/keep.sh</pre>
               <p class="ma-desc" style="margin-top: 10px">
@@ -501,6 +501,6 @@ bash setup.sh</pre>
 
     <div id="ma-toast" class="ma-toast" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/music-admin.js?v=142"></script>
+    <script type="module" src="./js/music-admin.js?v=145"></script>
   </body>
 </html>

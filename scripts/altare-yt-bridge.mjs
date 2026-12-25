@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * Manifestudio Altare YT Audio Bridge (v144 — Zero-Dependency Node 22+ Agent)
+ * Manifestudio Altare YT Audio Bridge (v145 — Zero-Dependency Node 22+ Agent)
  *
  * Runs locally on the Altare VPS (bound to 127.0.0.1:8787 behind Cloudflare Tunnel).
  * Capabilities:
  *  - Full-length YouTube audio extraction (yt-dlp + spare cookies) & HTTP 206 Range streaming
+ *  - Optional local bgutil-pot + Cloudflare WARP IPv4 (tv_simply) fallback for public tracks
  *  - HMAC-SHA256 signed /stream & /prefetch URL verification
  *  - HMAC-SHA256 signed /admin/* telemetry, log viewer, cookies updater, probe & restart endpoints
  *  - Bounded ring-buffered logs & rolling metrics (auto-cleaning, zero disk/RAM bloat)
@@ -14,6 +15,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -411,13 +413,27 @@ export function buildBridgeCorsHeaders(origin = '*', extra = {}) {
   return headers;
 }
 
-export function buildYtDlpExtractArgs(videoId, cookiesPath = '', { usePotAlways = false } = {}) {
+export function buildYtDlpExtractArgs(
+  videoId,
+  cookiesPath = '',
+  { usePotAlways = false, proxyUrl = '', playerClient = '' } = {}
+) {
   const args = [];
+  if (proxyUrl) {
+    args.push('--proxy', proxyUrl);
+  }
   if (cookiesPath) {
     args.push('--cookies', cookiesPath);
   }
+  const ytExtractorParts = [];
+  if (playerClient) {
+    ytExtractorParts.push(`player_client=${playerClient}`);
+  }
   if (usePotAlways) {
-    args.push('--extractor-args', 'youtube:fetch_pot=always');
+    ytExtractorParts.push('fetch_pot=always');
+  }
+  if (ytExtractorParts.length > 0) {
+    args.push('--extractor-args', `youtube:${ytExtractorParts.join(';')}`);
   }
   args.push(
     '--ignore-config',
@@ -795,12 +811,62 @@ export function createAltareYtBridgeServer(customConfig = {}) {
     return active;
   }
 
+  const warpProxyUrl = String(
+    customConfig.warpProxyUrl ?? env.WARP_PROXY_URL ?? 'socks5://127.0.0.1:40000'
+  ).trim();
+  let warpHealthCache = { active: false, checkedAtMs: 0 };
+  const WARP_CACHE_TTL_MS = 30_000;
+  const fallbackAlertByVideoId = new Map();
+
+  function parseProxyHostPort(rawProxyUrl) {
+    try {
+      const parsed = new URL(rawProxyUrl);
+      const port = Number(parsed.port || 0);
+      if (!parsed.hostname || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+      return { host: parsed.hostname, port };
+    } catch {
+      return null;
+    }
+  }
+
+  function checkWarpProxyActive({ force = false } = {}) {
+    const target = parseProxyHostPort(warpProxyUrl);
+    if (!target) return Promise.resolve(false);
+    const now = Date.now();
+    if (!force && warpHealthCache.checkedAtMs > 0 && now - warpHealthCache.checkedAtMs < WARP_CACHE_TTL_MS) {
+      return Promise.resolve(warpHealthCache.active);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const socket = new net.Socket();
+      const finish = (active) => {
+        if (settled) return;
+        settled = true;
+        socket.destroy();
+        warpHealthCache = { active, checkedAtMs: Date.now() };
+        resolve(active);
+      };
+      socket.setTimeout(400);
+      socket.once('connect', () => finish(true));
+      socket.once('timeout', () => finish(false));
+      socket.once('error', () => finish(false));
+      try {
+        socket.connect(target.port, target.host);
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
   const extractFn =
     typeof customConfig.extractAudioUrl === 'function'
       ? customConfig.extractAudioUrl
       : async (videoId) => {
           const masterCookiesPath = getCachedCookiesPath();
-          const usePotAlways = await checkPotServerActive();
+          const [usePotAlways, useWarpProxy] = await Promise.all([
+            checkPotServerActive(),
+            checkWarpProxyActive(),
+          ]);
           const parseUrl = (stdout) =>
             String(stdout || '')
               .split(/\r?\n/)
@@ -808,42 +874,81 @@ export function createAltareYtBridgeServer(customConfig = {}) {
               .find((s) => /^https:\/\//i.test(s));
 
           let primaryErrText = '';
-          try {
-            const execRes = await withReadOnlyCookiesCopy(masterCookiesPath, async (scratchCookies) => {
-              const args = buildYtDlpExtractArgs(videoId, scratchCookies, { usePotAlways });
-              return execFileAsync(ytBin, args, {
-                timeout: 15000,
-                maxBuffer: 1024 * 1024,
+          if (masterCookiesPath) {
+            try {
+              const execRes = await withReadOnlyCookiesCopy(masterCookiesPath, async (scratchCookies) => {
+                const args = buildYtDlpExtractArgs(videoId, scratchCookies, { usePotAlways });
+                return execFileAsync(ytBin, args, {
+                  timeout: 15000,
+                  maxBuffer: 1024 * 1024,
+                });
               });
-            });
-            const line = parseUrl(execRes?.stdout);
-            if (line) return line;
-            primaryErrText = 'yt-dlp returned empty audio URL';
-          } catch (err) {
-            primaryErrText = extractYtDlpFailureText(err);
+              const line = parseUrl(execRes?.stdout);
+              if (line) {
+                fallbackAlertByVideoId.delete(videoId);
+                return line;
+              }
+              primaryErrText = 'yt-dlp returned empty audio URL';
+            } catch (err) {
+              primaryErrText = extractYtDlpFailureText(err);
+            }
+          } else {
+            primaryErrText = 'Cookies file missing';
           }
 
-          // When cookies are rejected/rotated, retry once without cookies so a PO-token provider
-          // (e.g. bgutil-pot) or clean anonymous client can still serve public audio.
+          // When cookies are missing/rejected, try anonymous extraction via WARP IPv4 + bgutil-pot
+          // + tv_simply (when wireproxy is active) or direct anonymous fallback so public tracks can still play.
           const primaryClassified = classifyYtDlpError(primaryErrText);
-          if (masterCookiesPath && primaryClassified.isAuthIssue) {
-            try {
-              const anonRes = await execFileAsync(ytBin, buildYtDlpExtractArgs(videoId, '', { usePotAlways }), {
-                timeout: 15000,
-                maxBuffer: 1024 * 1024,
-              });
-              const anonLine = parseUrl(anonRes?.stdout);
-              if (anonLine) {
-                appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies`, {
-                  videoId,
+          if (!masterCookiesPath || primaryClassified.isAuthIssue) {
+            if (useWarpProxy) {
+              try {
+                const warpArgs = buildYtDlpExtractArgs(videoId, '', {
+                  usePotAlways,
+                  proxyUrl: warpProxyUrl,
+                  playerClient: 'tv_simply',
                 });
-                return anonLine;
+                const warpRes = await execFileAsync(ytBin, warpArgs, {
+                  timeout: 15000,
+                  maxBuffer: 1024 * 1024,
+                  env: { ...process.env, NO_PROXY: '127.0.0.1,localhost' },
+                });
+                const warpLine = parseUrl(warpRes?.stdout);
+                if (warpLine) {
+                  fallbackAlertByVideoId.set(videoId, primaryClassified);
+                  appendLog(
+                    'warn',
+                    'extract',
+                    `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies via WARP/tv_simply`,
+                    { videoId }
+                  );
+                  return warpLine;
+                }
+              } catch {
+                // Continue to direct anonymous fallback or preserve primary cookie error.
               }
-            } catch {
-              // Preserve the primary cookie-rejection message so admin sees the real cause.
+            }
+
+            if (masterCookiesPath) {
+              try {
+                const anonRes = await execFileAsync(ytBin, buildYtDlpExtractArgs(videoId, '', { usePotAlways }), {
+                  timeout: 15000,
+                  maxBuffer: 1024 * 1024,
+                });
+                const anonLine = parseUrl(anonRes?.stdout);
+                if (anonLine) {
+                  fallbackAlertByVideoId.set(videoId, primaryClassified);
+                  appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies`, {
+                    videoId,
+                  });
+                  return anonLine;
+                }
+              } catch {
+                // Preserve the primary cookie-rejection message so admin sees the real cause.
+              }
             }
           }
 
+          fallbackAlertByVideoId.delete(videoId);
           throw new Error(primaryErrText);
         };
 
@@ -887,7 +992,20 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           const oldestKey = urlCache.keys().next().value;
           if (oldestKey) urlCache.delete(oldestKey);
         }
-        lastAuthAlert = null;
+        const fallbackAlert = fallbackAlertByVideoId.get(videoId);
+        fallbackAlertByVideoId.delete(videoId);
+        if (fallbackAlert) {
+          lastAuthAlert = {
+            code: fallbackAlert.code,
+            title: fallbackAlert.title,
+            detail: fallbackAlert.detail,
+            hint: fallbackAlert.hint,
+            videoId,
+            atIso: stats.lastSuccessAt,
+          };
+        } else {
+          lastAuthAlert = null;
+        }
         appendLog('info', 'extract', `Ekstrak audio berhasil (${latencyMs} ms)`, { videoId, latencyMs });
         return directUrl;
       } catch (err) {
@@ -1048,6 +1166,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         cacheItems: cacheItems.slice(-25).reverse(),
         secretConfigured: Boolean(secret),
         potServerActive: potHealthCache.active,
+        warpProxyActive: warpHealthCache.active,
       },
       cookies,
       history: historySamples.slice(),
@@ -1272,6 +1391,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           secretConfigured: Boolean(secret),
           cookiesReady: Boolean(activeCookies),
           potReady: potHealthCache.active,
+          warpReady: warpHealthCache.active,
           cacheSize: urlCache.size,
           uptimeSec: Math.floor(process.uptime()),
           authAlertCode: lastAuthAlert?.code || null,

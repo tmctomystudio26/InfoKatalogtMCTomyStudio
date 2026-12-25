@@ -11,6 +11,7 @@ import {
   formatBytes,
   formatDurationUptime,
   mergeLiveHistorySample,
+  normalizeCookiesInputToNetscape,
   parseVideoIdOrUrl,
   validateCookiesUploadClient,
 } from './music-admin-logic.js';
@@ -693,6 +694,15 @@ describe('music-admin-core edge API & subdomain middleware', () => {
     const potArgs = buildYtDlpExtractArgs('rsaOSb73mO0', '/tmp/ck.txt', { usePotAlways: true });
     assert.ok(potArgs.includes('--extractor-args'));
     assert.ok(potArgs.includes('youtube:fetch_pot=always'));
+    const warpArgs = buildYtDlpExtractArgs('rsaOSb73mO0', '', {
+      usePotAlways: true,
+      proxyUrl: 'socks5://127.0.0.1:40000',
+      playerClient: 'tv_simply',
+    });
+    assert.ok(warpArgs.includes('--proxy'));
+    assert.ok(warpArgs.includes('socks5://127.0.0.1:40000'));
+    assert.ok(warpArgs.includes('youtube:player_client=tv_simply;fetch_pot=always'));
+    assert.equal(warpArgs.includes('--cookies'), false);
 
     const stderrText = extractYtDlpFailureText({
       message: 'Command failed: /bin/yt --cookies /tmp/secret.txt',
@@ -889,5 +899,94 @@ describe('music-admin-core edge API & subdomain middleware', () => {
       await bridge.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('auto-skips VPS bridge when /health reports blocking authAlertCode (v145 A)', async () => {
+    resetBridgeHealthCache();
+    const origFetch = globalThis.fetch;
+    try {
+      const env = {
+        YT_BRIDGE_URL: 'https://audio-v145.example.test',
+        YT_BRIDGE_SECRET: 'secret-v145',
+      };
+
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            secretConfigured: true,
+            cookiesReady: true,
+            authAlertCode: 'cookies_rotated',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      const rotated = await checkYtBridgeAvailability(env, { forceProbe: true });
+      assert.equal(rotated.available, false);
+      assert.equal(rotated.reason, 'auth-alert-cookies_rotated');
+
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            secretConfigured: true,
+            cookiesReady: true,
+            authAlertCode: 'bot_check',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      const bot = await checkYtBridgeAvailability(env, { forceProbe: true });
+      assert.equal(bot.available, false);
+      assert.equal(bot.reason, 'auth-alert-bot_check');
+
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            secretConfigured: true,
+            cookiesReady: true,
+            authAlertCode: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      const ok = await checkYtBridgeAvailability(env, { forceProbe: true });
+      assert.equal(ok.available, true);
+      assert.equal(ok.reason, 'ok');
+    } finally {
+      globalThis.fetch = origFetch;
+      resetBridgeHealthCache();
+    }
+  });
+
+  it('converts Cookie-Editor JSON and HTTP Cookie header to valid Netscape format (v145 B)', () => {
+    const jsonInput = JSON.stringify([
+      { domain: '.youtube.com', path: '/', secure: true, httpOnly: true, expirationDate: 1900000000.5, name: 'SID', value: 'v1' },
+      { domain: '.youtube.com', path: '/', secure: true, httpOnly: false, expirationDate: 1900000000, name: 'HSID', value: 'v2' },
+      { domain: '.google.com', path: '/', secure: true, httpOnly: true, name: 'SSID', value: 'v3' },
+      { domain: '.youtube.com', path: '/', secure: false, hostOnly: true, name: 'PREF', value: 'f1=50000000' },
+    ]);
+    const fromJson = normalizeCookiesInputToNetscape(jsonInput);
+    assert.equal(fromJson.ok, true);
+    assert.equal(fromJson.format, 'json');
+    assert.equal(fromJson.totalCookies, 4);
+    assert.equal(fromJson.ytCount, 4);
+    assert.match(fromJson.netscapeText, /^# Netscape HTTP Cookie File\n/);
+    assert.match(fromJson.netscapeText, /#HttpOnly_\.youtube\.com\tTRUE\t\/\tTRUE\t1900000000\tSID\tv1/);
+    assert.equal(parseAndValidateNetscapeCookies(fromJson.netscapeText).status, 'healthy');
+
+    const headerInput = 'Cookie: SID=abc; HSID=def; SAPISID=ghi; PREF=f4=4000000';
+    const fromHeader = normalizeCookiesInputToNetscape(headerInput);
+    assert.equal(fromHeader.ok, true);
+    assert.equal(fromHeader.format, 'header');
+    assert.equal(fromHeader.totalCookies, 4);
+    assert.ok(fromHeader.warning.includes('.google.com'));
+    assert.equal(parseAndValidateNetscapeCookies(fromHeader.netscapeText).status, 'healthy');
+
+    const fromNetscape = normalizeCookiesInputToNetscape(buildSampleCookies());
+    assert.equal(fromNetscape.ok, true);
+    assert.equal(fromNetscape.format, 'netscape');
+
+    const bad = normalizeCookiesInputToNetscape('not-cookies-at-all');
+    assert.equal(bad.ok, false);
+    assert.equal(bad.error.includes('not-cookies-at-all'), false);
   });
 });
