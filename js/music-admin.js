@@ -1,5 +1,5 @@
 /**
- * Frontend Controller for Manifestudio Music Bridge Operations Console (v145)
+ * Frontend Controller for Manifestudio Music Bridge Operations Console (v147)
  * Security boundary: session Bearer token stays strictly in JS memory (never localStorage).
  */
 
@@ -14,7 +14,7 @@ import {
   normalizeCookiesInputToNetscape,
   parseVideoIdOrUrl,
   validateCookiesUploadClient,
-} from './music-admin-logic.js?v=145';
+} from './music-admin-logic.js?v=147';
 
 const API_BASE = '/api/music-admin';
 const CSRF_HEADER = 'Manifestudio-Music-Admin';
@@ -659,8 +659,16 @@ function bindEvents() {
     btn.disabled = false;
     resBox.style.whiteSpace = 'pre-line';
     if (res.ok) {
-      const warpTag = res.data.viaWarp ? ' · via WARP' : '';
-      resBox.textContent = `SUKSES (${res.data.videoId}${warpTag}): yt-dlp ${res.data.extractMs} ms · Upstream HTTP ${res.data.upstreamStatus} (${res.data.upstreamMs} ms) · Edge-VPS ${res.data.edgeToVpsMs} ms · ${res.data.mime}`;
+      const warpTag = res.data.viaWarp
+        ? res.data.authAlert?.code
+          ? ' · via WARP (cookies ditolak)'
+          : ' · via WARP'
+        : '';
+      const alertLine =
+        res.data.viaWarp && res.data.authAlert?.hint
+          ? `\nCatatan: ${res.data.authAlert.hint}`
+          : '';
+      resBox.textContent = `SUKSES (${res.data.videoId}${warpTag}): yt-dlp ${res.data.extractMs} ms · Upstream HTTP ${res.data.upstreamStatus} (${res.data.upstreamMs} ms) · Edge-VPS ${res.data.edgeToVpsMs} ms · ${res.data.mime}${alertLine}`;
     } else {
       const heading = res.data?.errorTitle ? `GAGAL [${res.data.errorTitle}]` : 'GAGAL';
       const detail = res.data?.error || `HTTP ${res.status || 0} (Ekstraksi gagal)`;

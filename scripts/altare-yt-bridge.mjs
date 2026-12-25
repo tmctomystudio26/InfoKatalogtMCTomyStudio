@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /**
- * Manifestudio Altare YT Audio Bridge (v146 — Zero-Dependency Node 22+ Agent)
+ * Manifestudio Altare YT Audio Bridge (v147 — Zero-Dependency Node 22+ Agent)
  *
  * Runs locally on the Altare VPS (bound to 127.0.0.1:8787 behind Cloudflare Tunnel).
  * Capabilities:
  *  - Full-length YouTube audio extraction (yt-dlp + spare cookies) & HTTP 206 Range streaming
  *  - Optional local bgutil-pot + Cloudflare WARP IPv4 (tv_simply) fallback with matched SOCKS5 streaming
+ *  - Fast fail-through on WARP 403 (no wasted 12-18s yt-dlp retry loop) & client-matched headers
  *  - HMAC-SHA256 signed /stream & /prefetch URL verification
  *  - HMAC-SHA256 signed /admin/* telemetry, log viewer, cookies updater, probe & restart endpoints
  *  - Bounded ring-buffered logs & rolling metrics (auto-cleaning, zero disk/RAM bloat)
@@ -486,6 +487,27 @@ export function extractFetchErrorMessage(err) {
   if (causeCode && !base.includes(causeCode)) parts.push(causeCode);
   if (causeMsg && causeMsg !== base && !base.includes(causeMsg)) parts.push(causeMsg);
   return parts.join(' — ');
+}
+
+export function buildUpstreamRequestHeaders({
+  rangeHeader = '',
+  viaWarp = false,
+  defaultUserAgent = DEFAULT_USER_AGENT,
+} = {}) {
+  const headers = {};
+  if (!viaWarp && defaultUserAgent) {
+    headers['User-Agent'] = defaultUserAgent;
+  }
+  const cleanRange = String(rangeHeader || '').replace(/[\r\n]+/g, '').trim();
+  if (cleanRange) {
+    headers.Range = cleanRange;
+  }
+  return headers;
+}
+
+export function shouldRetryUpstream403({ status = 0, viaWarp = false } = {}) {
+  if (viaWarp) return false;
+  return status === 403 || status === 410;
 }
 
 export function extractYtDlpFailureText(err) {
@@ -1489,7 +1511,10 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             mediaUrl,
             {
               method: 'GET',
-              headers: { 'User-Agent': DEFAULT_USER_AGENT, Range: 'bytes=0-1023' },
+              headers: buildUpstreamRequestHeaders({
+                rangeHeader: 'bytes=0-1023',
+                viaWarp,
+              }),
             },
             { viaWarp }
           );
@@ -1693,8 +1718,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         const abortUpstream = () => ac.abort();
         res.on('close', abortUpstream);
         try {
-          const headers = { 'User-Agent': DEFAULT_USER_AGENT };
-          if (rangeHeader) headers.Range = rangeHeader;
+          const headers = buildUpstreamRequestHeaders({ rangeHeader, viaWarp });
           const upstream = await fetchUpstreamSmart(
             targetUrl,
             {
@@ -1704,7 +1728,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             },
             { viaWarp }
           );
-          return { upstream, ac, abortUpstream };
+          return { upstream, ac, abortUpstream, viaWarp };
         } catch (err) {
           res.off('close', abortUpstream);
           throw err;
@@ -1712,7 +1736,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       };
 
       let attempt = await doFetch(mediaUrl, Boolean(urlCache.get(videoId)?.viaWarp));
-      if (attempt.upstream.status === 403 || attempt.upstream.status === 410) {
+      if (shouldRetryUpstream403({ status: attempt.upstream.status, viaWarp: attempt.viaWarp })) {
         stats.upstream403Retries += 1;
         appendLog('warn', 'stream', `Upstream ${attempt.upstream.status}, me-refresh link`, { videoId });
         try {
@@ -1724,6 +1748,11 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         urlCache.delete(videoId);
         mediaUrl = await getCachedOrExtractAudioUrl(videoId, { forceRefresh: true });
         attempt = await doFetch(mediaUrl, Boolean(urlCache.get(videoId)?.viaWarp));
+      } else if (attempt.viaWarp && (attempt.upstream.status === 403 || attempt.upstream.status === 410)) {
+        urlCache.delete(videoId);
+        appendLog('warn', 'stream', `Upstream ${attempt.upstream.status} via WARP, lewati retry agar cepat fallback`, {
+          videoId,
+        });
       }
       return attempt;
     };

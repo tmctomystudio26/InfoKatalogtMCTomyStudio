@@ -16,6 +16,7 @@ import {
   validateCookiesUploadClient,
 } from './music-admin-logic.js';
 import {
+  buildUpstreamRequestHeaders,
   buildYtDlpExtractArgs,
   classifyYtDlpError,
   createAltareYtBridgeServer,
@@ -24,6 +25,7 @@ import {
   parseAndValidateNetscapeCookies,
   parseCurlHeaderBlock,
   sanitizeLogMessage,
+  shouldRetryUpstream403,
   signAdminBridgeRequest,
   verifyAdminBridgeRequest,
   withReadOnlyCookiesCopy,
@@ -1014,5 +1016,21 @@ describe('music-admin-core edge API & subdomain middleware', () => {
     const formatted = extractFetchErrorMessage(err);
     assert.match(formatted, /fetch failed/);
     assert.match(formatted, /ETIMEDOUT/);
+  });
+
+  it('omits Chrome UA on WARP streams and skips wasted 403 retries on WARP (v147)', () => {
+    const warpHeaders = buildUpstreamRequestHeaders({ rangeHeader: 'bytes=0-1023', viaWarp: true });
+    assert.equal(warpHeaders['User-Agent'], undefined);
+    assert.equal(warpHeaders.Range, 'bytes=0-1023');
+
+    const directHeaders = buildUpstreamRequestHeaders({ rangeHeader: 'bytes=0-1023', viaWarp: false });
+    assert.ok(directHeaders['User-Agent'].includes('Mozilla/5.0'));
+    assert.equal(directHeaders.Range, 'bytes=0-1023');
+
+    assert.equal(shouldRetryUpstream403({ status: 403, viaWarp: true }), false);
+    assert.equal(shouldRetryUpstream403({ status: 410, viaWarp: true }), false);
+    assert.equal(shouldRetryUpstream403({ status: 403, viaWarp: false }), true);
+    assert.equal(shouldRetryUpstream403({ status: 410, viaWarp: false }), true);
+    assert.equal(shouldRetryUpstream403({ status: 206, viaWarp: false }), false);
   });
 });
