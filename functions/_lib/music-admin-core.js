@@ -140,7 +140,7 @@ function buildSessionSetCookie(request, token, maxAgeSec = MUSIC_ADMIN_CONSTANTS
     `Max-Age=${Math.max(0, Math.floor(Number(maxAgeSec) || 0))}`,
   ];
   if (secure) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    attrs.push('Secure', 'SameSite=Lax');
   } else {
     attrs.push('SameSite=Lax');
   }

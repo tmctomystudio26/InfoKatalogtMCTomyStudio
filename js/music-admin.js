@@ -1,6 +1,6 @@
 /**
- * Frontend Controller for Manifestudio Music Bridge Operations Console (v147)
- * Security boundary: session Bearer token stays strictly in JS memory (never localStorage).
+ * Frontend Controller for Manifestudio Music Bridge Operations Console (v149)
+ * Security boundary: 30-day persistent HttpOnly cookie (no token in localStorage/sessionStorage).
  */
 
 import {
@@ -14,7 +14,7 @@ import {
   normalizeCookiesInputToNetscape,
   parseVideoIdOrUrl,
   validateCookiesUploadClient,
-} from './music-admin-logic.js?v=147';
+} from './music-admin-logic.js?v=149';
 
 const API_BASE = '/api/music-admin';
 const CSRF_HEADER = 'Manifestudio-Music-Admin';

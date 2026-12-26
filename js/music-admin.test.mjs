@@ -1057,8 +1057,8 @@ describe('music-admin-core edge API & subdomain middleware', () => {
     assert.match(setCookie, /HttpOnly/i);
     assert.match(setCookie, /Max-Age=2592000/);
     assert.match(setCookie, /Secure/i);
-    assert.match(setCookie, /SameSite=None/i);
-    assert.match(setCookie, /Partitioned/i);
+    assert.match(setCookie, /SameSite=Lax/i);
+    assert.doesNotMatch(setCookie, /SameSite=None/i);
     const cookiePair = setCookie.split(';')[0];
 
     // Refresh check using cookie only

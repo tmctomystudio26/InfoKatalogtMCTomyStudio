@@ -122,7 +122,7 @@ function buildCookieHeader(request, value, maxAgeSec) {
     `Max-Age=${Math.max(0, Math.floor(Number(maxAgeSec) || 0))}`,
   ];
   if (isSecureRequest(request)) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    attrs.push('Secure', 'SameSite=Lax');
   } else {
     attrs.push('SameSite=Lax');
   }
