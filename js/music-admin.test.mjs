@@ -1033,4 +1033,176 @@ describe('music-admin-core edge API & subdomain middleware', () => {
     assert.equal(shouldRetryUpstream403({ status: 410, viaWarp: false }), true);
     assert.equal(shouldRetryUpstream403({ status: 206, viaWarp: false }), false);
   });
+
+  it('persists music-admin login via 30-day HttpOnly cookie and revokes jti on logout', async () => {
+    const kv = makeKvMock();
+    const env = {
+      STORE_ACCESS_KV: kv,
+      MUSIC_ADMIN_SECRET: 'MusicAdminSecretTest123!',
+    };
+    const loginRes = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+        body: JSON.stringify({ password: 'MusicAdminSecretTest123!' }),
+      }),
+      env
+    );
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get('set-cookie') || '';
+    assert.match(setCookie, /music_admin_session=/);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /Max-Age=2592000/);
+    assert.match(setCookie, /Secure/i);
+    assert.match(setCookie, /SameSite=None/i);
+    assert.match(setCookie, /Partitioned/i);
+    const cookiePair = setCookie.split(';')[0];
+
+    // Refresh check using cookie only
+    const st1 = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=auth-status', {
+        headers: { Cookie: cookiePair },
+      }),
+      env
+    );
+    assert.equal((await st1.json()).authenticated, true);
+
+    // Logout revokes token jti server-side and clears cookie
+    const logoutRes = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=logout', {
+        method: 'POST',
+        headers: {
+          Cookie: cookiePair,
+          'X-Requested-With': 'Manifestudio-Music-Admin',
+        },
+      }),
+      env
+    );
+    assert.equal(logoutRes.status, 200);
+    assert.match(logoutRes.headers.get('set-cookie') || '', /Max-Age=0/i);
+
+    const st2 = await handleMusicAdminRequest(
+      new Request('https://music-admin.manifestudio.my.id/api/music-admin?action=auth-status', {
+        headers: { Cookie: cookiePair },
+      }),
+      env
+    );
+    assert.equal((await st2.json()).authenticated, false);
+  });
+
+  it('encrypts GitHub PAT server-side in admin-session, proxies repo contents, blocks traversal, and revokes on logout', async () => {
+    const { handleAdminSessionRequest, resetAdminSessionMemoryState } = await import(
+      '../functions/_lib/admin-session-core.js'
+    );
+    resetAdminSessionMemoryState();
+    const kv = makeKvMock();
+    const env = {
+      STORE_ACCESS_KV: kv,
+      ADMIN_SESSION_SECRET: 'test-admin-session-secret-xyz',
+    };
+    const mockFetch = async (targetUrl, opts = {}) => {
+      if (targetUrl === 'https://api.github.com/repos/demo/shop') {
+        assert.equal(opts.headers.Authorization, 'Bearer ghp_fake_token_for_unit_test_123456');
+        return new Response(JSON.stringify({ permissions: { push: true } }), { status: 200 });
+      }
+      if (targetUrl.includes('/contents/data/catalog.json')) {
+        assert.equal(opts.headers.Authorization, 'Bearer ghp_fake_token_for_unit_test_123456');
+        return new Response(JSON.stringify({ sha: 'abc123', content: '' }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const saveRes = await handleAdminSessionRequest(
+      new Request('https://manifestudio.my.id/api/admin-session?action=save', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'Manifestudio-Admin-Session',
+        },
+        body: JSON.stringify({
+          owner: 'demo',
+          repo: 'shop',
+          branch: 'main',
+          token: 'ghp_fake_token_for_unit_test_123456',
+        }),
+      }),
+      env,
+      { fetchImpl: mockFetch }
+    );
+    assert.equal(saveRes.status, 200);
+    const saveJson = await saveRes.json();
+    assert.equal(saveJson.authenticated, true);
+    assert.equal('token' in saveJson, false); // PAT must NEVER be echoed back
+    const cookiePair = (saveRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.match(cookiePair, /^ms_admin_session=[a-f0-9]{64}$/);
+
+    // Status restores owner/repo/branch without leaking PAT
+    const statusRes = await handleAdminSessionRequest(
+      new Request('https://manifestudio.my.id/api/admin-session?action=status', {
+        headers: { Cookie: cookiePair },
+      }),
+      env
+    );
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.authenticated, true);
+    assert.equal(statusJson.owner, 'demo');
+    assert.equal('token' in statusJson, false);
+
+    // Path traversal blocked
+    const badPath = await handleAdminSessionRequest(
+      new Request('https://manifestudio.my.id/api/admin-session?action=gh', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookiePair,
+          'X-Requested-With': 'Manifestudio-Admin-Session',
+        },
+        body: JSON.stringify({ method: 'GET', path: '../secret.env' }),
+      }),
+      env,
+      { fetchImpl: mockFetch }
+    );
+    assert.equal(badPath.status, 400);
+
+    // Valid proxy read succeeds using server-stored encrypted PAT
+    const okProxy = await handleAdminSessionRequest(
+      new Request('https://manifestudio.my.id/api/admin-session?action=gh', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookiePair,
+          'X-Requested-With': 'Manifestudio-Admin-Session',
+        },
+        body: JSON.stringify({ method: 'GET', path: 'data/catalog.json' }),
+      }),
+      env,
+      { fetchImpl: mockFetch }
+    );
+    assert.equal(okProxy.status, 200);
+    assert.equal((await okProxy.json()).sha, 'abc123');
+
+    // Logout deletes KV record and invalidates cookie
+    const outRes = await handleAdminSessionRequest(
+      new Request('https://manifestudio.my.id/api/admin-session?action=logout', {
+        method: 'POST',
+        headers: {
+          Cookie: cookiePair,
+          'X-Requested-With': 'Manifestudio-Admin-Session',
+        },
+      }),
+      env
+    );
+    assert.equal(outRes.status, 200);
+    const afterOut = await handleAdminSessionRequest(
+      new Request('https://manifestudio.my.id/api/admin-session?action=status', {
+        headers: { Cookie: cookiePair },
+      }),
+      env
+    );
+    assert.equal((await afterOut.json()).authenticated, false);
+  });
 });
+

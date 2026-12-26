@@ -20,7 +20,7 @@ const API_BASE = '/api/music-admin';
 const CSRF_HEADER = 'Manifestudio-Music-Admin';
 
 const state = {
-  sessionToken: '',
+  authenticated: false,
   actor: '',
   authMode: 'env-secret',
   needsBootstrapClaim: false,
@@ -69,9 +69,6 @@ function applyTheme(theme) {
 
 async function apiRequest(action, { method = 'GET', body = null, skipAuth = false } = {}) {
   const headers = { 'X-Requested-With': CSRF_HEADER };
-  if (state.sessionToken && !skipAuth) {
-    headers.Authorization = `Bearer ${state.sessionToken}`;
-  }
   if (body && method !== 'GET') {
     headers['Content-Type'] = 'application/json';
   }
@@ -79,19 +76,31 @@ async function apiRequest(action, { method = 'GET', body = null, skipAuth = fals
   const res = await fetch(url, {
     method,
     headers,
+    credentials: 'include',
     body: body && method !== 'GET' ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  if (res.status === 401 && state.sessionToken && !skipAuth) {
-    lockSession('Sesi berakhir, silakan login ulang.');
+  if (res.status === 401 && state.authenticated && !skipAuth && action !== 'logout' && action !== 'auth-status') {
+    lockSession('Sesi berakhir, silakan login ulang.', { callServer: false });
   }
   return { status: res.status, ok: res.ok && data?.ok !== false, data };
 }
 
-function lockSession(message = '') {
-  state.sessionToken = '';
+async function lockSession(message = '', { callServer = true } = {}) {
+  state.authenticated = false;
   state.actor = '';
   stopPolling();
+  if (callServer) {
+    try {
+      await fetch(`${API_BASE}?action=logout`, {
+        method: 'POST',
+        headers: { 'X-Requested-With': CSRF_HEADER },
+        credentials: 'include',
+      });
+    } catch {
+      // Proceed with local lock even if offline
+    }
+  }
   $('ma-workspace').hidden = true;
   $('ma-topnav').hidden = true;
   $('ma-lock-btn').hidden = true;
@@ -101,14 +110,20 @@ function lockSession(message = '') {
     errEl.textContent = message;
     errEl.hidden = false;
   }
-  refreshAuthStatus();
+  refreshAuthStatus({ autoEnter: false });
 }
 
-async function refreshAuthStatus() {
-  const res = await apiRequest('auth-status');
+async function refreshAuthStatus({ autoEnter = true } = {}) {
+  const res = await apiRequest('auth-status', { skipAuth: true });
   if (!res.data) return;
   state.authMode = res.data.authMode || 'env-secret';
   state.needsBootstrapClaim = Boolean(res.data.needsBootstrapClaim);
+
+  if (autoEnter && res.data.authenticated) {
+    state.authenticated = true;
+    enterWorkspace(res.data.actor || 'admin');
+    return;
+  }
 
   const heading = $('ma-gate-heading');
   const sub = $('ma-gate-subtitle');
@@ -124,13 +139,14 @@ async function refreshAuthStatus() {
   } else {
     heading.textContent = 'Masuk Konsol Musik Admin';
     sub.textContent =
-      'Masukkan password admin konsol, MUSIC_ADMIN_SECRET, YT_BRIDGE_SECRET, atau token GitHub repo.';
+      'Masukkan password admin konsol, MUSIC_ADMIN_SECRET, YT_BRIDGE_SECRET, atau token GitHub repo. Sesi bertahan 30 hari (HttpOnly Cookie).';
     label.textContent = 'Password / Kunci Akses';
     submit.textContent = 'Buka Konsol';
   }
 }
 
 function enterWorkspace(actor) {
+  state.authenticated = true;
   state.actor = actor || 'admin';
   $('ma-gate-view').hidden = true;
   $('ma-workspace').hidden = false;
@@ -155,7 +171,7 @@ function switchTab(tabId) {
 
 function startPolling() {
   stopPolling();
-  if (state.pollMs > 0 && state.sessionToken) {
+  if (state.pollMs > 0 && state.authenticated) {
     state.pollTimer = setInterval(() => {
       if (!document.hidden) fetchTelemetry({ silent: true });
     }, state.pollMs);
@@ -170,7 +186,7 @@ function stopPolling() {
 }
 
 async function fetchTelemetry({ silent = false, pingOnly = false } = {}) {
-  if (!state.sessionToken) return;
+  if (!state.authenticated) return;
   const action = pingOnly ? 'ping' : 'telemetry';
   const res = await apiRequest(action);
   if (!res.data) {
@@ -513,7 +529,7 @@ function bindEvents() {
     });
     btn.disabled = false;
 
-    if (!res.ok || !res.data?.token) {
+    if (!res.ok) {
       errEl.textContent =
         res.data?.error ||
         (res.data?.reason === 'rate_limited'
@@ -524,12 +540,12 @@ function bindEvents() {
     }
 
     $('ma-auth-secret').value = '';
-    state.sessionToken = res.data.token;
+    state.authenticated = true;
     state.needsBootstrapClaim = false;
-    enterWorkspace(res.data.actor);
+    enterWorkspace(res.data?.actor);
   });
 
-  $('ma-lock-btn')?.addEventListener('click', () => lockSession(''));
+  $('ma-lock-btn')?.addEventListener('click', () => lockSession('Kamu telah keluar dari konsol.', { callServer: true }));
 
   document.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -779,9 +795,6 @@ function bindEvents() {
       return;
     }
 
-    if (res.data?.token) {
-      state.sessionToken = res.data.token;
-    }
     if (res.data?.actor) {
       state.actor = res.data.actor;
       if ($('ma-meta-actor')) $('ma-meta-actor').textContent = state.actor;
@@ -819,7 +832,6 @@ function bindEvents() {
       return;
     }
 
-    if (res.data?.token) state.sessionToken = res.data.token;
     if (res.data?.actor) {
       state.actor = res.data.actor;
       if ($('ma-meta-actor')) $('ma-meta-actor').textContent = state.actor;

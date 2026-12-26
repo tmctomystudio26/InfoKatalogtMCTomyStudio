@@ -138,9 +138,134 @@ const UTILITY_ICON_PRESETS = [
   { value: './assets/icons/tool-donate.svg', label: 'Ikon Please Donate' },
 ];
 
+const ADMIN_SESSION_API = Object.freeze({
+  url: '/api/admin-session',
+  csrfHeaderName: 'X-Requested-With',
+  csrfHeaderValue: 'Manifestudio-Admin-Session',
+});
+
+function sanitizeSvgContent(rawSvg = '') {
+  return String(rawSvg || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
+    .replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(href|xlink:href|src)\s*=\s*(["'])\s*(?:javascript|vbscript|data:text\/html)[^"']*\2/gi, '$1=""');
+}
+
+async function checkServerAdminSession() {
+  try {
+    const res = await fetch(`${ADMIN_SESSION_API.url}?action=status`, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (data?.ok && data.authenticated && data.owner && data.repo) {
+      return data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveServerAdminSession({ owner, repo, branch, token }) {
+  try {
+    const res = await fetch(`${ADMIN_SESSION_API.url}?action=save`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        [ADMIN_SESSION_API.csrfHeaderName]: ADMIN_SESSION_API.csrfHeaderValue,
+      },
+      body: JSON.stringify({ owner, repo, branch, token }),
+    });
+    if (!res.ok) return { ok: false };
+    const data = await res.json().catch(() => ({ ok: false }));
+    return data?.ok ? data : { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function logoutServerAdminSession() {
+  try {
+    await fetch(`${ADMIN_SESSION_API.url}?action=logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        [ADMIN_SESSION_API.csrfHeaderName]: ADMIN_SESSION_API.csrfHeaderValue,
+      },
+    });
+  } catch {
+    // Allow client lock even if offline
+  }
+}
+
+async function ghContentsRequest({ method = 'GET', filePath, branch, content, message, sha, owner, repo, token }) {
+  if (adminState.serverSession) {
+    const res = await fetch(`${ADMIN_SESSION_API.url}?action=gh`, {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        [ADMIN_SESSION_API.csrfHeaderName]: ADMIN_SESSION_API.csrfHeaderValue,
+      },
+      body: JSON.stringify({ method, path: filePath, branch, content, message, sha }),
+    });
+    if (res.status === 401) {
+      adminState.serverSession = false;
+      lockVaultSession({ callServer: false, message: 'Sesi admin berakhir. Silakan buka kembali.' });
+    }
+    return res;
+  }
+  const endpoint = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeRepoPathSegments(filePath)}`;
+  const headers = { Accept: 'application/vnd.github+json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (method === 'GET') {
+    return fetch(`${endpoint}?ref=${encodeURIComponent(branch)}`, { headers, cache: 'no-store' });
+  }
+  headers['Content-Type'] = 'application/json';
+  const body =
+    method === 'DELETE'
+      ? { message, sha, branch }
+      : { message, content, branch, ...(sha ? { sha } : {}) };
+  return fetch(endpoint, { method, headers, body: JSON.stringify(body) });
+}
+
+async function storeVaultAdminRequest(method = 'GET', payload = null) {
+  if (adminState.serverSession) {
+    return fetch(`${ADMIN_SESSION_API.url}?action=store-vault`, {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        [ADMIN_SESSION_API.csrfHeaderName]: ADMIN_SESSION_API.csrfHeaderValue,
+      },
+      body: JSON.stringify({ method, payload }),
+    });
+  }
+  const headers = { Authorization: `Bearer ${adminState.ghConfig.token}` };
+  if (method === 'POST') {
+    headers['Content-Type'] = 'application/json';
+    headers[STORE_VAULT_API.csrfHeaderName] = STORE_VAULT_API.csrfHeaderValue;
+  }
+  return fetch(STORE_VAULT_API.adminUrl, {
+    method,
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers,
+    body: method === 'POST' ? JSON.stringify(payload || {}) : undefined,
+  });
+}
+
 const adminState = {
   theme: 'dark',
   unlocked: false,
+  serverSession: false,
   confirmResetVault: false,
   catalog: getDefaultCatalogSnapshot(),
   baseCatalog: null,
@@ -301,7 +426,7 @@ async function compressLogoFile(file) {
 
   if (file.type === 'image/svg+xml') {
     const text = await file.text();
-    const cleanedSvg = text.replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '');
+    const cleanedSvg = sanitizeSvgContent(text);
     const base64Content = encodeBase64Utf8(cleanedSvg);
     return {
       ext: 'svg',
@@ -370,7 +495,7 @@ async function compressWideImageFile(file, { maxW = 1280, maxH = 720, quality = 
 
   if (file.type === 'image/svg+xml') {
     const text = await file.text();
-    const cleanedSvg = text.replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '');
+    const cleanedSvg = sanitizeSvgContent(text);
     const base64Content = encodeBase64Utf8(cleanedSvg);
     return {
       ext: 'svg',
@@ -542,15 +667,19 @@ function renderGateScreen() {
   }
 }
 
-function lockVaultSession() {
+async function lockVaultSession({ callServer = true, message = '' } = {}) {
   adminState.unlocked = false;
+  adminState.serverSession = false;
   adminState.ghConfig = { owner: '', repo: '', branch: 'main', token: '' };
   adminState.confirmResetVault = false;
   const unlockInput = document.getElementById('unlock-password');
   if (unlockInput) unlockInput.value = '';
-  setStatusBox('lock-status-box', '');
+  if (callServer) {
+    await logoutServerAdminSession();
+  }
+  setStatusBox('lock-status-box', message || '', message ? 'error' : '');
   renderGateScreen();
-  showToast('Brankas Admin dikunci.');
+  showToast(message || 'Sesi Admin telah keluar & dikunci.');
 }
 
 function renderStoreVaultStatusUi(data, errMsg = '') {
@@ -641,17 +770,10 @@ function renderStoreVaultStatusUi(data, errMsg = '') {
 }
 
 async function refreshStoreVaultStatus() {
-  if (!adminState.unlocked || !adminState.ghConfig?.token) return;
+  if (!adminState.unlocked || (!adminState.serverSession && !adminState.ghConfig?.token)) return;
   const msgEl = document.getElementById('store-vault-action-msg');
   try {
-    const res = await fetch(STORE_VAULT_API.adminUrl, {
-      method: 'GET',
-      credentials: 'same-origin',
-      cache: 'no-store',
-      headers: {
-        Authorization: `Bearer ${adminState.ghConfig.token}`,
-      },
-    });
+    const res = await storeVaultAdminRequest('GET');
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       renderStoreVaultStatusUi(
@@ -2622,60 +2744,49 @@ function syncNewProductLogoUi() {
 }
 
 async function putGitHubFile({ owner, repo, branch, token, filePath, base64Content, message, sha = null }) {
-  const endpoint = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeRepoPathSegments(filePath)}`;
-  const body = {
-    message,
-    content: base64Content,
-    branch,
-    ...(sha ? { sha } : {}),
-  };
-  const res = await fetch(endpoint, {
+  const res = await ghContentsRequest({
     method: 'PUT',
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
+    owner,
+    repo,
+    branch,
+    token,
+    filePath,
+    content: base64Content,
+    message,
+    sha,
   });
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
-    throw new Error(errData.message || `GitHub HTTP ${res.status} (${filePath})`);
+    throw new Error(errData.message || errData.error || `GitHub HTTP ${res.status} (${filePath})`);
   }
   return res.json();
 }
 
 async function deleteGitHubFile({ owner, repo, branch, token, filePath, message }) {
-  const endpoint = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeRepoPathSegments(filePath)}`;
-  const getRes = await fetch(`${endpoint}?ref=${encodeURIComponent(branch)}`, {
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-    },
-    cache: 'no-store',
+  const getRes = await ghContentsRequest({
+    method: 'GET',
+    owner,
+    repo,
+    branch,
+    token,
+    filePath,
   });
 
-  if (getRes.status === 404) {
-    return false;
-  }
-  if (!getRes.ok) {
+  if (getRes.status === 404 || !getRes.ok) {
     return false;
   }
   const meta = await getRes.json();
   if (!meta?.sha) return false;
 
-  const delRes = await fetch(endpoint, {
+  const delRes = await ghContentsRequest({
     method: 'DELETE',
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      message,
-      sha: meta.sha,
-      branch,
-    }),
+    owner,
+    repo,
+    branch,
+    token,
+    filePath,
+    message,
+    sha: meta.sha,
   });
   return delRes.ok;
 }
@@ -2683,14 +2794,17 @@ async function deleteGitHubFile({ owner, repo, branch, token, filePath, message 
 async function pullFromGitHub() {
   if (!adminState.unlocked) return;
   const { owner, repo, branch, token } = adminState.ghConfig;
-  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/data/catalog.json?ref=${encodeURIComponent(branch)}`;
-
-  const headers = { Accept: 'application/vnd.github+json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
 
   setStatusBox('admin-status-box', 'Mengambil data terbaru dari GitHub...', 'info');
   try {
-    const res = await fetch(url, { headers, cache: 'no-store' });
+    const res = await ghContentsRequest({
+      method: 'GET',
+      owner,
+      repo,
+      branch,
+      token,
+      filePath: 'data/catalog.json',
+    });
     if (!res.ok) {
       throw new Error(`GitHub HTTP ${res.status}`);
     }
@@ -3009,11 +3123,14 @@ async function pullHistoryFromGitHub() {
   const { owner, repo, branch, token } = adminState.ghConfig;
   if (!owner || !repo) return;
 
-  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/data/catalog-history.json?ref=${encodeURIComponent(branch)}`;
-  const headers = { Accept: 'application/vnd.github+json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
-
-  const res = await fetch(url, { headers, cache: 'no-store' });
+  const res = await ghContentsRequest({
+    method: 'GET',
+    owner,
+    repo,
+    branch,
+    token,
+    filePath: 'data/catalog-history.json',
+  });
   if (!res.ok) return;
   const payload = await res.json();
   adminState.historySha = payload.sha || null;
@@ -3024,15 +3141,15 @@ async function pullHistoryFromGitHub() {
 }
 
 async function syncHistoryToGitHub({ owner, repo, branch, token, logs }) {
-  const endpoint = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/data/catalog-history.json`;
   let sha = adminState.historySha;
   try {
-    const getRes = await fetch(`${endpoint}?ref=${encodeURIComponent(branch)}`, {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${token}`,
-      },
-      cache: 'no-store',
+    const getRes = await ghContentsRequest({
+      method: 'GET',
+      owner,
+      repo,
+      branch,
+      token,
+      filePath: 'data/catalog-history.json',
     });
     if (getRes.ok) {
       const meta = await getRes.json();
@@ -3068,13 +3185,13 @@ async function syncHistoryToGitHub({ owner, repo, branch, token, logs }) {
 }
 
 async function syncOpenGraphIndexHtmlToGitHub({ owner, repo, branch, token, brand }) {
-  const endpoint = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/index.html`;
-  const getRes = await fetch(`${endpoint}?ref=${encodeURIComponent(branch)}`, {
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-    },
-    cache: 'no-store',
+  const getRes = await ghContentsRequest({
+    method: 'GET',
+    owner,
+    repo,
+    branch,
+    token,
+    filePath: 'index.html',
   });
   if (!getRes.ok) return false;
   const meta = await getRes.json();
@@ -3107,6 +3224,29 @@ function putGitHubFileWithProgress({
   sha = null,
   onUploadProgress = null,
 }) {
+  if (adminState.serverSession) {
+    return (async () => {
+      onUploadProgress?.(0.25);
+      const res = await ghContentsRequest({
+        method: 'PUT',
+        owner,
+        repo,
+        branch,
+        token,
+        filePath,
+        content: base64Content,
+        message,
+        sha,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.message || data.error || `GitHub HTTP ${res.status} (${filePath})`);
+      }
+      onUploadProgress?.(1);
+      return data;
+    })();
+  }
+
   const endpoint = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeRepoPathSegments(filePath)}`;
   const bodyStr = JSON.stringify({
     message,
@@ -3153,8 +3293,8 @@ function putGitHubFileWithProgress({
 async function publishToGitHub() {
   if (!adminState.unlocked || adminState.isPublishing) return;
   const { owner, repo, branch, token } = adminState.ghConfig;
-  if (!token) {
-    setStatusBox('admin-status-box', 'Sesi token kosong. Kunci lalu buka kembali brankas Anda.', 'error');
+  if (!adminState.serverSession && !token) {
+    setStatusBox('admin-status-box', 'Sesi token kosong. Logout lalu masuk kembali.', 'error');
     return;
   }
 
@@ -3162,7 +3302,6 @@ async function publishToGitHub() {
   const publishBtn = document.getElementById('publish-github-btn');
   if (publishBtn) publishBtn.disabled = true;
 
-  const endpoint = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/data/catalog.json`;
   setStatusBox('admin-status-box', 'Mengunggah perubahan, banner, OpenGraph & logo ke GitHub Pages...', 'info');
 
   try {
@@ -3331,12 +3470,13 @@ async function publishToGitHub() {
     // 2. Fetch latest catalog.json SHA
     updateWeightedProgress(0.15, 'Memeriksa versi catalog.json di GitHub...');
     let prevRemoteCatalog = null;
-    const getRes = await fetch(`${endpoint}?ref=${encodeURIComponent(branch)}`, {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${token}`,
-      },
-      cache: 'no-store',
+    const getRes = await ghContentsRequest({
+      method: 'GET',
+      owner,
+      repo,
+      branch,
+      token,
+      filePath: 'data/catalog.json',
     });
 
     let latestSha = adminState.remoteSha;
@@ -3495,7 +3635,7 @@ function bindEvents() {
     applyTheme();
   });
 
-  document.getElementById('lock-vault-btn')?.addEventListener('click', lockVaultSession);
+  document.getElementById('lock-vault-btn')?.addEventListener('click', () => lockVaultSession({ callServer: true }));
 
   document.querySelectorAll('[data-toggle-secret]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -3542,15 +3682,22 @@ function bindEvents() {
       if (!decrypted || !decrypted.token || !decrypted.owner || !decrypted.repo) {
         throw new Error('Data brankas tidak lengkap.');
       }
-      adminState.ghConfig = {
+      const savedSrv = await saveServerAdminSession({
         owner: decrypted.owner,
         repo: decrypted.repo,
         branch: decrypted.branch || 'main',
         token: decrypted.token,
+      });
+      adminState.serverSession = Boolean(savedSrv?.ok);
+      adminState.ghConfig = {
+        owner: decrypted.owner,
+        repo: decrypted.repo,
+        branch: decrypted.branch || 'main',
+        token: adminState.serverSession ? '' : decrypted.token,
       };
       setStatusBox('lock-status-box', '');
       await openUnlockedDashboard();
-      showToast('Brankas Admin terbuka.');
+      showToast(adminState.serverSession ? 'Brankas terbuka · Sesi tersimpan 30 hari.' : 'Brankas Admin terbuka.');
     } catch (err) {
       setStatusBox('lock-status-box', err.message || 'Password brankas salah.', 'error');
     } finally {
@@ -3584,11 +3731,17 @@ function bindEvents() {
 
       const encryptedVault = await encryptVault({ owner, repo, branch, token }, password);
       localStorage.setItem(ADMIN_VAULT_STORAGE_KEY, JSON.stringify(encryptedVault));
-      adminState.ghConfig = { owner, repo, branch, token };
+      const savedSrv = await saveServerAdminSession({ owner, repo, branch, token });
+      adminState.serverSession = Boolean(savedSrv?.ok);
+      adminState.ghConfig = { owner, repo, branch, token: adminState.serverSession ? '' : token };
       e.target.reset();
       setStatusBox('lock-status-box', '');
       await openUnlockedDashboard();
-      showToast('Token terverifikasi & dienkripsi ke brankas.');
+      showToast(
+        adminState.serverSession
+          ? 'Token terverifikasi · Sesi tersimpan aman 30 hari.'
+          : 'Token terverifikasi & dienkripsi ke brankas.'
+      );
     } catch (err) {
       setStatusBox(
         'lock-status-box',
@@ -4184,7 +4337,7 @@ function bindEvents() {
   });
 
   document.getElementById('store-access-save-vault-btn')?.addEventListener('click', async () => {
-    if (!adminState.unlocked || !adminState.ghConfig?.token) {
+    if (!adminState.unlocked || (!adminState.serverSession && !adminState.ghConfig?.token)) {
       showToast('Buka Brankas Admin dengan token GitHub terlebih dahulu.');
       return;
     }
@@ -4218,29 +4371,20 @@ function bindEvents() {
     if (msgEl) msgEl.textContent = 'Memverifikasi token GitHub & mengenkripsi pengaturan Store + Kontak di server...';
 
     try {
-      const res = await fetch(STORE_VAULT_API.adminUrl, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminState.ghConfig.token}`,
-          [STORE_VAULT_API.csrfHeaderName]: STORE_VAULT_API.csrfHeaderValue,
-        },
-        body: JSON.stringify({
-          action: 'update',
-          enabled,
-          newKey,
-          storeOrigin,
-          promptTitle: String(titleEl?.value || '').trim(),
-          promptDescription: String(descEl?.value || '').trim(),
-          contactEnabled,
-          contactSameAsStoreKey,
-          newContactKey,
-          whatsappNumber: String(contactWaEl?.value || '').trim(),
-          instagramUrl: String(contactIgEl?.value || '').trim(),
-          tiktokUrl: String(contactTtEl?.value || '').trim(),
-          contactPromptDescription: String(contactDescEl?.value || '').trim(),
-        }),
+      const res = await storeVaultAdminRequest('POST', {
+        action: 'update',
+        enabled,
+        newKey,
+        storeOrigin,
+        promptTitle: String(titleEl?.value || '').trim(),
+        promptDescription: String(descEl?.value || '').trim(),
+        contactEnabled,
+        contactSameAsStoreKey,
+        newContactKey,
+        whatsappNumber: String(contactWaEl?.value || '').trim(),
+        instagramUrl: String(contactIgEl?.value || '').trim(),
+        tiktokUrl: String(contactTtEl?.value || '').trim(),
+        contactPromptDescription: String(contactDescEl?.value || '').trim(),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
@@ -4280,21 +4424,12 @@ function bindEvents() {
   });
 
   document.getElementById('store-access-revoke-btn')?.addEventListener('click', async () => {
-    if (!adminState.unlocked || !adminState.ghConfig?.token) return;
+    if (!adminState.unlocked || (!adminState.serverSession && !adminState.ghConfig?.token)) return;
     const revokeBtn = document.getElementById('store-access-revoke-btn');
     const msgEl = document.getElementById('store-vault-action-msg');
     if (revokeBtn) revokeBtn.disabled = true;
     try {
-      const res = await fetch(STORE_VAULT_API.adminUrl, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminState.ghConfig.token}`,
-          [STORE_VAULT_API.csrfHeaderName]: STORE_VAULT_API.csrfHeaderValue,
-        },
-        body: JSON.stringify({ action: 'revoke_sessions' }),
-      });
+      const res = await storeVaultAdminRequest('POST', { action: 'revoke_sessions' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
         showToast(data?.message || 'Gagal mencabut sesi aktif.');
@@ -5567,7 +5702,7 @@ function bindAdminDonationsEvents() {
   });
 }
 
-function bootstrapAdmin() {
+async function bootstrapAdmin() {
   loadTheme();
   applyTheme();
   bindEvents();
@@ -5578,6 +5713,17 @@ function bootstrapAdmin() {
     (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
   ) {
     window.__unlockAdminForLocalVerification = () => openUnlockedDashboard();
+  }
+  const activeSrv = await checkServerAdminSession();
+  if (activeSrv?.authenticated) {
+    adminState.serverSession = true;
+    adminState.ghConfig = {
+      owner: activeSrv.owner,
+      repo: activeSrv.repo,
+      branch: activeSrv.branch || 'main',
+      token: '',
+    };
+    await openUnlockedDashboard();
   }
 }
 

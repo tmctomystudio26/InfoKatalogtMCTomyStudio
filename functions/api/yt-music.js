@@ -2304,13 +2304,47 @@ export function rewriteHlsManifest(manifestText, baseManifestUrl) {
     .join('\n');
 }
 
+async function safeProxyFetch(target, options, timeoutMs) {
+  let currentUrl = target;
+  for (let hop = 0; hop < 2; hop += 1) {
+    if (!isAllowedAudioProxyUrl(currentUrl)) {
+      return null;
+    }
+    const res = await fetchWithTimeout(
+      currentUrl,
+      { ...options, redirect: 'manual' },
+      timeoutMs
+    );
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location') || '';
+      if (!loc) return res;
+      let nextUrl = '';
+      try {
+        nextUrl = new URL(loc, currentUrl).toString();
+      } catch {
+        return null;
+      }
+      if (!isAllowedAudioProxyUrl(nextUrl)) {
+        return null;
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return res;
+  }
+  return null;
+}
+
 async function handleScHlsProxy(url) {
   const target = String(url.searchParams.get('u') || '').trim();
   if (!isAllowedAudioProxyUrl(target)) {
     return jsonResponse({ ok: false, error: 'URL media tidak diizinkan.' }, 403);
   }
   try {
-    const res = await fetchWithTimeout(target, { headers: { 'User-Agent': USER_AGENT_WEB } }, 6000);
+    const res = await safeProxyFetch(target, { headers: { 'User-Agent': USER_AGENT_WEB } }, 6000);
+    if (!res) {
+      return jsonResponse({ ok: false, error: 'Redirect media tidak diizinkan.' }, 403);
+    }
     if (!res.ok) {
       return new Response('Upstream HLS error', {
         status: res.status,
@@ -2344,7 +2378,7 @@ async function handleScMediaProxy(request, url) {
     const reqHeaders = { 'User-Agent': USER_AGENT_WEB };
     if (normalized.rangeHeader) reqHeaders.Range = normalized.rangeHeader;
 
-    const upstream = await fetchWithTimeout(
+    const upstream = await safeProxyFetch(
       target,
       {
         method: normalized.method,
@@ -2352,6 +2386,9 @@ async function handleScMediaProxy(request, url) {
       },
       10000
     );
+    if (!upstream) {
+      return jsonResponse({ ok: false, error: 'Redirect media tidak diizinkan.' }, 403);
+    }
     const cacheable = upstream.ok || upstream.status === 206;
     const outHeaders = corsHeaders({
       'Content-Type': upstream.headers.get('content-type') || 'audio/mpeg',

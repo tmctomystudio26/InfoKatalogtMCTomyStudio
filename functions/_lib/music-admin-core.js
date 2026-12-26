@@ -30,7 +30,9 @@ export const MUSIC_ADMIN_CONSTANTS = Object.freeze({
   rateLimitPrefix: 'rl:music_admin:',
   csrfHeaderName: 'x-requested-with',
   csrfHeaderValue: 'Manifestudio-Music-Admin',
-  sessionTtlSec: 4 * 3600,
+  cookieName: 'music_admin_session',
+  revokedPrefix: 'music_admin:revoked:',
+  sessionTtlSec: 30 * 24 * 3600, // 30 days persistent login
   pbkdf2Iterations: 100000,
   minClaimPasswordLength: 8,
   maxClaimPasswordLength: 128,
@@ -98,24 +100,106 @@ export function resetMusicAdminMemoryState() {
   volatileSessionKey = null;
 }
 
+function parseCookies(headerValue = '') {
+  const out = {};
+  const raw = String(headerValue || '');
+  if (!raw) return out;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function isSecureEdgeRequest(request) {
+  try {
+    if (new URL(request.url).protocol === 'https:') return true;
+  } catch {
+    // ignore
+  }
+  const fwdProto = (request.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  if (fwdProto === 'https') return true;
+  const origin = (request.headers.get('origin') || '').trim().toLowerCase();
+  return origin.startsWith('https://');
+}
+
+function buildSessionSetCookie(request, token, maxAgeSec = MUSIC_ADMIN_CONSTANTS.sessionTtlSec) {
+  const secure = isSecureEdgeRequest(request);
+  const attrs = [
+    `${MUSIC_ADMIN_CONSTANTS.cookieName}=${encodeURIComponent(String(token || ''))}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${Math.max(0, Math.floor(Number(maxAgeSec) || 0))}`,
+  ];
+  if (secure) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  return attrs.join('; ');
+}
+
+function extractRequestToken(request) {
+  const authHeader = (request.headers.get('authorization') || '').trim();
+  const bearer = authHeader.match(/^Bearer\s+(.+)$/i)?.[1] || '';
+  if (bearer) return bearer;
+  const cookies = parseCookies(request.headers.get('cookie') || '');
+  return String(cookies[MUSIC_ADMIN_CONSTANTS.cookieName] || '').trim();
+}
+
+async function kvPutJsonWithTtl(env, key, value, ttlSec) {
+  const serialized = JSON.stringify(value);
+  const kv = getKv(env);
+  if (kv) {
+    await kv.put(key, serialized, ttlSec ? { expirationTtl: Math.max(60, Math.floor(ttlSec)) } : undefined);
+  } else {
+    memoryState.set(key, serialized);
+  }
+}
+
+async function revokeSessionJti(env, payload, nowSec) {
+  const jti = String(payload?.jti || '').trim();
+  if (!jti) return false;
+  const ttl = Math.max(60, Number(payload.exp || nowSec + 3600) - nowSec);
+  await kvPutJsonWithTtl(env, `${MUSIC_ADMIN_CONSTANTS.revokedPrefix}${jti}`, { revokedAt: nowSec }, ttl);
+  return true;
+}
+
+async function isSessionJtiRevoked(env, payload) {
+  const jti = String(payload?.jti || '').trim();
+  if (!jti) return false;
+  const rec = await kvGetJson(env, `${MUSIC_ADMIN_CONSTANTS.revokedPrefix}${jti}`);
+  return Boolean(rec && rec.revokedAt);
+}
+
 function adminJsonResponse(request, data, status = 200, extraHeaders = {}) {
   const reqOrigin = (request.headers.get('origin') || '').trim();
   const urlOrigin = new URL(request.url).origin;
-  const allowOrigin = reqOrigin && reqOrigin === urlOrigin ? reqOrigin : urlOrigin;
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store, no-cache, must-revalidate',
-      'X-Content-Type-Options': 'nosniff',
-      'X-Robots-Tag': 'noindex, nofollow',
-      'Access-Control-Allow-Origin': allowOrigin,
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
-      Vary: 'Origin',
-      ...extraHeaders,
-    },
-  });
+  const isExactSameOrigin = Boolean(reqOrigin && reqOrigin === urlOrigin);
+  const allowOrigin = isExactSameOrigin ? reqOrigin : urlOrigin;
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Robots-Tag': 'noindex, nofollow',
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+    Vary: 'Origin',
+    ...extraHeaders,
+  };
+  if (isExactSameOrigin) {
+    headers['Access-Control-Allow-Credentials'] = 'true';
+  }
+  return new Response(JSON.stringify(data), { status, headers });
 }
 
 async function getSessionSigningBytes(env = {}) {
@@ -146,7 +230,8 @@ async function getSessionSigningBytes(env = {}) {
 }
 
 async function signSessionToken(payloadObj, signingBytes) {
-  const payloadB64 = bytesToBase64Url(encoder.encode(JSON.stringify(payloadObj)));
+  const withJti = { jti: bytesToHex(randomBytes(16)), ...payloadObj };
+  const payloadB64 = bytesToBase64Url(encoder.encode(JSON.stringify(withJti)));
   const key = await crypto.subtle.importKey(
     'raw',
     signingBytes,
@@ -448,9 +533,9 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
 
   // Public auth status check (returns zero sensitive values)
   if (request.method === 'GET' && url.searchParams.get('action') === 'auth-status') {
-    const authHeader = (request.headers.get('authorization') || '').trim();
-    const bearer = authHeader.match(/^Bearer\s+(.+)$/i)?.[1] || '';
-    const session = bearer ? await verifySessionToken(bearer, signingBytes, reqHost, nowSec, currentPwVer) : null;
+    const token = extractRequestToken(request);
+    const verified = token ? await verifySessionToken(token, signingBytes, reqHost, nowSec, currentPwVer) : null;
+    const session = verified && !(await isSessionJtiRevoked(env, verified)) ? verified : null;
     return adminJsonResponse(request, {
       ok: true,
       authenticated: Boolean(session),
@@ -478,6 +563,19 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
   // Bootstrap Claim OR Login
   if (request.method === 'POST') {
     const action = url.searchParams.get('action') || '';
+    if (action === 'logout') {
+      const token = extractRequestToken(request);
+      if (token) {
+        const verified = await verifySessionToken(token, signingBytes, reqHost, nowSec, 0);
+        if (verified) await revokeSessionJti(env, verified, nowSec);
+      }
+      return adminJsonResponse(
+        request,
+        { ok: true, loggedOut: true },
+        200,
+        { 'Set-Cookie': buildSessionSetCookie(request, '', 0) }
+      );
+    }
     if (action === 'claim' || action === 'login') {
       const rl = await checkRateLimit(env, rlKey, nowSec);
       if (rl.locked) {
@@ -522,12 +620,17 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
           { scope: 'music-admin', actor: 'claimed-preview-admin', host: reqHost, iat: nowSec, exp: nowSec + MUSIC_ADMIN_CONSTANTS.sessionTtlSec },
           signingBytes
         );
-        return adminJsonResponse(request, {
-          ok: true,
-          token: sessionToken,
-          actor: 'claimed-preview-admin',
-          expiresInSec: MUSIC_ADMIN_CONSTANTS.sessionTtlSec,
-        });
+        return adminJsonResponse(
+          request,
+          {
+            ok: true,
+            token: sessionToken,
+            actor: 'claimed-preview-admin',
+            expiresInSec: MUSIC_ADMIN_CONSTANTS.sessionTtlSec,
+          },
+          200,
+          { 'Set-Cookie': buildSessionSetCookie(request, sessionToken) }
+        );
       }
 
       // action === 'login'
@@ -561,19 +664,24 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
         },
         signingBytes
       );
-      return adminJsonResponse(request, {
-        ok: true,
-        token: sessionToken,
-        actor: auth.actor,
-        expiresInSec: MUSIC_ADMIN_CONSTANTS.sessionTtlSec,
-      });
+      return adminJsonResponse(
+        request,
+        {
+          ok: true,
+          token: sessionToken,
+          actor: auth.actor,
+          expiresInSec: MUSIC_ADMIN_CONSTANTS.sessionTtlSec,
+        },
+        200,
+        { 'Set-Cookie': buildSessionSetCookie(request, sessionToken) }
+      );
     }
   }
 
-  // All subsequent operations require valid Bearer session token (or direct valid env secret for API clients)
-  const authHeader = (request.headers.get('authorization') || '').trim();
-  const bearer = authHeader.match(/^Bearer\s+(.+)$/i)?.[1] || '';
-  const session = bearer ? await verifySessionToken(bearer, signingBytes, reqHost, nowSec, currentPwVer) : null;
+  // All subsequent operations require valid HttpOnly cookie OR Bearer session token
+  const token = extractRequestToken(request);
+  const verified = token ? await verifySessionToken(token, signingBytes, reqHost, nowSec, currentPwVer) : null;
+  const session = verified && !(await isSessionJtiRevoked(env, verified)) ? verified : null;
   if (!session) {
     return adminJsonResponse(request, { ok: false, reason: 'unauthorized' }, 401);
   }
@@ -712,20 +820,25 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
       signingBytes
     );
 
-    return adminJsonResponse(request, {
-      ok: true,
-      token: refreshedToken,
-      actor: 'custom-password',
-      message: kvBound
-        ? 'Password admin berhasil diperbarui dan sesi lama pada perangkat lain telah dicabut.'
-        : 'Password diperbarui sementara di memori (tambahkan binding STORE_ACCESS_KV agar permanen lintas deploy).',
-      security: {
-        hasCustomPassword: true,
-        customPasswordUpdatedAt: updatedAt,
-        hasEnvRecoverySecret: hasEnvAuth,
-        kvBound,
+    return adminJsonResponse(
+      request,
+      {
+        ok: true,
+        token: refreshedToken,
+        actor: 'custom-password',
+        message: kvBound
+          ? 'Password admin berhasil diperbarui dan sesi lama pada perangkat lain telah dicabut.'
+          : 'Password diperbarui sementara di memori (tambahkan binding STORE_ACCESS_KV agar permanen lintas deploy).',
+        security: {
+          hasCustomPassword: true,
+          customPasswordUpdatedAt: updatedAt,
+          hasEnvRecoverySecret: hasEnvAuth,
+          kvBound,
+        },
       },
-    });
+      200,
+      { 'Set-Cookie': buildSessionSetCookie(request, refreshedToken) }
+    );
   }
 
   if (action === 'password-reset') {
@@ -773,18 +886,23 @@ export async function handleMusicAdminRequest(request, env = {}, deps = {}) {
       signingBytes
     );
 
-    return adminJsonResponse(request, {
-      ok: true,
-      token: refreshedToken,
-      actor: authCheck.actor === 'custom-password' ? 'env-secret' : authCheck.actor,
-      message: 'Password kustom dihapus. Login kembali memakai secret server Cloudflare Pages.',
-      security: {
-        hasCustomPassword: false,
-        customPasswordUpdatedAt: null,
-        hasEnvRecoverySecret: hasEnvAuth,
-        kvBound,
+    return adminJsonResponse(
+      request,
+      {
+        ok: true,
+        token: refreshedToken,
+        actor: authCheck.actor === 'custom-password' ? 'env-secret' : authCheck.actor,
+        message: 'Password kustom dihapus. Login kembali memakai secret server Cloudflare Pages.',
+        security: {
+          hasCustomPassword: false,
+          customPasswordUpdatedAt: null,
+          hasEnvRecoverySecret: hasEnvAuth,
+          kvBound,
+        },
       },
-    });
+      200,
+      { 'Set-Cookie': buildSessionSetCookie(request, refreshedToken) }
+    );
   }
 
   if (action === 'routing') {

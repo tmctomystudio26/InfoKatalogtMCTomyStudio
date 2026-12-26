@@ -196,10 +196,21 @@ export async function onRequest(context) {
   const host = url.hostname.toLowerCase();
   const lowerPath = url.pathname.toLowerCase();
 
-  // Edge Privacy Filter for /data/catalog.json on Manifestudio public pages (preserve full catalog for /admin.html)
+  // Edge Privacy Filter for /data/catalog.json on Manifestudio public pages (preserve full catalog only for same-host /admin pages)
   if (UTILITIES_HOSTS.has(host) && lowerPath === '/data/catalog.json') {
-    const referer = String(request.headers.get('referer') || '').toLowerCase();
-    const isAdminReferer = referer.includes('/admin.html') || referer.endsWith('/admin');
+    const rawReferer = String(request.headers.get('referer') || '').trim();
+    let isAdminReferer = false;
+    if (rawReferer) {
+      try {
+        const refUrl = new URL(rawReferer);
+        const refPath = refUrl.pathname.toLowerCase();
+        isAdminReferer =
+          refUrl.host.toLowerCase() === url.host.toLowerCase() &&
+          (refPath === '/admin' || refPath === '/admin/' || refPath === '/admin.html');
+      } catch {
+        isAdminReferer = false;
+      }
+    }
     if (!isAdminReferer) {
       const originRes = await next();
       if (!originRes.ok) return originRes;
