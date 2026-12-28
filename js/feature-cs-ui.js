@@ -16,7 +16,7 @@ async function loadCsDeps() {
     return { csLogic: _csLogicMod, aiLogic: _aiLogicMod };
   }
   const [csLogic, aiLogic] = await Promise.all([
-    _csLogicMod ? Promise.resolve(_csLogicMod) : import('./feature-cs-logic.js?v=150'),
+    _csLogicMod ? Promise.resolve(_csLogicMod) : import('./feature-cs-logic.js?v=152'),
     _aiLogicMod ? Promise.resolve(_aiLogicMod) : import('./manifest-ai-logic.js?v=113'),
   ]);
   _csLogicMod = csLogic;

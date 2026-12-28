@@ -258,21 +258,18 @@ async function checkAndIncrementRateLimit(db, key, limit, windowSec, nowSec) {
   return { allowed: true, remaining: Math.max(0, limit - current - 1) };
 }
 
-async function verifyOwnedInbox(db, address, sessionState, nowSec) {
+async function findActiveInbox(db, address, nowSec) {
   const cleanAddr = String(address || '').trim().toLowerCase();
-  const entry = (sessionState?.items || []).find((it) => it.a === cleanAddr);
-  if (!entry) return null;
   const row = await db
-    .prepare('SELECT address, token_hash, created_at, expires_at FROM tm_inboxes WHERE address = ?')
+    .prepare('SELECT address, created_at, expires_at FROM tm_inboxes WHERE address = ?')
     .bind(cleanAddr)
     .first();
   if (!row || Number(row.expires_at || 0) <= nowSec) return null;
-  const tokenHash = await sha256Hex(entry.t);
-  if (!timingSafeEqualStr(tokenHash, row.token_hash)) return null;
   return {
     address: row.address,
     createdAt: Number(row.created_at),
     expiresAt: Number(row.expires_at),
+    shared: true,
   };
 }
 
@@ -385,14 +382,14 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
 
   await ensureTempMailSchema(db);
 
-  // GET ?action=config — restore owned active inboxes from HttpOnly cookie
+  // GET ?action=config — restore recent active shared inboxes from HttpOnly cookie
   if (request.method === 'GET' && action === 'config') {
     const validInboxes = [];
     const keepSessionItems = [];
     for (const item of sessionState.items) {
-      const owned = await verifyOwnedInbox(db, item.a, { items: [item] }, nowSec);
-      if (owned) {
-        validInboxes.push(owned);
+      const active = await findActiveInbox(db, item.a, nowSec);
+      if (active) {
+        validInboxes.push(active);
         keepSessionItems.push(item);
       }
     }
@@ -411,6 +408,7 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
       {
         ok: true,
         dbBound: true,
+        sharedMode: true,
         domain,
         retentionDays: TEMPMAIL_CONSTANTS.retentionDays,
         activeInbox,
@@ -421,19 +419,26 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
     );
   }
 
-  // GET ?action=messages&address=...
+  // GET ?action=messages&address=... (public shared read — any user who knows the address can view)
   if (request.method === 'GET' && action === 'messages') {
     const reqAddr = (url.searchParams.get('address') || sessionState.active || '').trim().toLowerCase();
     if (!reqAddr || !isValidTempMailAddress(reqAddr, domain)) {
       return jsonResp(request, { ok: false, error: 'Alamat inbox tidak valid.' }, 400);
     }
-    const owned = await verifyOwnedInbox(db, reqAddr, sessionState, nowSec);
-    if (!owned) {
-      return jsonResp(request, { ok: false, error: 'Inbox tidak ditemukan atau bukan milik sesi browser ini.' }, 403);
+    const inbox = await findActiveInbox(db, reqAddr, nowSec);
+    if (!inbox) {
+      return jsonResp(request, {
+        ok: true,
+        dbBound: true,
+        sharedMode: true,
+        inbox: { address: reqAddr, createdAt: nowSec, expiresAt: nowSec + TEMPMAIL_CONSTANTS.retentionSec, shared: true, registered: false },
+        messages: [],
+        otpCount: 0,
+      });
     }
     await db
       .prepare('UPDATE tm_inboxes SET last_seen_at = ? WHERE address = ?')
-      .bind(nowSec, owned.address)
+      .bind(nowSec, inbox.address)
       .run();
     const res = await db
       .prepare(
@@ -443,7 +448,7 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
          ORDER BY received_at DESC
          LIMIT ?`
       )
-      .bind(owned.address, nowSec, TEMPMAIL_CONSTANTS.maxMessagesPerInbox)
+      .bind(inbox.address, nowSec, TEMPMAIL_CONSTANTS.maxMessagesPerInbox)
       .all();
     const messages = (res?.results || []).map((row) => ({
       id: row.id,
@@ -462,7 +467,8 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
     return jsonResp(request, {
       ok: true,
       dbBound: true,
-      inbox: owned,
+      sharedMode: true,
+      inbox,
       messages,
       otpCount: messages.filter((m) => Boolean(m.otpCode)).length,
     });
@@ -519,27 +525,29 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
       .bind(address)
       .first();
 
-    // If inbox already exists and hasn't expired, allow only the owning browser session
+    // If inbox already exists and hasn't expired, allow ANY user to open/join it (public shared mode)
     if (existing && Number(existing.expires_at || 0) > nowSec) {
-      const owned = await verifyOwnedInbox(db, address, sessionState, nowSec);
-      if (!owned) {
-        return jsonResp(
-          request,
-          {
-            ok: false,
-            reason: 'already_taken',
-            error: `Alamat ${address} sedang dipakai pengguna lain. Tambahkan angka atau pilih nama berbeda.`,
-          },
-          409
-        );
-      }
-      const nextSession = {
-        active: owned.address,
-        items: sessionState.items,
+      const nextExpiresAt = Math.max(Number(existing.expires_at || 0), nowSec + TEMPMAIL_CONSTANTS.retentionSec);
+      await db
+        .prepare('UPDATE tm_inboxes SET last_seen_at = ?, expires_at = ? WHERE address = ?')
+        .bind(nowSec, nextExpiresAt, address)
+        .run();
+      const sharedInbox = {
+        address: existing.address,
+        createdAt: Number(existing.created_at),
+        expiresAt: nextExpiresAt,
+        shared: true,
       };
+      const filtered = sessionState.items.filter((it) => it.a !== address);
+      const existingCookieItem = sessionState.items.find((it) => it.a === address);
+      const nextItems = [
+        existingCookieItem || { a: address, t: 'shared' },
+        ...filtered,
+      ].slice(0, TEMPMAIL_CONSTANTS.maxSavedInboxes);
+      const nextSession = { active: address, items: nextItems };
       return jsonResp(
         request,
-        { ok: true, reused: true, inbox: owned },
+        { ok: true, reused: true, shared: true, inbox: sharedInbox, savedCount: nextItems.length },
         200,
         { 'Set-Cookie': buildSessionSetCookie(request, nextSession) }
       );
@@ -563,13 +571,13 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
       .run();
 
     const filtered = sessionState.items.filter((it) => it.a !== address);
-    const nextItems = [{ a: address, t: secretToken }, ...filtered].slice(0, TEMPMAIL_CONSTANTS.maxSavedInboxes);
+    const nextItems = [{ a: address, t: 'shared' }, ...filtered].slice(0, TEMPMAIL_CONSTANTS.maxSavedInboxes);
     const nextSession = { active: address, items: nextItems };
 
-    const inbox = { address, createdAt: nowSec, expiresAt };
+    const inbox = { address, createdAt: nowSec, expiresAt, shared: true };
     return jsonResp(
       request,
-      { ok: true, inbox, savedCount: nextItems.length },
+      { ok: true, shared: true, inbox, savedCount: nextItems.length },
       200,
       { 'Set-Cookie': buildSessionSetCookie(request, nextSession) }
     );
@@ -578,14 +586,19 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
   // POST ?action=switch
   if (action === 'switch') {
     const reqAddr = String(body?.address || '').trim().toLowerCase();
-    const owned = await verifyOwnedInbox(db, reqAddr, sessionState, nowSec);
-    if (!owned) {
-      return jsonResp(request, { ok: false, error: 'Inbox tidak ditemukan pada sesi ini.' }, 403);
+    if (!isValidTempMailAddress(reqAddr, domain)) {
+      return jsonResp(request, { ok: false, error: 'Alamat inbox tidak valid.' }, 400);
     }
-    const nextSession = { active: owned.address, items: sessionState.items };
+    const active = await findActiveInbox(db, reqAddr, nowSec);
+    if (!active) {
+      return jsonResp(request, { ok: false, error: 'Inbox tidak ditemukan atau sudah kedaluwarsa.' }, 404);
+    }
+    const filtered = sessionState.items.filter((it) => it.a !== active.address);
+    const nextItems = [{ a: active.address, t: 'shared' }, ...filtered].slice(0, TEMPMAIL_CONSTANTS.maxSavedInboxes);
+    const nextSession = { active: active.address, items: nextItems };
     return jsonResp(
       request,
-      { ok: true, inbox: owned },
+      { ok: true, inbox: active },
       200,
       { 'Set-Cookie': buildSessionSetCookie(request, nextSession) }
     );
@@ -598,13 +611,13 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
     if (!msgId || !isValidTempMailAddress(reqAddr, domain)) {
       return jsonResp(request, { ok: false, error: 'Parameter hapus pesan tidak valid.' }, 400);
     }
-    const owned = await verifyOwnedInbox(db, reqAddr, sessionState, nowSec);
-    if (!owned) {
-      return jsonResp(request, { ok: false, error: 'Tidak memiliki akses ke inbox ini.' }, 403);
+    const active = await findActiveInbox(db, reqAddr, nowSec);
+    if (!active) {
+      return jsonResp(request, { ok: false, error: 'Inbox tidak ditemukan atau sudah kedaluwarsa.' }, 404);
     }
     await db
       .prepare('DELETE FROM tm_messages WHERE id = ? AND address = ?')
-      .bind(msgId, owned.address)
+      .bind(msgId, active.address)
       .run();
     return jsonResp(request, { ok: true, deletedId: msgId });
   }
@@ -612,28 +625,25 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
   // POST ?action=clear-inbox
   if (action === 'clear-inbox') {
     const reqAddr = String(body?.address || sessionState.active || '').trim().toLowerCase();
-    const owned = await verifyOwnedInbox(db, reqAddr, sessionState, nowSec);
-    if (!owned) {
-      return jsonResp(request, { ok: false, error: 'Tidak memiliki akses ke inbox ini.' }, 403);
+    if (!isValidTempMailAddress(reqAddr, domain)) {
+      return jsonResp(request, { ok: false, error: 'Alamat inbox tidak valid.' }, 400);
     }
-    await db.prepare('DELETE FROM tm_messages WHERE address = ?').bind(owned.address).run();
-    return jsonResp(request, { ok: true, cleared: owned.address });
+    const active = await findActiveInbox(db, reqAddr, nowSec);
+    if (!active) {
+      return jsonResp(request, { ok: false, error: 'Inbox tidak ditemukan atau sudah kedaluwarsa.' }, 404);
+    }
+    await db.prepare('DELETE FROM tm_messages WHERE address = ?').bind(active.address).run();
+    return jsonResp(request, { ok: true, cleared: active.address });
   }
 
-  // POST ?action=release-inbox
+  // POST ?action=release-inbox — remove from this browser's recent list only (keeps shared inbox alive for others)
   if (action === 'release-inbox') {
     const reqAddr = String(body?.address || sessionState.active || '').trim().toLowerCase();
-    const owned = await verifyOwnedInbox(db, reqAddr, sessionState, nowSec);
-    if (!owned) {
-      return jsonResp(request, { ok: false, error: 'Tidak memiliki akses ke inbox ini.' }, 403);
-    }
-    await db.prepare('DELETE FROM tm_messages WHERE address = ?').bind(owned.address).run();
-    await db.prepare('DELETE FROM tm_inboxes WHERE address = ?').bind(owned.address).run();
-    const nextItems = sessionState.items.filter((it) => it.a !== owned.address);
+    const nextItems = sessionState.items.filter((it) => it.a !== reqAddr);
     const nextActive = nextItems[0]?.a || '';
     return jsonResp(
       request,
-      { ok: true, released: owned.address, activeAddress: nextActive },
+      { ok: true, released: reqAddr, activeAddress: nextActive },
       200,
       {
         'Set-Cookie': buildSessionSetCookie(

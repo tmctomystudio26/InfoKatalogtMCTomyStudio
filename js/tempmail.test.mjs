@@ -6,6 +6,7 @@ import {
   validateCustomPrefix,
   generateRandomPrefix,
   isValidTempMailAddress,
+  normalizePrefixInput,
   extractOtpCode,
   sanitizeEmailHtml,
   buildSandboxedEmailSrcDoc,
@@ -33,7 +34,7 @@ function createFakeD1() {
         return stmt;
       },
       async first() {
-        if (/^SELECT address, token_hash, created_at, expires_at FROM tm_inboxes WHERE address = \?/i.test(cleanSql)) {
+        if (/^SELECT address, (?:token_hash, )?created_at, expires_at FROM tm_inboxes WHERE address = \?/i.test(cleanSql)) {
           return inboxes.get(params[0]) || null;
         }
         if (/^SELECT address, expires_at FROM tm_inboxes WHERE address = \?/i.test(cleanSql)) {
@@ -71,6 +72,14 @@ function createFakeD1() {
         if (/^INSERT INTO tm_inboxes/i.test(cleanSql)) {
           const [address, token_hash, created_at, expires_at, last_seen_at] = params;
           inboxes.set(address, { address, token_hash, created_at, expires_at, last_seen_at });
+          return { success: true };
+        }
+        if (/^UPDATE tm_inboxes SET last_seen_at = \?, expires_at = \? WHERE address = \?/i.test(cleanSql)) {
+          const row = inboxes.get(params[2]);
+          if (row) {
+            row.last_seen_at = params[0];
+            row.expires_at = params[1];
+          }
           return { success: true };
         }
         if (/^UPDATE tm_inboxes SET last_seen_at = \? WHERE address = \?/i.test(cleanSql)) {
@@ -169,10 +178,11 @@ test('validateCustomPrefix, generateRandomPrefix & isValidTempMailAddress enforc
   assert.equal(TEMPMAIL_CONSTANTS.retentionDays, 14);
   assert.equal(TEMPMAIL_CONSTANTS.retentionSec, 1209600);
 
-  // Valid custom prefixes (lowercased)
+  // Valid custom prefixes (lowercased + auto-strip pasted full @myrantau.my.id email)
   const ok1 = validateCustomPrefix('Budi.Santoso_26');
   assert.equal(ok1.ok, true);
   assert.equal(ok1.prefix, 'budi.santoso_26');
+  assert.equal(normalizePrefixInput('Pelangi7755@myrantau.my.id'), 'pelangi7755');
 
   // Reject too short, too long, invalid chars, double dots, reserved names
   assert.equal(validateCustomPrefix('ab').ok, false);
@@ -267,7 +277,7 @@ test('decodeMimeWords & parseRawMimeEmail decode multipart base64 + QP + UTF-8 a
   assert.equal(parsed.otpCode, '618204');
 });
 
-test('handleTempMailRequest & ingestIncomingEmail enforce DB binding, HttpOnly ownership, anti-hijack 409, CSRF, rate limit, and 14-day purge', async () => {
+test('handleTempMailRequest & ingestIncomingEmail enforce DB binding, public shared inbox join, CSRF, rate limit, and 14-day purge', async () => {
   resetTempMailSchemaFlag();
   const baseUrl = 'https://manifestudio.my.id/api/tempmail';
   const nowSec = 1767000000;
@@ -318,8 +328,9 @@ test('handleTempMailRequest & ingestIncomingEmail enforce DB binding, HttpOnly o
   assert.equal(createJson.inbox.address, 'budi.test@myrantau.my.id');
   assert.equal(createJson.inbox.expiresAt, nowSec + TEMPMAIL_CONSTANTS.retentionSec);
 
-  // 4) Another browser session trying to claim same active address gets 409
-  const hijackRes = await handleTempMailRequest(
+  // 4) Another browser session opening the same public inbox succeeds (shared mode for account sharing!)
+  const laterNowSec = nowSec + 3600;
+  const joinRes = await handleTempMailRequest(
     new Request(`${baseUrl}?action=create`, {
       method: 'POST',
       headers: {
@@ -331,9 +342,15 @@ test('handleTempMailRequest & ingestIncomingEmail enforce DB binding, HttpOnly o
       body: JSON.stringify({ prefix: 'budi.test' }),
     }),
     env,
-    { nowSec }
+    { nowSec: laterNowSec }
   );
-  assert.equal(hijackRes.status, 409);
+  assert.equal(joinRes.status, 200);
+  const joinJson = await joinRes.json();
+  assert.equal(joinJson.reused, true);
+  assert.equal(joinJson.shared, true);
+  assert.equal(joinJson.inbox.address, 'budi.test@myrantau.my.id');
+  assert.equal(joinJson.inbox.expiresAt, laterNowSec + TEMPMAIL_CONSTANTS.retentionSec);
+  assert.equal(db.inboxes.get('budi.test@myrantau.my.id').expires_at, laterNowSec + TEMPMAIL_CONSTANTS.retentionSec);
 
   // 5) Email ingestion drops unregistered address & stores registered address
   const dropResult = await ingestIncomingEmail(db, {
@@ -352,15 +369,18 @@ test('handleTempMailRequest & ingestIncomingEmail enforce DB binding, HttpOnly o
   assert.equal(storeResult.stored, true);
   assert.equal(storeResult.hasOtp, true);
 
-  // 6) Reading messages without cookie fails (403)
-  const unauthMsgRes = await handleTempMailRequest(
+  // 6) Reading messages works for ANY user without cookie (public shared inbox)
+  const publicMsgRes = await handleTempMailRequest(
     new Request(`${baseUrl}?action=messages&address=budi.test@myrantau.my.id`),
     env,
     { nowSec }
   );
-  assert.equal(unauthMsgRes.status, 403);
+  assert.equal(publicMsgRes.status, 200);
+  const publicMsgJson = await publicMsgRes.json();
+  assert.equal(publicMsgJson.messages.length, 1);
+  assert.equal(publicMsgJson.messages[0].otpCode, '904211');
 
-  // 7) Owner session reads message & OTP code cleanly
+  // 7) Original session also reads message & OTP code cleanly
   const authMsgRes = await handleTempMailRequest(
     new Request(`${baseUrl}?action=messages&address=budi.test@myrantau.my.id`, {
       headers: { Cookie: cookieHeader },
@@ -395,13 +415,16 @@ test('handleTempMailRequest & ingestIncomingEmail enforce DB binding, HttpOnly o
   assert.equal(delRes.status, 200);
   assert.equal(db.messages.size, 0);
 
-  // 9) Purge removes records past 14-day retention
+  // 9) Extended inbox survives original expiry and purges past extended 14-day retention
   await ingestIncomingEmail(db, {
     recipient: 'budi.test@myrantau.my.id',
     rawEmail: 'From: a@b.com\r\nSubject: Old\r\n\r\nOld msg',
     nowSec,
   });
   await purgeExpiredTempMail(db, nowSec + TEMPMAIL_CONSTANTS.retentionSec + 10);
+  assert.equal(db.inboxes.size, 1);
+  assert.equal(db.messages.size, 0);
+  await purgeExpiredTempMail(db, laterNowSec + TEMPMAIL_CONSTANTS.retentionSec + 10);
   assert.equal(db.inboxes.size, 0);
   assert.equal(db.messages.size, 0);
 

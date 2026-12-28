@@ -209,14 +209,44 @@ export function createTempMailController({ onToast = () => {} } = {}) {
       state.initialized = true;
       if (isMounted) render();
     }
+    // Deep link support: ?tab=tempmail&inbox=pelangi7755 opens the shared inbox automatically
+    if (typeof window !== 'undefined' && (state.dbBound || state.localDemoMode)) {
+      const qs = new URLSearchParams(window.location.search);
+      const deepInbox = normalizePrefixInput(qs.get('inbox') || '');
+      if (deepInbox && (!state.activeInbox || state.activeInbox.address.split('@')[0] !== deepInbox)) {
+        state.prefixInput = deepInbox;
+        await createOrClaimInbox(deepInbox, { fromDeepLink: true });
+      }
+    }
   }
 
-  async function createOrClaimInbox(rawPrefix = '') {
+  function syncInboxQueryParam(address = '') {
+    if (typeof window === 'undefined' || !address) return;
+    try {
+      const url = new URL(window.location.href);
+      const prefix = String(address).split('@')[0] || '';
+      if (prefix) url.searchParams.set('inbox', prefix);
+      window.history.replaceState(window.history.state, '', url.toString());
+    } catch {
+      // ignore history errors
+    }
+  }
+
+  function buildShareableInboxUrl(address = '') {
+    const prefix = String(address || '').split('@')[0] || '';
+    if (!prefix || typeof window === 'undefined') return '';
+    const url = new URL(window.location.href);
+    url.searchParams.set('tab', 'tempmail');
+    url.searchParams.set('inbox', prefix);
+    return url.toString();
+  }
+
+  async function createOrClaimInbox(rawPrefix = '', { fromDeepLink = false } = {}) {
     state.error = '';
     const trimmed = String(rawPrefix || '').trim();
     let finalPrefix = '';
     if (trimmed) {
-      const check = validateCustomPrefix(trimmed);
+      const check = validateCustomPrefix(normalizePrefixInput(trimmed));
       if (!check.ok) {
         state.error = check.error;
         render();
@@ -235,6 +265,7 @@ export function createTempMailController({ onToast = () => {} } = {}) {
         address: addr,
         createdAt: nowSec,
         expiresAt: nowSec + TEMPMAIL_CONSTANTS.retentionSec,
+        shared: true,
       };
       state.activeInbox = inbox;
       state.savedInboxes = [inbox, ...state.savedInboxes.filter((x) => x.address !== addr)].slice(
@@ -244,6 +275,7 @@ export function createTempMailController({ onToast = () => {} } = {}) {
       state.prefixInput = finalPrefix;
       state.messages = buildLocalPreviewMessages(addr);
       state.selectedMsgId = state.messages[0]?.id || '';
+      syncInboxQueryParam(addr);
       onToast(`Inbox pratinjau ${addr} aktif.`);
       render();
       return;
@@ -263,7 +295,7 @@ export function createTempMailController({ onToast = () => {} } = {}) {
         body: { prefix: finalPrefix },
       });
       if (!res.ok) {
-        state.error = res.data?.error || 'Gagal membuat inbox sementara.';
+        state.error = res.data?.error || 'Gagal membuka inbox sementara.';
         return;
       }
       const inbox = res.data.inbox;
@@ -274,11 +306,14 @@ export function createTempMailController({ onToast = () => {} } = {}) {
         ...state.savedInboxes.filter((x) => x.address !== inbox.address),
       ].slice(0, TEMPMAIL_CONSTANTS.maxSavedInboxes);
       state.selectedMsgId = '';
-      onToast(
-        res.data.reused
-          ? `Kembali ke inbox ${inbox.address}.`
-          : `Inbox ${inbox.address} siap dipakai (aktif ${state.retentionDays} hari)!`
-      );
+      syncInboxQueryParam(inbox.address);
+      if (!fromDeepLink) {
+        onToast(
+          res.data.reused
+            ? `Inbox bersama ${inbox.address} dibuka!`
+            : `Inbox publik ${inbox.address} siap dipakai (aktif ${state.retentionDays} hari)!`
+        );
+      }
       await refreshMessages({ silent: true });
     } catch {
       state.error = 'Koneksi sedang bermasalah. Silakan coba lagi.';
@@ -593,8 +628,8 @@ export function createTempMailController({ onToast = () => {} } = {}) {
         <section class="tm-card" aria-label="Buat dan kelola alamat email sementara">
           <div class="tm-hero-row">
             <div>
-              <h3 class="tm-card-title">Alamat Email Sementara</h3>
-              <p class="tm-card-sub">Bebas pilih nama custom sebelum <strong>@</strong> atau buat acak. Terima saja (anti-spam).</p>
+              <h3 class="tm-card-title">Alamat Email Sementara (Publik Bersama)</h3>
+              <p class="tm-card-sub">Siapa saja yang tahu nama alamat ini bisa membuka inbox bersama untuk cek email &amp; OTP (cocok untuk akun sharing).</p>
             </div>
             <span class="tm-retention-tag">Aktif ${state.retentionDays} Hari (2 Minggu)</span>
           </div>
@@ -609,7 +644,7 @@ export function createTempMailController({ onToast = () => {} } = {}) {
                   class="tm-prefix-input"
                   placeholder="nama.custom"
                   value="${escapeHtml(state.prefixInput)}"
-                  maxlength="${TEMPMAIL_CONSTANTS.maxPrefixLen}"
+                  maxlength="${TEMPMAIL_CONSTANTS.maxPrefixLen + 20}"
                   autocomplete="off"
                   spellcheck="false"
                   autocapitalize="none"
@@ -622,7 +657,7 @@ export function createTempMailController({ onToast = () => {} } = {}) {
                   Acak
                 </button>
                 <button type="submit" class="btn btn-primary btn-sm" id="tm-claim-btn" ${state.creating ? 'disabled' : ''}>
-                  ${state.creating ? 'Memproses...' : 'Aktifkan Inbox'}
+                  ${state.creating ? 'Memproses...' : 'Buka / Aktifkan'}
                 </button>
               </div>
             </div>
@@ -636,7 +671,7 @@ export function createTempMailController({ onToast = () => {} } = {}) {
                   <div class="tm-active-info">
                     <div class="tm-active-label">
                       <span class="tm-live-dot" aria-hidden="true"></span>
-                      <span>${state.localDemoMode ? 'Inbox Pratinjau Lokal' : 'Inbox Aktif'}</span>
+                      <span>${state.localDemoMode ? 'Inbox Pratinjau Lokal' : 'Inbox Publik Aktif'}</span>
                     </div>
                     <div class="tm-active-address" data-testid="tempmail-active-address">${escapeHtml(state.activeInbox.address)}</div>
                     <div class="tm-active-meta">
@@ -645,6 +680,9 @@ export function createTempMailController({ onToast = () => {} } = {}) {
                     </div>
                   </div>
                   <div class="tm-active-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" id="tm-copy-link-btn">
+                      Salin Link
+                    </button>
                     <button type="button" class="btn btn-primary btn-sm" id="tm-copy-addr-btn">
                       Salin Alamat
                     </button>
@@ -769,6 +807,13 @@ export function createTempMailController({ onToast = () => {} } = {}) {
     containerEl.querySelector('#tm-copy-addr-btn')?.addEventListener('click', () => {
       if (state.activeInbox?.address) {
         copyText(state.activeInbox.address, 'Alamat email disalin!');
+      }
+    });
+
+    containerEl.querySelector('#tm-copy-link-btn')?.addEventListener('click', () => {
+      const shareUrl = buildShareableInboxUrl(state.activeInbox?.address);
+      if (shareUrl) {
+        copyText(shareUrl, 'Link inbox publik disalin!');
       }
     });
 

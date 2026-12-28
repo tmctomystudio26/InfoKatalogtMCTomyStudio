@@ -31,12 +31,12 @@ import {
   groupStudioFeaturesByCategory,
   parseStudioRoute,
 } from './studio-home.js?v=150';
-import { createFeatureCsController } from './feature-cs-ui.js?v=150';
+import { createFeatureCsController } from './feature-cs-ui.js?v=152';
 
 let _toolsUiModPromise = null;
 function loadToolsUiModule() {
   if (!_toolsUiModPromise) {
-    _toolsUiModPromise = import('./tools-ui.js?v=151');
+    _toolsUiModPromise = import('./tools-ui.js?v=152');
   }
   return _toolsUiModPromise;
 }

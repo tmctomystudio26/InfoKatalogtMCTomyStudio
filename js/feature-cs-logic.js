@@ -381,7 +381,7 @@ export const FEATURE_CS_KNOWLEDGE_BASE = Object.freeze([
     ],
     troubleshooting: [
       'Beberapa nama seperti admin, support, atau postmaster dicadangkan dan tidak dapat dipakai; gunakan kombinasi nama lain minimal 3 karakter.',
-      'Jika nama alamat sudah aktif dipakai perangkat lain, sistem menolak otomatis demi privasi — pilih variasi nama lain.',
+      'Inbox bersifat publik bersama: siapa saja di HP atau laptop lain cukup mengetik nama alamat yang sama (atau membuka link inbox-nya) untuk melihat email & kode OTP masuk.',
       'Jika email belum muncul, tunggu beberapa detik (otomatis diperbarui tiap 10 detik) atau tekan Segarkan.',
     ],
   },
