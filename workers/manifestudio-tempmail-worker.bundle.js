@@ -499,22 +499,30 @@ async function readStreamToText(stream, maxBytes = TEMPMAIL_CONSTANTS.maxMessage
 }
 var manifestudio_tempmail_worker_default = {
   async email(message, env, ctx) {
-    const db = env?.TEMPMAIL_DB;
-    if (!db) return;
-    const domain = normalizeDomain(env?.TEMPMAIL_DOMAIN || TEMPMAIL_CONSTANTS.defaultDomain);
     const recipient = String(message?.to || "").trim().toLowerCase();
-    const rawEmail = await readStreamToText(message?.raw, TEMPMAIL_CONSTANTS.maxMessageBytes);
-    const task = ingestIncomingEmail(db, { recipient, rawEmail, domain }).catch(() => null);
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(task);
-    } else {
-      await task;
+    const db = env?.TEMPMAIL_DB;
+    if (!db) {
+      console.error("[tempmail] TEMPMAIL_DB binding missing for recipient:", recipient);
+      return;
     }
+    const domain = normalizeDomain(env?.TEMPMAIL_DOMAIN || TEMPMAIL_CONSTANTS.defaultDomain);
+    try {
+      const rawEmail = await readStreamToText(message?.raw, TEMPMAIL_CONSTANTS.maxMessageBytes);
+      const res = await ingestIncomingEmail(db, { recipient, rawEmail, domain });
+      console.log("[tempmail] email processed:", JSON.stringify({ recipient, domain, rawLen: rawEmail.length, ...res }));
+    } catch (err) {
+      console.error("[tempmail] email failed:", recipient, err?.message || String(err));
+      throw err;
+    }
+    void ctx;
   },
   async scheduled(_event, env, ctx) {
     const db = env?.TEMPMAIL_DB;
-    if (!db) return;
-    const task = purgeExpiredTempMail(db).catch(() => null);
+    if (!db) {
+      console.error("[tempmail] scheduled purge skipped: TEMPMAIL_DB missing");
+      return;
+    }
+    const task = purgeExpiredTempMail(db).then((res) => console.log("[tempmail] purge done:", JSON.stringify(res))).catch((err) => console.error("[tempmail] purge failed:", err?.message || String(err)));
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(task);
     } else {
