@@ -36,7 +36,7 @@ import { createFeatureCsController } from './feature-cs-ui.js?v=113';
 let _toolsUiModPromise = null;
 function loadToolsUiModule() {
   if (!_toolsUiModPromise) {
-    _toolsUiModPromise = import('./tools-ui.js?v=139');
+    _toolsUiModPromise = import('./tools-ui.js?v=150');
   }
   return _toolsUiModPromise;
 }
@@ -50,6 +50,7 @@ const VALID_TABS = new Set([
   'downloader',
   'shortlink',
   'donate',
+  'tempmail',
   'compressor',
   'converter',
   'songfinder',
@@ -399,7 +400,7 @@ function enterHomeView({ pushState = true, scrollTarget = null } = {}) {
   }
 
   const utilName = getStoreAccessCfg().utilitiesBrandName || DOMAIN_CONFIG.utilitiesBrandName;
-  const enabledCount = getEnabledUtilityItems().length || 17;
+  const enabledCount = getEnabledUtilityItems().length || 18;
   document.title = `${utilName} — Platform ${enabledCount} Utilitas Digital, AI & Hiburan Gratis`;
 
   if (pushState) {

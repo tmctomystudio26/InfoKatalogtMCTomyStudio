@@ -24,8 +24,8 @@ test('buildStudioHeroBanners produces Flagship slide + all enabled utility masco
     brandName: 'Manifestudio',
   });
 
-  // 1 flagship hero + 17 utility banners = 18 slides
-  assert.equal(slides.length, 18);
+  // 1 flagship hero + 18 utility banners = 19 slides
+  assert.equal(slides.length, 19);
   assert.equal(slides[0].isFlagship, true);
   assert.equal(slides[0].href, '#fitur');
   assert.equal(slides[0].utilityId, null);
@@ -36,12 +36,13 @@ test('buildStudioHeroBanners produces Flagship slide + all enabled utility masco
 
   // Every subsequent slide maps directly to an active utilityId
   const utilSlides = slides.slice(1);
-  assert.equal(utilSlides.length, 17);
+  assert.equal(utilSlides.length, 18);
   assert.ok(utilSlides.every((s) => Boolean(s.utilityId)));
   assert.ok(utilSlides.some((s) => s.utilityId === 'dracin'));
   assert.ok(utilSlides.some((s) => s.utilityId === 'manifestai'));
   assert.ok(utilSlides.some((s) => s.utilityId === 'shortlink'));
   assert.ok(utilSlides.some((s) => s.utilityId === 'donate'));
+  assert.ok(utilSlides.some((s) => s.utilityId === 'tempmail'));
 
   // Respects disabled utility toggle from Admin
   const withDisabled = normalizeUtilityConfig({
@@ -51,16 +52,17 @@ test('buildStudioHeroBanners produces Flagship slide + all enabled utility masco
     ),
   });
   const filteredSlides = buildStudioHeroBanners(DEFAULT_BANNERS, withDisabled, inferBannerUtilityId);
-  assert.equal(filteredSlides.length, 17);
+  assert.equal(filteredSlides.length, 18);
   assert.equal(filteredSlides.some((s) => s.utilityId === 'speedtest'), false);
 });
 
 test('buildStudioFeatureDirectory & filterStudioFeatures support category tabs and keyword search', () => {
   const utilities = normalizeUtilityConfig(DEFAULT_UTILITY_CONFIG);
   const dir = buildStudioFeatureDirectory(utilities);
-  assert.equal(dir.length, 17);
+  assert.equal(dir.length, 18);
   assert.ok(dir.some((f) => f.id === 'shortlink'));
   assert.ok(dir.some((f) => f.id === 'donate'));
+  assert.ok(dir.some((f) => f.id === 'tempmail'));
   assert.ok(dir.every((f) => f.id && f.label && f.summary && f.icon && f.category));
 
   // Category filter
@@ -131,6 +133,6 @@ test('parseStudioRoute, buildStudioRouteUrl & groupStudioFeaturesByCategory powe
   // Category grouping for compact Quick-Switch select
   const groups = groupStudioFeaturesByCategory(buildStudioFeatureDirectory(utilities));
   assert.equal(groups.length, 4);
-  assert.equal(groups.reduce((acc, g) => acc + g.items.length, 0), 17);
+  assert.equal(groups.reduce((acc, g) => acc + g.items.length, 0), 18);
 });
 

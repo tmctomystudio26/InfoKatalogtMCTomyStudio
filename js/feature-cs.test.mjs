@@ -24,8 +24,8 @@ import {
   decideDracinVerticalSwipeOutcome,
 } from './dracin-logic.js';
 
-test('FEATURE_CS_KNOWLEDGE_BASE covers all 17 Manifestudio utilities including Shortlink Bypass & Please Donate', () => {
-  assert.equal(FEATURE_CS_KNOWLEDGE_BASE.length, 17);
+test('FEATURE_CS_KNOWLEDGE_BASE covers all 18 Manifestudio utilities including Shortlink Bypass, Please Donate & Temp Mail', () => {
+  assert.equal(FEATURE_CS_KNOWLEDGE_BASE.length, 18);
   const ids = new Set(FEATURE_CS_KNOWLEDGE_BASE.map((f) => f.id));
   for (const expected of [
     'manifestai',
@@ -38,6 +38,7 @@ test('FEATURE_CS_KNOWLEDGE_BASE covers all 17 Manifestudio utilities including S
     'downloader',
     'shortlink',
     'donate',
+    'tempmail',
     'compressor',
     'converter',
     'prayer',
@@ -106,6 +107,11 @@ test('classifyFeatureCsIntent handles courtesy, follow-ups, greeting, restricted
   const donateReply = buildFeatureCsLocalFallback('Cara donasi lewat Saweria di Please Donate');
   assert.match(donateReply, /Please Donate/i);
   assert.match(donateReply, /Saweria/i);
+
+  assert.equal(classifyFeatureCsIntent('Cara buat email sementara custom di Temp Mail myrantau'), 'feature_support');
+  const tmReply = buildFeatureCsLocalFallback('Cara buat email sementara custom di Temp Mail');
+  assert.match(tmReply, /Temp Mail/i);
+  assert.match(tmReply, /myrantau\.my\.id/i);
 });
 
 test('Tanya Fitur courtesy reply is warm & human and sanitization cleans raw <br> tags for Markdown tables', () => {

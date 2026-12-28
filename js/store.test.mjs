@@ -1838,10 +1838,11 @@ test('normalizeYtMusicTrack supports hybrid tracks with both videoId and backgro
 test('normalizeUtilityConfig, upsertUtilityItemInCatalog, and describeCatalogChanges manage utility icons, labels, page headers, and YT Music hero card', () => {
   const base = getDefaultCatalogSnapshot();
   const util = normalizeUtilityConfig(base.utilities);
-  assert.equal(util.items.length, 17);
+  assert.equal(util.items.length, 18);
   assert.equal(util.items.some((i) => i.id === 'downloader' && i.label === 'Downloader'), true);
   assert.equal(util.items.some((i) => i.id === 'shortlink' && i.label === 'Shortlink Bypass'), true);
   assert.equal(util.items.some((i) => i.id === 'donate' && i.label === 'Please Donate'), true);
+  assert.equal(util.items.some((i) => i.id === 'tempmail' && i.label === 'Temp Mail'), true);
   assert.equal(util.items.some((i) => i.id === 'converter' && i.label === 'Konversi File'), true);
   assert.equal(util.items.some((i) => i.id === 'songfinder' && i.label === 'Cari Judul Lagu'), true);
   assert.equal(util.items.some((i) => i.id === 'dracin' && i.label === 'Drama Pendek'), true);
@@ -1851,7 +1852,7 @@ test('normalizeUtilityConfig, upsertUtilityItemInCatalog, and describeCatalogCha
   assert.equal(util.items.some((i) => i.id === 'novel' && i.label === 'Novel Terpadu'), true);
   assert.equal(util.items.some((i) => i.id === 'callerid' && i.label === 'Cek Nomor'), true);
   assert.equal(util.musicHero.icon, './assets/icons/tool-music.svg');
-  assert.ok(DEFAULT_UTILITY_CONFIG.items.length === 17);
+  assert.ok(DEFAULT_UTILITY_CONFIG.items.length === 18);
 
   let next = upsertUtilityItemInCatalog(base, {
     id: 'downloader',
@@ -4416,7 +4417,7 @@ test('Manifest AI v60 maintains unified grounded conversation memory, per-user c
   assert.ok(safeHtml.includes('data-mai-copy-code="0"'));
 });
 
-test('v91: normalizeUtilityConfig auto-counts 17 enabled utilities, strips legacy dot list, and preserves custom order', () => {
+test('v91: normalizeUtilityConfig auto-counts 18 enabled utilities, strips legacy dot list, and preserves custom order', () => {
   const legacyUtil = normalizeUtilityConfig({
     callout: {
       title: 'Menu Utilitas',
@@ -4431,13 +4432,14 @@ test('v91: normalizeUtilityConfig auto-counts 17 enabled utilities, strips legac
     ],
   });
 
-  assert.equal(legacyUtil.items.length, 17);
+  assert.equal(legacyUtil.items.length, 18);
   assert.equal(legacyUtil.items[0].id, 'novel');
   assert.equal(legacyUtil.items[1].id, 'callerid');
   assert.equal(legacyUtil.items.find((it) => it.id === 'speedtest')?.enabled, false);
   assert.equal(legacyUtil.items.some((it) => it.id === 'shortlink'), true);
   assert.equal(legacyUtil.items.some((it) => it.id === 'donate'), true);
-  assert.equal(legacyUtil.callout.badge, '16 Fitur Gratis');
+  assert.equal(legacyUtil.items.some((it) => it.id === 'tempmail'), true);
+  assert.equal(legacyUtil.callout.badge, '17 Fitur Gratis');
   assert.equal(legacyUtil.callout.description, '');
 
   const snapshot = getDefaultCatalogSnapshot();
@@ -4446,19 +4448,20 @@ test('v91: normalizeUtilityConfig auto-counts 17 enabled utilities, strips legac
   assert.equal(novelIdx, 12);
 });
 
-test('v102: syncAllMenusAndBanners & computeAdminSyncStatus track synced, attention, and draft states across 18 mascot banners', () => {
-  assert.equal(DEFAULT_BANNERS.length, 18);
+test('v102: syncAllMenusAndBanners & computeAdminSyncStatus track synced, attention, and draft states across 19 mascot banners', () => {
+  assert.equal(DEFAULT_BANNERS.length, 19);
   assert.equal(normalizeBannerScrim('is-emerald'), 'emerald');
   assert.equal(inferBannerUtilityId({ href: './tools.html?tab=plagiarism' }), 'plagiarism');
   assert.equal(inferBannerUtilityId({ href: './tools.html?tab=callerid' }), 'callerid');
   assert.equal(inferBannerUtilityId({ href: './tools.html?tab=shortlink' }), 'shortlink');
   assert.equal(inferBannerUtilityId({ href: './tools.html?tab=donate' }), 'donate');
+  assert.equal(inferBannerUtilityId({ href: './tools.html?tab=tempmail' }), 'tempmail');
 
   const live = getDefaultCatalogSnapshot();
   const initialStatus = computeAdminSyncStatus(live, live, { source: 'remote', dirty: false, checkedAt: '10:00' });
   assert.equal(initialStatus.overallStatus, 'synced');
-  assert.equal(initialStatus.metrics.activeUtilities, 17);
-  assert.equal(initialStatus.metrics.activeBanners, 18);
+  assert.equal(initialStatus.metrics.activeUtilities, 18);
+  assert.equal(initialStatus.metrics.activeBanners, 19);
   assert.equal(initialStatus.metrics.calloutBadgeSynced, true);
 
   // Disabling 1 utility without syncing banners puts status into 'attention'
@@ -4470,13 +4473,13 @@ test('v102: syncAllMenusAndBanners & computeAdminSyncStatus track synced, attent
     checkedAt: '10:01',
   });
   assert.equal(attentionStatus.overallStatus, 'attention');
-  assert.equal(attentionStatus.metrics.activeUtilities, 16);
+  assert.equal(attentionStatus.metrics.activeUtilities, 17);
   assert.equal(attentionStatus.metrics.extraDisabledUtilityBanners.length, 1);
 
-  // 1-click sync reconciles banners (17 active = Katalog + 16 utilities) and switches status to 'draft'
+  // 1-click sync reconciles banners (18 active = Katalog + 17 utilities) and switches status to 'draft'
   const syncedDraft = syncAllMenusAndBanners(disabledDraft);
-  assert.equal(syncedDraft.utilities.callout.badge, '16 Fitur Gratis');
-  assert.equal(syncedDraft.banners.length, 17);
+  assert.equal(syncedDraft.utilities.callout.badge, '17 Fitur Gratis');
+  assert.equal(syncedDraft.banners.length, 18);
   assert.equal(
     syncedDraft.banners.some((b) => inferBannerUtilityId(b) === 'speedtest'),
     false
@@ -4491,14 +4494,14 @@ test('v102: syncAllMenusAndBanners & computeAdminSyncStatus track synced, attent
   assert.equal(draftStatus.metrics.extraDisabledUtilityBanners.length, 0);
 });
 
-test('v102: live data/catalog.json is 100% synced with 17 utilities, 18 Gen-Z mascot banners, and valid banner images on disk', () => {
+test('v102: live data/catalog.json is 100% synced with 18 utilities, 19 Gen-Z mascot banners, and valid banner images on disk', () => {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
   const catalogJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'data', 'catalog.json'), 'utf8'));
 
-  assert.equal(catalogJson.utilities.items.length, 17);
-  assert.equal(catalogJson.utilities.callout.badge, '17 Fitur Gratis');
+  assert.equal(catalogJson.utilities.items.length, 18);
+  assert.equal(catalogJson.utilities.callout.badge, '18 Fitur Gratis');
   assert.equal(catalogJson.utilities.callout.description, '');
-  assert.equal(catalogJson.banners.length, 18);
+  assert.equal(catalogJson.banners.length, 19);
 
   const syncStatus = computeAdminSyncStatus(catalogJson, catalogJson, { source: 'remote', dirty: false });
   assert.equal(syncStatus.overallStatus, 'synced');

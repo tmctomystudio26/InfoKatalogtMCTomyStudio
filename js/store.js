@@ -568,7 +568,7 @@ export function inferBannerUtilityId(banner = {}) {
   const href = String(banner?.href || '').trim();
   const match = href.match(/[?&](?:tab|tool)=([a-z0-9_-]+)/i);
   if (match && match[1]) return match[1].toLowerCase();
-  const idMatch = String(banner?.id || '').match(/^banner-(prayer|weather|worldclock|speedtest|downloader|shortlink|donate|compressor|converter|songfinder|music|dracin|audioeditor|manifestai|plagiarism|novel|callerid)$/i);
+  const idMatch = String(banner?.id || '').match(/^banner-(prayer|weather|worldclock|speedtest|downloader|shortlink|donate|tempmail|compressor|converter|songfinder|music|dracin|audioeditor|manifestai|plagiarism|novel|callerid)$/i);
   return idMatch ? idMatch[1].toLowerCase() : '';
 }
 
@@ -787,6 +787,18 @@ export const DEFAULT_BANNERS = [
     href: './tools.html?tab=donate',
     image: './assets/banners/banner-donate.jpg',
     scrim: 'amber',
+    enabled: true,
+  },
+  {
+    id: 'banner-tempmail',
+    utilityId: 'tempmail',
+    kicker: 'Menu Utilitas · @myrantau.my.id · Simpan 14 Hari',
+    heading: 'Temp Mail Gratis — Email Sementara & Mode OTP Instan',
+    sub: 'Pilih nama email custom sebelum @, terima kode OTP & email verifikasi dengan tampilan penuh aman atau mode hanya OTP. Otomatis terhapus setelah 2 minggu.',
+    ctaLabel: 'Buka Temp Mail →',
+    href: './tools.html?tab=tempmail',
+    image: './assets/banners/banner-tempmail.jpg',
+    scrim: 'downloader',
     enabled: true,
   },
 ];
@@ -1071,6 +1083,18 @@ export const DEFAULT_UTILITY_CONFIG = {
       heroTitle: 'Please Donate & Papan Peringkat Top Donatur',
       heroDescription:
         'Setiap dukungan melalui Saweria atau SociaBuzz Tribe otomatis masuk ke Leaderboard Top Donatur Sepanjang Waktu & Bulanan lengkap dengan akumulasi nama donatur dan konversi mata uang otomatis ke Rupiah (IDR).',
+    },
+    {
+      id: 'tempmail',
+      label: 'Temp Mail',
+      icon: './assets/icons/tool-tempmail.svg',
+      pageTitle: 'Temp Mail — Email Sementara @myrantau.my.id & Mode OTP Instan',
+      pageSubtitle:
+        'Buat email sementara publik gratis dengan nama custom sebelum @, masa simpan 14 hari (2 minggu), serta pilihan tampilan penuh email aman atau mode hanya OTP.',
+      heroKicker: '@myrantau.my.id · Custom Prefix · Simpan 14 Hari · Mode Penuh & OTP',
+      heroTitle: 'Temp Mail Publik & Ekstraktor OTP Instan',
+      heroDescription:
+        'Lindungi email utama Anda dari spam saat daftar layanan. Ketik nama custom sebelum @myrantau.my.id atau buat acak, pantau kotak masuk otomatis, lalu salin kode OTP sekali klik dengan tampilan HTML yang sudah dibersihkan.',
     },
   ],
 };

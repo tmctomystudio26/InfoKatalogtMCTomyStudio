@@ -62,6 +62,14 @@
   ! Cache-Control
   Cache-Control: no-cache, must-revalidate
 
+/js/tempmail-ui.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/tempmail-logic.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
 /css/*.css
   Cache-Control: public, max-age=31536000, immutable
 

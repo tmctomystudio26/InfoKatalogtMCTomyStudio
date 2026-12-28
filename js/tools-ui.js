@@ -49,6 +49,7 @@ let _novelMod = null;
 let _callerIdMod = null;
 let _shortlinkMod = null;
 let _donateMod = null;
+let _tempMailMod = null;
 
 const loadGlobeMod = () => (_globeMod ? Promise.resolve(_globeMod) : import('./globe.js?v=113').then((m) => (_globeMod = m)));
 const loadSpeedtestMod = () => (_speedtestMod ? Promise.resolve(_speedtestMod) : import('./speedtest.js?v=113').then((m) => (_speedtestMod = m)));
@@ -71,6 +72,7 @@ const loadNovelMod = () => (_novelMod ? Promise.resolve(_novelMod) : import('./n
 const loadCallerIdMod = () => (_callerIdMod ? Promise.resolve(_callerIdMod) : import('./callerid-ui.js?v=128').then((m) => (_callerIdMod = m)));
 const loadShortlinkMod = () => (_shortlinkMod ? Promise.resolve(_shortlinkMod) : import('./shortlink-ui.js?v=113').then((m) => (_shortlinkMod = m)));
 const loadDonateMod = () => (_donateMod ? Promise.resolve(_donateMod) : import('./donate-ui.js?v=113').then((m) => (_donateMod = m)));
+const loadTempMailMod = () => (_tempMailMod ? Promise.resolve(_tempMailMod) : import('./tempmail-ui.js?v=150').then((m) => (_tempMailMod = m)));
 
 function renderLazyLoadingCard(label = 'Utilitas') {
   return `
@@ -549,6 +551,7 @@ export function createToolsHubController({
   let callerIdCtrl = null;
   let shortlinkCtrl = null;
   let donateCtrl = null;
+  let tempMailCtrl = null;
   let isHubSeeking = false;
   let tabMountToken = 0;
   let lastUtilitiesSignature = '';
@@ -5842,6 +5845,15 @@ export function createToolsHubController({
     `;
   }
 
+  function renderTempMailPanel() {
+    return `
+      <section class="tool-panel tempmail-panel" aria-label="Temp Mail — Email Sementara myrantau.my.id &amp; Mode OTP">
+        ${renderSubPanelIntro('tempmail')}
+        <div id="tempmail-hub-mount"></div>
+      </section>
+    `;
+  }
+
   function bindToolEvents() {
     rootEl.querySelectorAll('[data-tool-subtab]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -7021,6 +7033,28 @@ export function createToolsHubController({
     } else if (donateCtrl) {
       donateCtrl.unmount();
     }
+
+    if (toolState.activeSubTab === 'tempmail') {
+      const tempMailMount = rootEl.querySelector('#tempmail-hub-mount');
+      if (tempMailMount) {
+        if (tempMailCtrl) {
+          tempMailCtrl.mount(tempMailMount);
+        } else {
+          tempMailMount.innerHTML = renderLazyLoadingCard('Temp Mail');
+          loadTempMailMod()
+            .then(({ createTempMailController }) => {
+              if (!mounted || tabMountToken !== currentMountToken || toolState.activeSubTab !== 'tempmail') return;
+              const liveMount = rootEl.querySelector('#tempmail-hub-mount');
+              if (!liveMount) return;
+              if (!tempMailCtrl) tempMailCtrl = createTempMailController({ onToast });
+              tempMailCtrl.mount(liveMount);
+            })
+            .catch(() => {});
+        }
+      }
+    } else if (tempMailCtrl) {
+      tempMailCtrl.unmount();
+    }
   }
 
   function renderPrayerSearchResultsHtml(subDistrictResults = [], filteredCities = []) {
@@ -7088,6 +7122,8 @@ export function createToolsHubController({
         ? renderShortlinkPanel()
         : toolState.activeSubTab === 'donate'
         ? renderDonatePanel()
+        : toolState.activeSubTab === 'tempmail'
+        ? renderTempMailPanel()
         : renderDownloaderPanel();
 
     const visibleUtilityItems = (toolState.utilities?.items || []).filter((it) => it.enabled !== false);
@@ -7195,7 +7231,8 @@ export function createToolsHubController({
         subTab === 'novel' ||
         subTab === 'callerid' ||
         subTab === 'shortlink' ||
-        subTab === 'donate'
+        subTab === 'donate' ||
+        subTab === 'tempmail'
       ) {
         toolState.activeSubTab = subTab;
       }
@@ -7266,6 +7303,9 @@ export function createToolsHubController({
       if (donateCtrl) {
         donateCtrl.unmount();
       }
+      if (tempMailCtrl) {
+        tempMailCtrl.unmount();
+      }
       stopLiveTimers();
       if (rootEl) rootEl.innerHTML = '';
     },
@@ -7279,6 +7319,7 @@ export function createToolsHubController({
       callerIdCtrl?.redrawTheme?.();
       shortlinkCtrl?.redrawTheme?.();
       donateCtrl?.redrawTheme?.();
+      tempMailCtrl?.redrawTheme?.();
     },
   };
 }
