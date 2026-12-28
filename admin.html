@@ -23,7 +23,7 @@
     <link rel="stylesheet" href="./css/styles.min.css?v=126" />
     <script>
       (function () {
-        var CURRENT_CACHE = 'manifestudio-cache-v126';
+        var CURRENT_CACHE = 'manifestudio-cache-v150';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -34,7 +34,7 @@
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=126').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=150').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }

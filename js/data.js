@@ -3,7 +3,7 @@ import {
   DEFAULT_UTILITY_CONFIG,
   normalizeBanners,
   normalizeUtilityConfig,
-} from './store.js?v=125';
+} from './store.js?v=150';
 
 export const BRAND = {
   name: 'Manifestudio',

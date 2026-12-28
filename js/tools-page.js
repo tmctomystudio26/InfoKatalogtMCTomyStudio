@@ -1,10 +1,10 @@
-import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=125';
+import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=150';
 import {
   inferBannerUtilityId,
   normalizeBanners,
   normalizeBrandConfig,
   normalizeUtilityConfig,
-} from './store.js?v=125';
+} from './store.js?v=150';
 import {
   computeBannerHydrationWindow,
   initPerformanceClass,
@@ -30,13 +30,13 @@ import {
   filterStudioFeatures,
   groupStudioFeaturesByCategory,
   parseStudioRoute,
-} from './studio-home.js?v=113';
-import { createFeatureCsController } from './feature-cs-ui.js?v=113';
+} from './studio-home.js?v=150';
+import { createFeatureCsController } from './feature-cs-ui.js?v=150';
 
 let _toolsUiModPromise = null;
 function loadToolsUiModule() {
   if (!_toolsUiModPromise) {
-    _toolsUiModPromise = import('./tools-ui.js?v=150');
+    _toolsUiModPromise = import('./tools-ui.js?v=151');
   }
   return _toolsUiModPromise;
 }
@@ -1544,7 +1544,7 @@ async function bootstrap() {
 
   initPwaManager({
     appName: getStoreAccessCfg().utilitiesBrandName || 'Manifestudio',
-    appDesc: 'Akses 16 fitur utilitas gratis lebih cepat dari layar utama & tetap nyaman dibuka offline.',
+    appDesc: 'Akses 18 fitur utilitas gratis lebih cepat dari layar utama & tetap nyaman dibuka offline.',
   });
 
   bindStudioSectionEvents();

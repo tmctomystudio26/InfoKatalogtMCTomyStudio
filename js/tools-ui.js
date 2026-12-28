@@ -29,7 +29,7 @@ import {
   searchCitiesOnline,
   setManualLocation,
 } from './location.js?v=113';
-import { normalizeUtilityConfig } from './store.js?v=125';
+import { normalizeUtilityConfig } from './store.js?v=150';
 import { saveBlobWithProgress } from './download-manager.js?v=113';
 
 // On-demand cached dynamic module loaders (v87):
