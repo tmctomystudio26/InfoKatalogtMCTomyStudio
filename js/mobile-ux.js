@@ -16,9 +16,47 @@ import {
   computePullToRefreshState,
   computeSwipeDismissState,
   resolveBottomNavActiveKey,
-} from './mobile-ux-logic.js?v=154';
+} from './mobile-ux-logic.js?v=155';
 
 export { buildProductSkeletonMarkup, buildStudioSkeletonMarkup };
+
+/**
+ * Reusable zero-shift button loading state helper.
+ * Preserves rendered width so buttons never jump horizontally when toggled.
+ */
+export function setButtonLoading(btn, isLoading, loadingLabel = '') {
+  if (!btn) return;
+  if (isLoading) {
+    if (!btn.dataset.mxOrigHtml) {
+      btn.dataset.mxOrigHtml = btn.innerHTML;
+    }
+    if (!btn.dataset.mxOrigMinW) {
+      const rect = btn.getBoundingClientRect?.();
+      if (rect && rect.width > 0) {
+        btn.dataset.mxOrigMinW = btn.style.minWidth || '';
+        btn.style.minWidth = `${Math.ceil(rect.width)}px`;
+      }
+    }
+    btn.classList.add('is-loading');
+    btn.setAttribute('aria-busy', 'true');
+    btn.disabled = true;
+    const textHtml = loadingLabel ? `<span>${escapeHtml(loadingLabel)}</span>` : '';
+    btn.innerHTML = `<span class="mx-btn-spinner" aria-hidden="true"></span>${textHtml}`;
+    return;
+  }
+
+  btn.classList.remove('is-loading');
+  btn.removeAttribute('aria-busy');
+  btn.disabled = false;
+  if (btn.dataset.mxOrigHtml) {
+    btn.innerHTML = btn.dataset.mxOrigHtml;
+    delete btn.dataset.mxOrigHtml;
+  }
+  if ('mxOrigMinW' in btn.dataset) {
+    btn.style.minWidth = btn.dataset.mxOrigMinW || '';
+    delete btn.dataset.mxOrigMinW;
+  }
+}
 
 const ICONS = Object.freeze({
   plus: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>`,
@@ -487,23 +525,9 @@ export function initMobileNavigationShell({
       ${renderExpandItems()}
     </div>
     <div class="mx-pill-bar">
-      ${initNavCfg.dockItems
-        .map((item) => {
+      ${(() => {
+        const renderDockBtn = (item) => {
           const iconSvg = ICONS[item.icon] || ICONS.grid;
-          if (item.isCenter) {
-            return `
-              <button
-                type="button"
-                class="mx-bnav-center-btn"
-                data-bnav-key="expand"
-                aria-label="${escapeHtml(item.label)}"
-                aria-expanded="false"
-                aria-controls="mx-expand-pill"
-                title="${escapeHtml(item.label)}"
-              >
-                <span class="mx-bnav-plus-icon">${iconSvg}</span>
-              </button>`;
-          }
           return `
             <button
               type="button"
@@ -516,9 +540,33 @@ export function initMobileNavigationShell({
                 ${iconSvg}
                 ${item.hasBadge ? `<span class="mx-bnav-badge" data-bnav-cart-badge hidden>0</span>` : ''}
               </span>
+              <span class="mx-bnav-exp-label">${escapeHtml(item.label)}</span>
             </button>`;
-        })
-        .join('')}
+        };
+        const centerIdx = initNavCfg.dockItems.findIndex((it) => it.isCenter);
+        const leftItems = centerIdx >= 0 ? initNavCfg.dockItems.slice(0, centerIdx) : initNavCfg.dockItems;
+        const centerItem = centerIdx >= 0 ? initNavCfg.dockItems[centerIdx] : null;
+        const rightItems = centerIdx >= 0 ? initNavCfg.dockItems.slice(centerIdx + 1) : [];
+        const centerHtml = centerItem
+          ? `
+              <button
+                type="button"
+                class="mx-bnav-center-btn"
+                data-bnav-key="expand"
+                aria-label="${escapeHtml(centerItem.label)}"
+                aria-expanded="false"
+                aria-controls="mx-expand-pill"
+                title="${escapeHtml(centerItem.label)}"
+              >
+                <span class="mx-bnav-plus-icon">${ICONS[centerItem.icon] || ICONS.plus}</span>
+              </button>`
+          : '';
+        return `
+          <div class="mx-pill-side is-left">${leftItems.map(renderDockBtn).join('')}</div>
+          ${centerHtml}
+          <div class="mx-pill-side is-right">${rightItems.map(renderDockBtn).join('')}</div>
+        `;
+      })()}
     </div>
   `;
 
@@ -599,19 +647,34 @@ export function initMobileNavigationShell({
     }
   };
 
+  let menuCloseTimer = null;
+
   const closeMenuSheet = () => {
     if (!isMenuOpen) return;
     isMenuOpen = false;
     detachSheetSwipe?.();
     detachSheetSwipe = null;
     sheetRoot.classList.remove('is-open');
-    sheetRoot.hidden = true;
-    sheetRoot.innerHTML = '';
+    sheetRoot.classList.add('is-closing');
+    document.body.classList.remove('mx-sheet-scroll-lock');
+    if (menuCloseTimer) clearTimeout(menuCloseTimer);
+    menuCloseTimer = setTimeout(() => {
+      if (!isMenuOpen) {
+        sheetRoot.classList.remove('is-closing');
+        sheetRoot.hidden = true;
+        sheetRoot.innerHTML = '';
+      }
+      menuCloseTimer = null;
+    }, prefersReducedMotion() ? 0 : 340);
     sync();
   };
 
   const openMenuSheet = ({ focusCategories = false } = {}) => {
     const st = getState() || {};
+    if (menuCloseTimer) {
+      clearTimeout(menuCloseTimer);
+      menuCloseTimer = null;
+    }
     isMenuOpen = true;
     detachSheetSwipe?.();
     detachSheetSwipe = null;
@@ -693,7 +756,9 @@ export function initMobileNavigationShell({
       })
       .join('');
 
+    sheetRoot.classList.remove('is-closing', 'is-open');
     sheetRoot.hidden = false;
+    document.body.classList.add('mx-sheet-scroll-lock');
     sheetRoot.innerHTML = `
       <div class="mx-sheet-backdrop" id="mx-menu-backdrop"></div>
       <div
@@ -723,14 +788,18 @@ export function initMobileNavigationShell({
       </div>
     `;
 
-    requestAnimationFrame(() => {
-      sheetRoot.classList.add('is-open');
-    });
-
     const backdrop = sheetRoot.querySelector('#mx-menu-backdrop');
     const sheetEl = sheetRoot.querySelector('#mx-menu-sheet');
     const handleEl = sheetRoot.querySelector('#mx-menu-handle');
     const bodyEl = sheetRoot.querySelector('#mx-menu-body');
+
+    // Force initial off-screen transform paint before animating in (double rAF eliminates snap!)
+    if (sheetEl) void sheetEl.offsetWidth;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (isMenuOpen) sheetRoot.classList.add('is-open');
+      });
+    });
 
     backdrop?.addEventListener('click', closeMenuSheet);
     sheetRoot.querySelector('#mx-menu-close-btn')?.addEventListener('click', closeMenuSheet);

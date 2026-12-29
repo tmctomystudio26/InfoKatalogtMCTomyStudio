@@ -43,7 +43,8 @@ import {
   buildProductSkeletonMarkup,
   initMobileNavigationShell,
   initPullToRefresh,
-} from './mobile-ux.js?v=154';
+  setButtonLoading,
+} from './mobile-ux.js?v=155';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 const CART_STORAGE_KEY = 'manifestudio_cart_v1';
@@ -77,7 +78,22 @@ const state = {
 let mobileNav = null;
 let detachProductModalSwipe = null;
 let detachCartDrawerSwipe = null;
+let productModalCloseTimer = null;
+let cartDrawerCloseTimer = null;
 let isCatalogRefreshing = false;
+
+function prefersReducedMotionApp() {
+  try {
+    return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+  } catch {
+    return false;
+  }
+}
+
+function syncSheetScrollLock() {
+  const locked = Boolean(state.activeProductId || state.isCartOpen || mobileNav?.isMenuOpen?.());
+  document.body.classList.toggle('mx-sheet-scroll-lock', locked);
+}
 
 function getBrand() {
   return normalizeBrandConfig(state.catalog.brand || DEFAULT_BRAND);
@@ -874,8 +890,13 @@ function initBannerCarousel() {
 }
 
 function openProductModal(productId) {
+  if (productModalCloseTimer) {
+    clearTimeout(productModalCloseTimer);
+    productModalCloseTimer = null;
+  }
   state.activeProductId = productId;
-  renderProductModal();
+  renderProductModal({ animateOpen: true });
+  syncSheetScrollLock();
 }
 
 function closeProductModal() {
@@ -883,24 +904,40 @@ function closeProductModal() {
   detachProductModalSwipe = null;
   state.activeProductId = null;
   const overlay = document.getElementById('product-modal-overlay');
-  if (overlay) {
-    overlay.hidden = true;
-    overlay.innerHTML = '';
+  if (overlay && !overlay.hidden) {
+    overlay.classList.remove('is-open');
+    overlay.classList.add('is-closing');
+    if (productModalCloseTimer) clearTimeout(productModalCloseTimer);
+    productModalCloseTimer = setTimeout(() => {
+      if (!state.activeProductId) {
+        overlay.classList.remove('is-closing');
+        overlay.hidden = true;
+        overlay.innerHTML = '';
+      }
+      productModalCloseTimer = null;
+    }, prefersReducedMotionApp() ? 0 : 320);
   }
+  syncSheetScrollLock();
   mobileNav?.sync();
 }
 
-function renderProductModal() {
+function renderProductModal({ animateOpen = false } = {}) {
   const overlay = document.getElementById('product-modal-overlay');
   if (!overlay) return;
 
   const product = getProducts().find((p) => p.id === state.activeProductId);
   if (!product) {
+    overlay.classList.remove('is-open', 'is-closing');
     overlay.hidden = true;
     overlay.innerHTML = '';
+    syncSheetScrollLock();
     return;
   }
 
+  const wasClosed = overlay.hidden || animateOpen;
+  if (wasClosed) {
+    overlay.classList.remove('is-closing', 'is-open');
+  }
   overlay.hidden = false;
 
   const variantsHtml = product.variants
@@ -998,26 +1035,41 @@ function renderProductModal() {
     </div>
   `;
 
+  const dialogEl = overlay.querySelector('.modal-dialog');
+  if (wasClosed && dialogEl) {
+    void dialogEl.offsetWidth;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (state.activeProductId) overlay.classList.add('is-open');
+      });
+    });
+  } else {
+    overlay.classList.add('is-open');
+  }
+
   overlay.querySelector('#product-modal-backdrop')?.addEventListener('click', closeProductModal);
   overlay.querySelector('#close-product-modal-btn')?.addEventListener('click', closeProductModal);
   overlay.querySelector('#modal-open-cart-btn')?.addEventListener('click', () => {
     closeProductModal();
-    openCartDrawer();
+    setTimeout(openCartDrawer, prefersReducedMotionApp() ? 0 : 140);
   });
 
   detachProductModalSwipe = attachSwipeToDismiss({
-    sheetEl: overlay.querySelector('.modal-dialog'),
+    sheetEl: dialogEl,
     backdropEl: overlay.querySelector('#product-modal-backdrop'),
     dragHandleEl: overlay.querySelector('#product-modal-handle'),
-    scrollEl: overlay.querySelector('.modal-dialog'),
+    scrollEl: dialogEl,
     onDismiss: closeProductModal,
   });
 
   overlay.querySelectorAll('.add-variant-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (btn.classList.contains('is-loading')) return;
       const variantId = btn.getAttribute('data-variant-id');
       const variant = product.variants.find((v) => v.id === variantId);
       if (!variant || variant.outOfStock) return;
+
+      setButtonLoading(btn, true, '');
 
       state.cart = addToCart(state.cart, {
         productId: product.id,
@@ -1033,28 +1085,55 @@ function renderProductModal() {
 
       const updatedQty =
         state.cart.find((i) => i.productId === product.id && i.variantId === variant.id)?.quantity || 1;
-      btn.textContent = `+ Tambah (${updatedQty})`;
-      btn.classList.remove('btn-primary');
-      btn.classList.add('btn-secondary', 'is-added');
-      btn.closest('.variant-card')?.classList.add('is-in-cart');
 
       const openCartShortcut = overlay.querySelector('#modal-open-cart-btn');
       if (openCartShortcut) {
         openCartShortcut.textContent = `Checkout (${calculateCartTotals(state.cart).itemCount})`;
       }
       showToast(`${product.name} (${variant.name}) masuk keranjang`);
+
+      setTimeout(() => {
+        if (!btn.isConnected) return;
+        setButtonLoading(btn, false);
+        btn.textContent = `+ Tambah (${updatedQty})`;
+        btn.classList.remove('btn-primary');
+        btn.classList.add('btn-secondary', 'is-added');
+        btn.closest('.variant-card')?.classList.add('is-in-cart');
+      }, 180);
     });
   });
 }
 
 function openCartDrawer() {
+  if (cartDrawerCloseTimer) {
+    clearTimeout(cartDrawerCloseTimer);
+    cartDrawerCloseTimer = null;
+  }
   state.isCartOpen = true;
-  renderCartDrawer();
+  renderCartDrawer({ animateOpen: true });
+  syncSheetScrollLock();
 }
 
 function closeCartDrawer() {
   state.isCartOpen = false;
-  renderCartDrawer();
+  detachCartDrawerSwipe?.();
+  detachCartDrawerSwipe = null;
+  const drawerRoot = document.getElementById('cart-drawer-root');
+  if (drawerRoot && !drawerRoot.hidden) {
+    drawerRoot.classList.remove('is-open');
+    drawerRoot.classList.add('is-closing');
+    if (cartDrawerCloseTimer) clearTimeout(cartDrawerCloseTimer);
+    cartDrawerCloseTimer = setTimeout(() => {
+      if (!state.isCartOpen) {
+        drawerRoot.classList.remove('is-closing');
+        drawerRoot.hidden = true;
+        drawerRoot.innerHTML = '';
+      }
+      cartDrawerCloseTimer = null;
+    }, prefersReducedMotionApp() ? 0 : 320);
+  }
+  updateCartBadges();
+  syncSheetScrollLock();
 }
 
 const USED_VOUCHERS_STORAGE_KEY = 'manifestudio_used_vouchers_v1';
@@ -1269,12 +1348,18 @@ function syncCheckoutDynamicParts(drawerRoot) {
 
   const submitBtn = drawerRoot.querySelector('#checkout-submit-btn');
   if (submitBtn) {
-    submitBtn.disabled = state.isSubmittingOrder;
-    submitBtn.textContent = state.isSubmittingOrder ? 'Memproses Pesanan...' : 'Buat Pesanan';
+    setButtonLoading(
+      submitBtn,
+      Boolean(state.isSubmittingOrder),
+      state.isSubmittingOrder ? 'Memproses Pesanan...' : ''
+    );
+    if (!state.isSubmittingOrder) {
+      submitBtn.textContent = 'Buat Pesanan';
+    }
   }
 }
 
-function renderCartDrawer() {
+function renderCartDrawer({ animateOpen = false } = {}) {
   const drawerRoot = document.getElementById('cart-drawer-root');
   if (!drawerRoot) return;
 
@@ -1283,13 +1368,19 @@ function renderCartDrawer() {
   if (!state.isCartOpen) {
     detachCartDrawerSwipe?.();
     detachCartDrawerSwipe = null;
+    drawerRoot.classList.remove('is-open', 'is-closing');
     drawerRoot.hidden = true;
     drawerRoot.innerHTML = '';
+    syncSheetScrollLock();
     return;
   }
 
   const prevDrawerScroll = drawerRoot.querySelector('.drawer-body')?.scrollTop || 0;
   const prevWindowY = window.scrollY;
+  const wasClosed = drawerRoot.hidden || animateOpen;
+  if (wasClosed) {
+    drawerRoot.classList.remove('is-closing', 'is-open');
+  }
 
   drawerRoot.hidden = false;
   const brand = getBrand();
@@ -1515,10 +1606,22 @@ function renderCartDrawer() {
     window.scrollTo(0, prevWindowY);
   }
 
+  const drawerEl = drawerRoot.querySelector('.cart-drawer');
+  if (wasClosed && drawerEl) {
+    void drawerEl.offsetWidth;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (state.isCartOpen) drawerRoot.classList.add('is-open');
+      });
+    });
+  } else {
+    drawerRoot.classList.add('is-open');
+  }
+
   drawerRoot.querySelector('#cart-backdrop')?.addEventListener('click', closeCartDrawer);
   drawerRoot.querySelector('#close-cart-btn')?.addEventListener('click', closeCartDrawer);
   detachCartDrawerSwipe = attachSwipeToDismiss({
-    sheetEl: drawerRoot.querySelector('.cart-drawer'),
+    sheetEl: drawerEl,
     backdropEl: drawerRoot.querySelector('#cart-backdrop'),
     dragHandleEl: drawerRoot.querySelector('#cart-drawer-handle'),
     scrollEl: drawerRoot.querySelector('.drawer-body'),
@@ -1568,12 +1671,18 @@ function renderCartDrawer() {
     syncCheckoutDynamicParts(drawerRoot);
   });
 
-  drawerRoot.querySelector('#apply-voucher-btn')?.addEventListener('click', () => {
+  const applyVoucherBtn = drawerRoot.querySelector('#apply-voucher-btn');
+  applyVoucherBtn?.addEventListener('click', () => {
+    if (applyVoucherBtn.classList.contains('is-loading')) return;
     if (voucherInput) {
       state.voucherCode = voucherInput.value.trim().toUpperCase();
       voucherInput.value = state.voucherCode;
     }
-    syncCheckoutDynamicParts(drawerRoot);
+    setButtonLoading(applyVoucherBtn, true, '');
+    setTimeout(() => {
+      if (applyVoucherBtn.isConnected) setButtonLoading(applyVoucherBtn, false);
+      syncCheckoutDynamicParts(drawerRoot);
+    }, 200);
   });
 
   const noteInput = drawerRoot.querySelector('#checkout-note');
@@ -1631,17 +1740,19 @@ function renderCartDrawer() {
 
     persistPendingOrder(snapshot);
 
-    // Clear cart immediately so reopening storefront starts fresh for a new order
-    state.cart = [];
-    state.voucherCode = '';
-    state.whatsappNote = '';
-    state.checkoutError = '';
-    state.isSubmittingOrder = false;
-    state.isCartOpen = false;
-    saveCart();
-    updateCartBadges();
-
-    window.location.href = buildStoreUrl(ctx, { path: 'order.html' });
+    // Clear cart after brief spinner feedback so user clearly sees submission state
+    const targetUrl = buildStoreUrl(ctx, { path: 'order.html' });
+    setTimeout(() => {
+      state.cart = [];
+      state.voucherCode = '';
+      state.whatsappNote = '';
+      state.checkoutError = '';
+      state.isSubmittingOrder = false;
+      state.isCartOpen = false;
+      saveCart();
+      updateCartBadges();
+      window.location.href = targetUrl;
+    }, prefersReducedMotionApp() ? 0 : 180);
   });
 }
 

@@ -37,7 +37,7 @@ import {
   buildStudioSkeletonMarkup,
   initMobileNavigationShell,
   initPullToRefresh,
-} from './mobile-ux.js?v=154';
+} from './mobile-ux.js?v=155';
 
 let _toolsUiModPromise = null;
 function loadToolsUiModule() {
@@ -97,8 +97,17 @@ let openFaqIndex = 0;
 let pickerQuery = '';
 let mobileNav = null;
 let detachPickerSwipe = null;
+let pickerCloseTimer = null;
 let isPickerOpen = false;
 let isStudioRefreshing = false;
+
+function prefersReducedMotionStudio() {
+  try {
+    return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+  } catch {
+    return false;
+  }
+}
 
 function getSiteContext() {
   return resolveSiteContext({
@@ -266,10 +275,20 @@ function closeFeaturePickerSheet() {
   isPickerOpen = false;
   const root = document.getElementById('studio-switcher-sheet-root');
   const trigger = document.getElementById('studio-switcher-trigger');
-  if (root) {
-    root.hidden = true;
-    root.innerHTML = '';
+  if (root && !root.hidden) {
+    root.classList.remove('is-open');
+    root.classList.add('is-closing');
+    if (pickerCloseTimer) clearTimeout(pickerCloseTimer);
+    pickerCloseTimer = setTimeout(() => {
+      if (!isPickerOpen) {
+        root.classList.remove('is-closing');
+        root.hidden = true;
+        root.innerHTML = '';
+      }
+      pickerCloseTimer = null;
+    }, prefersReducedMotionStudio() ? 0 : 320);
   }
+  document.body.classList.remove('mx-sheet-scroll-lock');
   trigger?.setAttribute('aria-expanded', 'false');
   pickerQuery = '';
   mobileNav?.sync();
@@ -342,11 +361,17 @@ function openFeaturePickerSheet({ autoFocusSearch = false } = {}) {
   const root = document.getElementById('studio-switcher-sheet-root');
   const trigger = document.getElementById('studio-switcher-trigger');
   if (!root) return;
+  if (pickerCloseTimer) {
+    clearTimeout(pickerCloseTimer);
+    pickerCloseTimer = null;
+  }
   detachPickerSwipe?.();
   detachPickerSwipe = null;
   pickerQuery = '';
   isPickerOpen = true;
+  root.classList.remove('is-closing', 'is-open');
   root.hidden = false;
+  document.body.classList.add('mx-sheet-scroll-lock');
   trigger?.setAttribute('aria-expanded', 'true');
   mobileNav?.sync();
   root.innerHTML = `
@@ -389,15 +414,23 @@ function openFeaturePickerSheet({ autoFocusSearch = false } = {}) {
   });
 
   renderFeaturePickerList();
+  const sheetEl = root.querySelector('#studio-switcher-sheet');
+  if (sheetEl) void sheetEl.offsetWidth;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (isPickerOpen) root.classList.add('is-open');
+    });
+  });
+
   detachPickerSwipe = attachSwipeToDismiss({
-    sheetEl: root.querySelector('#studio-switcher-sheet'),
+    sheetEl,
     backdropEl: root.querySelector('#studio-picker-backdrop'),
     dragHandleEl: root.querySelector('.studio-picker-handle'),
     scrollEl: root.querySelector('#studio-picker-list'),
     onDismiss: closeFeaturePickerSheet,
   });
   if (autoFocusSearch) {
-    setTimeout(() => searchEl?.focus({ preventScroll: true }), 180);
+    setTimeout(() => searchEl?.focus({ preventScroll: true }), 260);
   }
 }
 

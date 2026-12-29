@@ -70,6 +70,22 @@
   ! Cache-Control
   Cache-Control: no-cache, must-revalidate
 
+/js/app.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/tools-page.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/mobile-ux.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/mobile-ux-logic.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
 /css/*.css
   Cache-Control: public, max-age=31536000, immutable
 

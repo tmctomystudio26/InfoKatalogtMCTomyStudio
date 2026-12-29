@@ -1,4 +1,4 @@
-const CACHE_NAME = 'manifestudio-cache-v154';
+const CACHE_NAME = 'manifestudio-cache-v155';
 
 // Lean core shell precache (< 270 KB) so first-time visitors on slow mobile connections
 // NEVER get bandwidth-starved downloading 100+ unused files. All other utilities, icons,
@@ -74,7 +74,7 @@ self.addEventListener('fetch', (event) => {
   // Network-first for HTML, JS, CSS, and JSON so updates appear immediately without stale SW cache
   if (isCodeOrData) {
     event.respondWith(
-      fetch(event.request)
+      fetch(event.request, { cache: 'no-cache' })
         .then((response) => {
           if (response && response.status === 200) {
             const clone = response.clone();
