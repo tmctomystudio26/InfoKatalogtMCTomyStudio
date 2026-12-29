@@ -120,6 +120,44 @@ export function resolveBottomNavActiveKey({
   return 'catalog';
 }
 
+export function buildExpandableNavConfig({
+  siteMode = 'store',
+  utilitiesHref = 'https://manifestudio.my.id/',
+  isDark = true,
+} = {}) {
+  if (siteMode === 'utilities') {
+    return {
+      dockItems: [
+        { key: 'home', label: 'Beranda', icon: 'home' },
+        { key: 'features', label: 'Fitur', icon: 'grid' },
+        { key: 'expand', label: 'Menu Cepat', icon: 'plus', isCenter: true },
+        { key: 'ask', label: 'Tanya', icon: 'chat' },
+        { key: 'menu', label: 'Menu', icon: 'menu' },
+      ],
+      expandItems: [
+        { action: 'studio-picker', label: 'Cari', icon: 'search' },
+        { action: 'toggle-theme', label: isDark ? 'Terang' : 'Gelap', icon: isDark ? 'sun' : 'moon' },
+        { action: 'studio-store', label: 'Store', icon: 'lock' },
+      ],
+    };
+  }
+
+  return {
+    dockItems: [
+      { key: 'catalog', label: 'Katalog', icon: 'home' },
+      { key: 'search', label: 'Cari', icon: 'search' },
+      { key: 'expand', label: 'Aksi Cepat', icon: 'plus', isCenter: true },
+      { key: 'cart', label: 'Keranjang', icon: 'cart', hasBadge: true },
+      { key: 'menu', label: 'Menu', icon: 'menu' },
+    ],
+    expandItems: [
+      { action: 'open-categories', label: 'Kategori', icon: 'layers' },
+      { action: 'store-utilities', label: 'Utilitas', icon: 'grid', href: utilitiesHref },
+      { action: 'store-custom', label: 'Request', icon: 'sparkles' },
+    ],
+  };
+}
+
 export function buildMenuSheetSections({
   siteMode = 'store',
   categories = [],

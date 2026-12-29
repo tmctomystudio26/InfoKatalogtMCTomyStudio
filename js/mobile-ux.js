@@ -9,17 +9,19 @@
 
 import {
   MOBILE_UX_CONSTANTS,
+  buildExpandableNavConfig,
   buildMenuSheetSections,
   buildProductSkeletonMarkup,
   buildStudioSkeletonMarkup,
   computePullToRefreshState,
   computeSwipeDismissState,
   resolveBottomNavActiveKey,
-} from './mobile-ux-logic.js?v=153';
+} from './mobile-ux-logic.js?v=154';
 
 export { buildProductSkeletonMarkup, buildStudioSkeletonMarkup };
 
 const ICONS = Object.freeze({
+  plus: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>`,
   grid: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="14" rx="1.5"/><rect width="7" height="7" x="3" y="14" rx="1.5"/></svg>`,
   home: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
   search: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>`,
@@ -406,12 +408,22 @@ export function initMobileNavigationShell({
     document.body.appendChild(sheetRoot);
   }
 
-  // 2) Mount Bottom Navigation Bar
+  // 2) Mount click-outside backdrop for expandable sub-menu pill
+  let expandBackdrop = document.getElementById('mx-expand-backdrop');
+  if (!expandBackdrop) {
+    expandBackdrop = document.createElement('div');
+    expandBackdrop.id = 'mx-expand-backdrop';
+    expandBackdrop.className = 'mx-expand-backdrop';
+    expandBackdrop.hidden = true;
+    document.body.appendChild(expandBackdrop);
+  }
+
+  // 3) Mount Floating Expandable Pill Bottom Navigation
   let navEl = document.getElementById('mx-bottom-nav');
   if (!navEl) {
     navEl = document.createElement('nav');
     navEl.id = 'mx-bottom-nav';
-    navEl.className = 'mx-bottom-nav';
+    navEl.className = 'mx-bottom-nav mx-pill-dock';
     navEl.setAttribute(
       'aria-label',
       isUtilities ? 'Navigasi bawah Manifestudio' : 'Navigasi bawah Manifestore'
@@ -420,41 +432,147 @@ export function initMobileNavigationShell({
   }
 
   let isMenuOpen = false;
+  let isExpandOpen = false;
   let detachSheetSwipe = null;
 
-  const navItems = isUtilities
-    ? [
-        { key: 'home', label: 'Beranda', icon: ICONS.home },
-        { key: 'features', label: 'Fitur', icon: ICONS.grid },
-        { key: 'search', label: 'Cari', icon: ICONS.search },
-        { key: 'ask', label: 'Tanya', icon: ICONS.chat },
-        { key: 'menu', label: 'Menu', icon: ICONS.menu },
-      ]
-    : [
-        { key: 'catalog', label: 'Katalog', icon: ICONS.grid },
-        { key: 'categories', label: 'Kategori', icon: ICONS.layers },
-        { key: 'search', label: 'Cari', icon: ICONS.search },
-        { key: 'cart', label: 'Keranjang', icon: ICONS.cart, hasBadge: true },
-        { key: 'menu', label: 'Menu', icon: ICONS.menu },
-      ];
+  const initState = getState() || {};
+  const initNavCfg = buildExpandableNavConfig({
+    siteMode,
+    utilitiesHref: initState.utilitiesHref || 'https://manifestudio.my.id/',
+    isDark: initState.isDark !== false,
+  });
 
-  navEl.innerHTML = navItems
-    .map(
-      (item) => `
-      <button
-        type="button"
-        class="mx-bnav-btn"
-        data-bnav-key="${escapeHtml(item.key)}"
-        aria-label="${escapeHtml(item.label)}"
-      >
-        <span class="mx-bnav-icon-wrap">
-          ${item.icon}
-          ${item.hasBadge ? `<span class="mx-bnav-badge" data-bnav-cart-badge hidden>0</span>` : ''}
-        </span>
-        <span class="mx-bnav-label">${escapeHtml(item.label)}</span>
-      </button>`
-    )
-    .join('');
+  const renderExpandItems = () => {
+    const st = getState() || {};
+    const cfg = buildExpandableNavConfig({
+      siteMode,
+      utilitiesHref: st.utilitiesHref || 'https://manifestudio.my.id/',
+      isDark: st.isDark !== false,
+    });
+    return cfg.expandItems
+      .map((item) => {
+        const iconSvg = ICONS[item.icon] || ICONS.grid;
+        if (item.href) {
+          return `
+            <a
+              href="${escapeHtml(item.href)}"
+              class="mx-expand-item"
+              data-mx-expand-action="${escapeHtml(item.action)}"
+            >
+              <span class="mx-expand-icon">${iconSvg}</span>
+              <span class="mx-expand-label">${escapeHtml(item.label)}</span>
+            </a>`;
+        }
+        return `
+          <button
+            type="button"
+            class="mx-expand-item"
+            data-mx-expand-action="${escapeHtml(item.action)}"
+          >
+            <span class="mx-expand-icon">${iconSvg}</span>
+            <span class="mx-expand-label">${escapeHtml(item.label)}</span>
+          </button>`;
+      })
+      .join('');
+  };
+
+  navEl.innerHTML = `
+    <div
+      id="mx-expand-pill"
+      class="mx-expand-pill"
+      role="group"
+      aria-label="Aksi cepat"
+      aria-hidden="true"
+    >
+      ${renderExpandItems()}
+    </div>
+    <div class="mx-pill-bar">
+      ${initNavCfg.dockItems
+        .map((item) => {
+          const iconSvg = ICONS[item.icon] || ICONS.grid;
+          if (item.isCenter) {
+            return `
+              <button
+                type="button"
+                class="mx-bnav-center-btn"
+                data-bnav-key="expand"
+                aria-label="${escapeHtml(item.label)}"
+                aria-expanded="false"
+                aria-controls="mx-expand-pill"
+                title="${escapeHtml(item.label)}"
+              >
+                <span class="mx-bnav-plus-icon">${iconSvg}</span>
+              </button>`;
+          }
+          return `
+            <button
+              type="button"
+              class="mx-bnav-btn"
+              data-bnav-key="${escapeHtml(item.key)}"
+              aria-label="${escapeHtml(item.label)}"
+              title="${escapeHtml(item.label)}"
+            >
+              <span class="mx-bnav-icon-wrap">
+                ${iconSvg}
+                ${item.hasBadge ? `<span class="mx-bnav-badge" data-bnav-cart-badge hidden>0</span>` : ''}
+              </span>
+            </button>`;
+        })
+        .join('')}
+    </div>
+  `;
+
+  const expandPillEl = navEl.querySelector('#mx-expand-pill');
+  const centerBtnEl = navEl.querySelector('.mx-bnav-center-btn');
+
+  const closeExpandMenu = () => {
+    if (!isExpandOpen) return;
+    isExpandOpen = false;
+    navEl.classList.remove('is-expanded');
+    document.body.classList.remove('is-expand-nav-open');
+    expandPillEl?.setAttribute('aria-hidden', 'true');
+    centerBtnEl?.setAttribute('aria-expanded', 'false');
+    centerBtnEl?.setAttribute('aria-label', isUtilities ? 'Buka menu cepat' : 'Buka aksi cepat');
+    expandBackdrop.hidden = true;
+  };
+
+  const bindExpandItemListeners = () => {
+    expandPillEl?.querySelectorAll('[data-mx-expand-action]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        const actionId = el.getAttribute('data-mx-expand-action') || '';
+        const isLink = el.tagName === 'A';
+        if (!isLink) e.preventDefault();
+        closeExpandMenu();
+        if (actionId === 'open-categories') {
+          openMenuSheet({ focusCategories: true });
+          return;
+        }
+        onAction(actionId, { event: e, isLink });
+      });
+    });
+  };
+  bindExpandItemListeners();
+
+  const toggleExpandMenu = () => {
+    if (isExpandOpen) {
+      closeExpandMenu();
+      return;
+    }
+    closeMenuSheet();
+    if (expandPillEl) {
+      expandPillEl.innerHTML = renderExpandItems();
+      bindExpandItemListeners();
+    }
+    isExpandOpen = true;
+    navEl.classList.add('is-expanded');
+    document.body.classList.add('is-expand-nav-open');
+    expandPillEl?.setAttribute('aria-hidden', 'false');
+    centerBtnEl?.setAttribute('aria-expanded', 'true');
+    centerBtnEl?.setAttribute('aria-label', 'Tutup aksi cepat');
+    expandBackdrop.hidden = false;
+  };
+
+  expandBackdrop.addEventListener('click', closeExpandMenu);
 
   const sync = () => {
     const st = getState() || {};
@@ -644,9 +762,12 @@ export function initMobileNavigationShell({
     sync();
   };
 
+  centerBtnEl?.addEventListener('click', toggleExpandMenu);
+
   navEl.querySelectorAll('.mx-bnav-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const key = btn.getAttribute('data-bnav-key');
+      closeExpandMenu();
       if (key === 'menu') {
         if (isMenuOpen) closeMenuSheet();
         else openMenuSheet({ focusCategories: false });
@@ -662,8 +783,9 @@ export function initMobileNavigationShell({
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && isMenuOpen) {
-      closeMenuSheet();
+    if (e.key === 'Escape') {
+      if (isExpandOpen) closeExpandMenu();
+      if (isMenuOpen) closeMenuSheet();
     }
   });
 
@@ -672,7 +794,9 @@ export function initMobileNavigationShell({
   return {
     openMenuSheet,
     closeMenuSheet,
+    closeExpandMenu,
     isMenuOpen: () => isMenuOpen,
+    isExpandOpen: () => isExpandOpen,
     sync,
   };
 }

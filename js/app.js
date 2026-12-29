@@ -43,7 +43,7 @@ import {
   buildProductSkeletonMarkup,
   initMobileNavigationShell,
   initPullToRefresh,
-} from './mobile-ux.js?v=153';
+} from './mobile-ux.js?v=154';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 const CART_STORAGE_KEY = 'manifestudio_cart_v1';

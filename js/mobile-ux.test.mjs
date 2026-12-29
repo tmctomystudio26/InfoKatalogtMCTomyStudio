@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   MOBILE_UX_CONSTANTS,
+  buildExpandableNavConfig,
   buildMenuSheetSections,
   buildProductSkeletonMarkup,
   buildStudioSkeletonMarkup,
@@ -122,4 +123,26 @@ test('skeleton builders emit accessible aria-hidden placeholders with exact requ
   const studioSkel = buildStudioSkeletonMarkup(8);
   assert.equal((studioSkel.match(/mx-skeleton-studio/g) || []).length, 8);
   assert.match(studioSkel, /aria-hidden="true"/);
+});
+
+test('buildExpandableNavConfig defines 5-slot floating pill dock with centered + button and 3 expandable actions', () => {
+  const storeCfg = buildExpandableNavConfig({
+    siteMode: 'store',
+    utilitiesHref: 'https://manifestudio.my.id/',
+  });
+  assert.equal(storeCfg.dockItems.length, 5);
+  assert.equal(storeCfg.dockItems[2].isCenter, true);
+  assert.equal(storeCfg.dockItems[2].key, 'expand');
+  assert.equal(storeCfg.dockItems[3].hasBadge, true);
+  assert.equal(storeCfg.expandItems.length, 3);
+  assert.ok(storeCfg.expandItems.some((item) => item.action === 'store-utilities' && item.href === 'https://manifestudio.my.id/'));
+
+  const studioDark = buildExpandableNavConfig({ siteMode: 'utilities', isDark: true });
+  assert.equal(studioDark.dockItems.length, 5);
+  assert.equal(studioDark.dockItems[2].isCenter, true);
+  assert.equal(studioDark.expandItems.length, 3);
+  assert.ok(studioDark.expandItems.some((item) => item.action === 'toggle-theme' && item.label === 'Terang'));
+
+  const studioLight = buildExpandableNavConfig({ siteMode: 'utilities', isDark: false });
+  assert.ok(studioLight.expandItems.some((item) => item.action === 'toggle-theme' && item.label === 'Gelap'));
 });

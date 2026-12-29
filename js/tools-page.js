@@ -37,7 +37,7 @@ import {
   buildStudioSkeletonMarkup,
   initMobileNavigationShell,
   initPullToRefresh,
-} from './mobile-ux.js?v=153';
+} from './mobile-ux.js?v=154';
 
 let _toolsUiModPromise = null;
 function loadToolsUiModule() {
