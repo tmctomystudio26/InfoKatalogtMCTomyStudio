@@ -139,11 +139,11 @@ Dilengkapi Jadwal Sholat, Prakiraan Cuaca, Jam Dunia, Speedtest, Social Media Do
     </style>
     <link
       rel="preload"
-      href="./css/styles.min.css?v=139"
+      href="./css/styles.min.css?v=153"
       as="style"
       onload="this.onload=null;this.rel='stylesheet'"
     />
-    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=139" /></noscript>
+    <noscript><link rel="stylesheet" href="./css/styles.min.css?v=153" /></noscript>
 
     <script>
       (function () {
@@ -155,7 +155,7 @@ Dilengkapi Jadwal Sholat, Prakiraan Cuaca, Jam Dunia, Speedtest, Social Media Do
             document.documentElement.setAttribute('data-theme', 'light');
           }
         } catch (e) {}
-        var CURRENT_CACHE = 'manifestudio-cache-v150';
+        var CURRENT_CACHE = 'manifestudio-cache-v153';
         window.addEventListener('load', function () {
           if ('caches' in window) {
             caches.keys().then(function (keys) {
@@ -166,7 +166,7 @@ Dilengkapi Jadwal Sholat, Prakiraan Cuaca, Jam Dunia, Speedtest, Social Media Do
           }
           if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
             window.__manifestudioSwRegistered = true;
-            navigator.serviceWorker.register('./sw.js?v=150').then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=153').then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }
@@ -387,7 +387,18 @@ Dilengkapi Jadwal Sholat, Prakiraan Cuaca, Jam Dunia, Speedtest, Social Media Do
           </div>
         </div>
 
-        <div id="product-grid" class="product-grid"></div>
+        <div id="product-grid" class="product-grid" aria-busy="true">
+          <div class="mx-skeleton-card mx-skeleton-product" aria-hidden="true"><div class="mx-skeleton mx-skeleton-logo"></div><div class="mx-skeleton-lines"><div class="mx-skeleton mx-skeleton-line is-title"></div><div class="mx-skeleton mx-skeleton-line is-price"></div><div class="mx-skeleton mx-skeleton-line is-meta"></div></div></div>
+          <div class="mx-skeleton-card mx-skeleton-product" aria-hidden="true"><div class="mx-skeleton mx-skeleton-logo"></div><div class="mx-skeleton-lines"><div class="mx-skeleton mx-skeleton-line is-title"></div><div class="mx-skeleton mx-skeleton-line is-price"></div><div class="mx-skeleton mx-skeleton-line is-meta"></div></div></div>
+          <div class="mx-skeleton-card mx-skeleton-product" aria-hidden="true"><div class="mx-skeleton mx-skeleton-logo"></div><div class="mx-skeleton-lines"><div class="mx-skeleton mx-skeleton-line is-title"></div><div class="mx-skeleton mx-skeleton-line is-price"></div><div class="mx-skeleton mx-skeleton-line is-meta"></div></div></div>
+          <div class="mx-skeleton-card mx-skeleton-product" aria-hidden="true"><div class="mx-skeleton mx-skeleton-logo"></div><div class="mx-skeleton-lines"><div class="mx-skeleton mx-skeleton-line is-title"></div><div class="mx-skeleton mx-skeleton-line is-price"></div><div class="mx-skeleton mx-skeleton-line is-meta"></div></div></div>
+          <div class="mx-skeleton-card mx-skeleton-product" aria-hidden="true"><div class="mx-skeleton mx-skeleton-logo"></div><div class="mx-skeleton-lines"><div class="mx-skeleton mx-skeleton-line is-title"></div><div class="mx-skeleton mx-skeleton-line is-price"></div><div class="mx-skeleton mx-skeleton-line is-meta"></div></div></div>
+          <div class="mx-skeleton-card mx-skeleton-product" aria-hidden="true"><div class="mx-skeleton mx-skeleton-logo"></div><div class="mx-skeleton-lines"><div class="mx-skeleton mx-skeleton-line is-title"></div><div class="mx-skeleton mx-skeleton-line is-price"></div><div class="mx-skeleton mx-skeleton-line is-meta"></div></div></div>
+          <div class="mx-skeleton-card mx-skeleton-product" aria-hidden="true"><div class="mx-skeleton mx-skeleton-logo"></div><div class="mx-skeleton-lines"><div class="mx-skeleton mx-skeleton-line is-title"></div><div class="mx-skeleton mx-skeleton-line is-price"></div><div class="mx-skeleton mx-skeleton-line is-meta"></div></div></div>
+          <div class="mx-skeleton-card mx-skeleton-product" aria-hidden="true"><div class="mx-skeleton mx-skeleton-logo"></div><div class="mx-skeleton-lines"><div class="mx-skeleton mx-skeleton-line is-title"></div><div class="mx-skeleton mx-skeleton-line is-price"></div><div class="mx-skeleton mx-skeleton-line is-meta"></div></div></div>
+          <div class="mx-skeleton-card mx-skeleton-product" aria-hidden="true"><div class="mx-skeleton mx-skeleton-logo"></div><div class="mx-skeleton-lines"><div class="mx-skeleton mx-skeleton-line is-title"></div><div class="mx-skeleton mx-skeleton-line is-price"></div><div class="mx-skeleton mx-skeleton-line is-meta"></div></div></div>
+          <div class="mx-skeleton-card mx-skeleton-product" aria-hidden="true"><div class="mx-skeleton mx-skeleton-logo"></div><div class="mx-skeleton-lines"><div class="mx-skeleton mx-skeleton-line is-title"></div><div class="mx-skeleton mx-skeleton-line is-price"></div><div class="mx-skeleton mx-skeleton-line is-meta"></div></div></div>
+        </div>
       </section>
 
       <div id="pwa-banner-root" class="pwa-banner-root"></div>
@@ -470,6 +481,6 @@ Dilengkapi Jadwal Sholat, Prakiraan Cuaca, Jam Dunia, Speedtest, Social Media Do
     <div id="cart-drawer-root" class="drawer-root" hidden></div>
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
 
-    <script type="module" src="./js/app.js?v=139"></script>
+    <script type="module" src="./js/app.js?v=153"></script>
   </body>
 </html>

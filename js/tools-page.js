@@ -32,6 +32,12 @@ import {
   parseStudioRoute,
 } from './studio-home.js?v=150';
 import { createFeatureCsController } from './feature-cs-ui.js?v=152';
+import {
+  attachSwipeToDismiss,
+  buildStudioSkeletonMarkup,
+  initMobileNavigationShell,
+  initPullToRefresh,
+} from './mobile-ux.js?v=153';
 
 let _toolsUiModPromise = null;
 function loadToolsUiModule() {
@@ -89,6 +95,10 @@ let activeDirectoryCategory = 'all';
 let directoryQuery = '';
 let openFaqIndex = 0;
 let pickerQuery = '';
+let mobileNav = null;
+let detachPickerSwipe = null;
+let isPickerOpen = false;
+let isStudioRefreshing = false;
 
 function getSiteContext() {
   return resolveSiteContext({
@@ -251,6 +261,9 @@ function syncToolSwitcherTrigger(selectedId = null) {
 }
 
 function closeFeaturePickerSheet() {
+  detachPickerSwipe?.();
+  detachPickerSwipe = null;
+  isPickerOpen = false;
   const root = document.getElementById('studio-switcher-sheet-root');
   const trigger = document.getElementById('studio-switcher-trigger');
   if (root) {
@@ -259,6 +272,7 @@ function closeFeaturePickerSheet() {
   }
   trigger?.setAttribute('aria-expanded', 'false');
   pickerQuery = '';
+  mobileNav?.sync();
 }
 
 function renderFeaturePickerList() {
@@ -324,13 +338,17 @@ function renderFeaturePickerList() {
   });
 }
 
-function openFeaturePickerSheet() {
+function openFeaturePickerSheet({ autoFocusSearch = false } = {}) {
   const root = document.getElementById('studio-switcher-sheet-root');
   const trigger = document.getElementById('studio-switcher-trigger');
   if (!root) return;
+  detachPickerSwipe?.();
+  detachPickerSwipe = null;
   pickerQuery = '';
+  isPickerOpen = true;
   root.hidden = false;
   trigger?.setAttribute('aria-expanded', 'true');
+  mobileNav?.sync();
   root.innerHTML = `
     <div class="studio-picker-backdrop" id="studio-picker-backdrop"></div>
     <div
@@ -371,6 +389,16 @@ function openFeaturePickerSheet() {
   });
 
   renderFeaturePickerList();
+  detachPickerSwipe = attachSwipeToDismiss({
+    sheetEl: root.querySelector('#studio-switcher-sheet'),
+    backdropEl: root.querySelector('#studio-picker-backdrop'),
+    dragHandleEl: root.querySelector('.studio-picker-handle'),
+    scrollEl: root.querySelector('#studio-picker-list'),
+    onDismiss: closeFeaturePickerSheet,
+  });
+  if (autoFocusSearch) {
+    setTimeout(() => searchEl?.focus({ preventScroll: true }), 180);
+  }
 }
 
 function renderToolSwitcherOptions(selectedId = null) {
@@ -382,6 +410,7 @@ function syncHeaderNavState(activeKey) {
     const key = el.getAttribute('data-studio-section-link');
     el.classList.toggle('is-active', key === activeKey);
   });
+  mobileNav?.sync();
 }
 
 function enterHomeView({ pushState = true, scrollTarget = null } = {}) {
@@ -909,10 +938,53 @@ function renderStudioCategoryTabs() {
   });
 }
 
+function renderStudioDirectorySkeleton(count = 10) {
+  const grid = document.getElementById('studio-feature-grid');
+  if (!grid) return;
+  grid.setAttribute('aria-busy', 'true');
+  grid.innerHTML = buildStudioSkeletonMarkup(count);
+}
+
+async function refreshStudioWithSkeleton() {
+  if (isStudioRefreshing) return;
+  isStudioRefreshing = true;
+  renderStudioDirectorySkeleton(10);
+  const minDelay = new Promise((r) => setTimeout(r, 380));
+  try {
+    const [loaded] = await Promise.all([
+      loadCatalogData({ allowLocalPreview: true }),
+      minDelay,
+    ]);
+    if (loaded?.data?.brand) {
+      applyBrandToToolsPage(loaded.data.brand);
+    }
+    if (loaded?.data?.banners) {
+      activeCatalogBanners = normalizeBanners(loaded.data.banners);
+    }
+    if (loaded?.data?.utilities) {
+      activeUtilities = normalizeUtilityConfig(loaded.data.utilities);
+      toolsHub?.setUtilitiesConfig?.(activeUtilities);
+      featureCs?.refreshConfig?.();
+      renderToolSwitcherOptions(currentTab);
+    }
+    syncSiteMusicAutoPlayPolicy(activeUtilities);
+    renderStudioBanners();
+    renderStudioFeatureDirectory();
+    showToast('Daftar fitur berhasil diperbarui.');
+  } catch {
+    await minDelay;
+    renderStudioFeatureDirectory();
+    showToast('Gagal memuat ulang — menampilkan daftar tersimpan.');
+  } finally {
+    isStudioRefreshing = false;
+  }
+}
+
 function renderStudioFeatureDirectory() {
   const grid = document.getElementById('studio-feature-grid');
   const countEl = document.getElementById('studio-directory-count');
   if (!grid) return;
+  grid.removeAttribute('aria-busy');
 
   const allFeatures = buildStudioFeatureDirectory(activeUtilities);
   const filtered = filterStudioFeatures(allFeatures, {
@@ -1562,6 +1634,70 @@ async function bootstrap() {
   } else {
     enterHomeView({ pushState: false });
   }
+
+  // Mount mobile-native bottom navigation & bottom sheet menu (smartly adapted for Manifestudio)
+  mobileNav = initMobileNavigationShell({
+    siteMode: 'utilities',
+    getState: () => ({
+      viewMode: currentViewMode,
+      isPickerOpen,
+      isDark: currentTheme === 'dark',
+      canInstall: Boolean(document.getElementById('header-install-btn')),
+    }),
+    onAction: (actionId) => {
+      if (actionId === 'bnav:home' || actionId === 'studio-home') {
+        if (currentViewMode === 'tool') enterHomeView({ pushState: true, scrollTarget: 'top' });
+        else window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (actionId === 'bnav:features' || actionId === 'studio-features') {
+        if (currentViewMode === 'tool') enterHomeView({ pushState: true, scrollTarget: 'fitur' });
+        else document.getElementById('fitur')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      if (actionId === 'bnav:search' || actionId === 'studio-picker') {
+        openFeaturePickerSheet({ autoFocusSearch: true });
+        return;
+      }
+      if (actionId === 'bnav:ask' || actionId === 'studio-ask') {
+        featureCs?.open?.({ restoreFloating: true });
+        return;
+      }
+      if (actionId === 'studio-pillars') {
+        if (currentViewMode === 'tool') enterHomeView({ pushState: true, scrollTarget: 'keunggulan' });
+        else document.getElementById('keunggulan')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      if (actionId === 'studio-faq') {
+        if (currentViewMode === 'tool') enterHomeView({ pushState: true, scrollTarget: 'faq-studio' });
+        else document.getElementById('faq-studio')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      if (actionId === 'studio-store') {
+        handleStoreNavigationRequest('', 'store');
+        return;
+      }
+      if (actionId === 'toggle-theme') {
+        currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, currentTheme);
+        } catch {
+          // Ignore
+        }
+        applyTheme();
+        mobileNav?.sync();
+        return;
+      }
+      if (actionId === 'install-pwa') {
+        document.getElementById('header-install-btn')?.click();
+      }
+    },
+  });
+
+  initPullToRefresh({
+    onRefresh: refreshStudioWithSkeleton,
+    isDisabled: () => currentViewMode === 'tool',
+  });
 
   // Mount floating "Tanya Fitur" Customer Service AI widget (replaces idle black music icon)
   featureCs = createFeatureCsController({

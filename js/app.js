@@ -38,6 +38,12 @@ import {
   resolveDisplayBrand,
   resolveSiteContext,
 } from './domain-router.js?v=113';
+import {
+  attachSwipeToDismiss,
+  buildProductSkeletonMarkup,
+  initMobileNavigationShell,
+  initPullToRefresh,
+} from './mobile-ux.js?v=153';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 const CART_STORAGE_KEY = 'manifestudio_cart_v1';
@@ -65,7 +71,13 @@ const state = {
   isCartOpen: false,
   openFaqIndex: 0,
   activeBannerSlide: 0,
+  isSearchFocused: false,
 };
+
+let mobileNav = null;
+let detachProductModalSwipe = null;
+let detachCartDrawerSwipe = null;
+let isCatalogRefreshing = false;
 
 function getBrand() {
   return normalizeBrandConfig(state.catalog.brand || DEFAULT_BRAND);
@@ -303,10 +315,45 @@ function attachLogoFallbacks(rootEl) {
   });
 }
 
+function renderCatalogSkeleton(count = 10) {
+  const grid = document.getElementById('product-grid');
+  if (!grid) return;
+  grid.setAttribute('aria-busy', 'true');
+  grid.innerHTML = buildProductSkeletonMarkup(count);
+}
+
+async function refreshCatalogWithSkeleton() {
+  if (isCatalogRefreshing) return;
+  isCatalogRefreshing = true;
+  renderCatalogSkeleton(Math.max(6, Math.min(10, getProducts().length || 10)));
+  const minDelay = new Promise((r) => setTimeout(r, 380));
+  try {
+    const [loaded] = await Promise.all([
+      loadCatalogData({ allowLocalPreview: true }),
+      minDelay,
+    ]);
+    state.catalog = loaded.data;
+    state.catalogSource = loaded.source;
+    syncSiteMusicAutoPlayPolicy(state.catalog?.utilities);
+    if (!getPaymentOptions().some((opt) => opt.id === state.paymentOption)) {
+      state.paymentOption = getPaymentOptions()[0]?.id || 'Bayar Sekarang';
+    }
+    renderAllStorefrontViews();
+    showToast('Katalog berhasil diperbarui.');
+  } catch {
+    await minDelay;
+    renderCatalog();
+    showToast('Gagal memuat ulang — menampilkan katalog tersimpan.');
+  } finally {
+    isCatalogRefreshing = false;
+  }
+}
+
 function renderCatalog() {
   const grid = document.getElementById('product-grid');
   const countLabel = document.getElementById('catalog-count');
   if (!grid) return;
+  grid.removeAttribute('aria-busy');
 
   const filtered = filterProducts(getProducts(), {
     category: state.category,
@@ -832,12 +879,15 @@ function openProductModal(productId) {
 }
 
 function closeProductModal() {
+  detachProductModalSwipe?.();
+  detachProductModalSwipe = null;
   state.activeProductId = null;
   const overlay = document.getElementById('product-modal-overlay');
   if (overlay) {
     overlay.hidden = true;
     overlay.innerHTML = '';
   }
+  mobileNav?.sync();
 }
 
 function renderProductModal() {
@@ -903,9 +953,14 @@ function renderProductModal() {
     })
     .join('');
 
+  detachProductModalSwipe?.();
+  detachProductModalSwipe = null;
   overlay.innerHTML = `
     <div class="modal-backdrop" id="product-modal-backdrop"></div>
     <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-product-title">
+      <div class="mx-inline-handle-zone" id="product-modal-handle">
+        <div class="mx-sheet-handle" aria-hidden="true"></div>
+      </div>
       <div class="modal-header">
         <div class="modal-brand-row">
           <img src="${escapeHtml(product.logo)}" alt="" width="44" height="44" class="modal-logo" />
@@ -948,6 +1003,14 @@ function renderProductModal() {
   overlay.querySelector('#modal-open-cart-btn')?.addEventListener('click', () => {
     closeProductModal();
     openCartDrawer();
+  });
+
+  detachProductModalSwipe = attachSwipeToDismiss({
+    sheetEl: overlay.querySelector('.modal-dialog'),
+    backdropEl: overlay.querySelector('#product-modal-backdrop'),
+    dragHandleEl: overlay.querySelector('#product-modal-handle'),
+    scrollEl: overlay.querySelector('.modal-dialog'),
+    onDismiss: closeProductModal,
   });
 
   overlay.querySelectorAll('.add-variant-btn').forEach((btn) => {
@@ -1064,6 +1127,7 @@ function updateCartBadges() {
     floatCartTotal.textContent = formatRupiah(totals.total);
   }
   document.body.classList.toggle('has-mobile-cart', totals.itemCount > 0);
+  mobileNav?.sync();
 }
 
 function buildSummaryBreakdownHtml(totals) {
@@ -1217,6 +1281,8 @@ function renderCartDrawer() {
   updateCartBadges();
 
   if (!state.isCartOpen) {
+    detachCartDrawerSwipe?.();
+    detachCartDrawerSwipe = null;
     drawerRoot.hidden = true;
     drawerRoot.innerHTML = '';
     return;
@@ -1311,9 +1377,14 @@ function renderCartDrawer() {
     })
     .join('');
 
+  detachCartDrawerSwipe?.();
+  detachCartDrawerSwipe = null;
   drawerRoot.innerHTML = `
     <div class="drawer-backdrop" id="cart-backdrop"></div>
     <aside class="cart-drawer" role="dialog" aria-modal="true" aria-label="Keranjang Belanja &amp; Checkout">
+      <div class="mx-inline-handle-zone" id="cart-drawer-handle">
+        <div class="mx-sheet-handle" aria-hidden="true"></div>
+      </div>
       <div class="drawer-header">
         <div>
           <h2>Keranjang Pesanan</h2>
@@ -1446,6 +1517,13 @@ function renderCartDrawer() {
 
   drawerRoot.querySelector('#cart-backdrop')?.addEventListener('click', closeCartDrawer);
   drawerRoot.querySelector('#close-cart-btn')?.addEventListener('click', closeCartDrawer);
+  detachCartDrawerSwipe = attachSwipeToDismiss({
+    sheetEl: drawerRoot.querySelector('.cart-drawer'),
+    backdropEl: drawerRoot.querySelector('#cart-backdrop'),
+    dragHandleEl: drawerRoot.querySelector('#cart-drawer-handle'),
+    scrollEl: drawerRoot.querySelector('.drawer-body'),
+    onDismiss: closeCartDrawer,
+  });
 
   drawerRoot.querySelectorAll('[data-action]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1641,6 +1719,14 @@ function bindGlobalEvents() {
         clearSearchBtn.hidden = state.query.trim().length === 0;
       }
       renderCatalog();
+    });
+    searchInput.addEventListener('focus', () => {
+      state.isSearchFocused = true;
+      mobileNav?.sync();
+    });
+    searchInput.addEventListener('blur', () => {
+      state.isSearchFocused = false;
+      mobileNav?.sync();
     });
   }
   clearSearchBtn?.addEventListener('click', () => {
@@ -1904,6 +1990,72 @@ async function bootstrap() {
   initBannerCarousel();
   renderAllStorefrontViews();
   bindGlobalEvents();
+  mobileNav = initMobileNavigationShell({
+    siteMode: 'store',
+    getState: () => ({
+      categories: getCategories(),
+      activeCategory: state.category,
+      utilitiesHref: buildUtilitiesUrl(getSiteContext()),
+      isDark: state.theme === 'dark',
+      canInstall: Boolean(document.getElementById('header-install-btn')),
+      cartCount: getCartTotals().itemCount,
+      isCartOpen: state.isCartOpen,
+      isSearchFocused: state.isSearchFocused,
+    }),
+    onAction: (actionId) => {
+      if (actionId === 'bnav:catalog' || actionId === 'store-catalog') {
+        state.category = 'all';
+        renderCategories();
+        renderCatalog();
+        document.getElementById('katalog')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      if (actionId === 'bnav:search') {
+        const searchEl = document.getElementById('catalog-search');
+        searchEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setTimeout(() => searchEl?.focus({ preventScroll: true }), 260);
+        return;
+      }
+      if (actionId === 'bnav:cart' || actionId === 'store-cart') {
+        openCartDrawer();
+        return;
+      }
+      if (actionId.startsWith('cat:')) {
+        state.category = actionId.slice(4);
+        renderCategories();
+        renderCatalog();
+        document.getElementById('katalog')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      if (actionId === 'store-custom') {
+        openProductModal('request-custom');
+        return;
+      }
+      if (actionId === 'store-faq') {
+        document.getElementById('faq')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      if (actionId === 'toggle-theme') {
+        state.theme = state.theme === 'dark' ? 'light' : 'dark';
+        saveTheme(state.theme);
+        applyTheme();
+        mobileNav?.sync();
+        return;
+      }
+      if (actionId === 'install-pwa') {
+        document.getElementById('header-install-btn')?.click();
+        return;
+      }
+      if (actionId === 'store-wa') {
+        const waLink = document.querySelector('#footer-social-links a[href*="wa.me"]');
+        if (waLink) waLink.click();
+        else document.getElementById('footer-social-links')?.scrollIntoView({ behavior: 'smooth' });
+      }
+    },
+  });
+  initPullToRefresh({
+    onRefresh: refreshCatalogWithSkeleton,
+  });
   const initialDisplay = resolveDisplayBrand(getBrand(), getSiteContext());
   initPwaManager({
     appName: initialDisplay.name,
