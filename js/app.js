@@ -44,7 +44,7 @@ import {
   initMobileNavigationShell,
   initPullToRefresh,
   setButtonLoading,
-} from './mobile-ux.js?v=155';
+} from './mobile-ux.js?v=156';
 
 const THEME_STORAGE_KEY = 'manifestudio_theme_v1';
 const CART_STORAGE_KEY = 'manifestudio_cart_v1';
@@ -2188,7 +2188,7 @@ async function bootstrap() {
   const bootMusicLazy = () => {
     if (musicBooted) return;
     musicBooted = true;
-    import('./music.js?v=139')
+    import('./music.js?v=156')
       .then((m) => {
         const ctrl = m.initMusicPlayer?.();
         if (ctrl && typeof window !== 'undefined' && window.__manifestudioMusicSiteConfig?.resolved) {

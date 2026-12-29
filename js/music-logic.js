@@ -849,11 +849,13 @@ export function clampMusicFabPosition({
   viewportHeight,
   fabSize = 44,
   margin = 10,
+  bottomMargin = margin,
 }) {
   const vw = Math.max(fabSize + margin * 2, Number(viewportWidth) || 390);
   const vh = Math.max(fabSize + margin * 2, Number(viewportHeight) || 844);
+  const safeBottom = Math.max(margin, Number(bottomMargin) || margin);
   const maxX = Math.max(margin, vw - fabSize - margin);
-  const maxY = Math.max(margin, vh - fabSize - margin);
+  const maxY = Math.max(margin, vh - fabSize - safeBottom);
   return {
     x: Math.round(Math.min(maxX, Math.max(margin, Number(x) || margin))),
     y: Math.round(Math.min(maxY, Math.max(margin, Number(y) || margin))),

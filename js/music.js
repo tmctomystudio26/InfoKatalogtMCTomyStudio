@@ -82,7 +82,7 @@ import {
   shouldSuppressTransientLifecycleBurst,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=139';
+} from './music-logic.js?v=156';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -4053,8 +4053,19 @@ export function initMusicPlayer() {
     return poolPromise;
   }
 
+  function getSafeBottomInset() {
+    if (window.innerWidth > 768) return 10;
+    const cartBar = document.getElementById('mobile-cart-bar');
+    const hasCart = Boolean(cartBar && !cartBar.hidden);
+    const hasBottomNav = document.body.classList.contains('has-mobile-bottom-nav');
+    if (hasBottomNav && hasCart) return 158;
+    if (hasBottomNav) return 90;
+    if (hasCart) return 96;
+    return 10;
+  }
+
   function applyRootPosition() {
-    const fabSize = window.innerWidth <= 640 ? 40 : 44;
+    const fabSize = window.innerWidth <= 640 ? 44 : 44;
     if (customPos) {
       const clamped = clampMusicFabPosition({
         x: customPos.x,
@@ -4063,6 +4074,7 @@ export function initMusicPlayer() {
         viewportHeight: window.innerHeight,
         fabSize,
         margin: 10,
+        bottomMargin: getSafeBottomInset(),
       });
       customPos = clamped;
       root.classList.add('is-custom-pos');
@@ -4096,17 +4108,11 @@ export function initMusicPlayer() {
     const hasCart = Boolean(cartBar && !cartBar.hidden && window.innerWidth <= 768);
     if (customPos) {
       root.classList.remove('is-above-mobile-cart');
-      if (hasCart) {
-        const fabSize = window.innerWidth <= 640 ? 40 : 44;
-        const maxSafeTop = Math.max(12, window.innerHeight - 96 - fabSize);
-        if (customPos.y > maxSafeTop) {
-          root.style.top = `${maxSafeTop}px`;
-        } else {
-          root.style.top = `${customPos.y}px`;
-        }
-      } else {
-        root.style.top = `${customPos.y}px`;
-      }
+      const fabSize = 44;
+      const safeBottom = getSafeBottomInset();
+      const maxSafeTop = Math.max(12, window.innerHeight - safeBottom - fabSize);
+      const clampedY = Math.min(customPos.y, maxSafeTop);
+      root.style.top = `${clampedY}px`;
       return;
     }
     root.classList.toggle('is-above-mobile-cart', hasCart);
@@ -4647,7 +4653,7 @@ export function initMusicPlayer() {
         fabBtn.classList.add('is-dragging');
       }
       if (!moved) return;
-      const fabSize = window.innerWidth <= 640 ? 40 : 44;
+      const fabSize = 44;
       customPos = clampMusicFabPosition({
         x: originX + dx,
         y: originY + dy,
@@ -4655,6 +4661,7 @@ export function initMusicPlayer() {
         viewportHeight: window.innerHeight,
         fabSize,
         margin: 10,
+        bottomMargin: getSafeBottomInset(),
       });
       applyRootPosition();
     });
@@ -6415,11 +6422,22 @@ export function initMusicPlayer() {
     mo.observe(cartBarEl, { attributes: true, attributeFilter: ['hidden'] });
   }
 
+  if (typeof MutationObserver !== 'undefined') {
+    const bodyMo = new MutationObserver(() => {
+      if (customPos) {
+        applyRootPosition();
+      }
+      updateCartOverlapOffset();
+    });
+    bodyMo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  }
+
   window.addEventListener('resize', () => {
     if (customPos) {
       applyRootPosition();
       savePos(customPos);
     }
+    updateCartOverlapOffset();
   });
 
   applyRootPosition();

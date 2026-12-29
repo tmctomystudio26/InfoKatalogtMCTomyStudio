@@ -16,7 +16,7 @@ import {
   computePullToRefreshState,
   computeSwipeDismissState,
   resolveBottomNavActiveKey,
-} from './mobile-ux-logic.js?v=155';
+} from './mobile-ux-logic.js?v=156';
 
 export { buildProductSkeletonMarkup, buildStudioSkeletonMarkup };
 
@@ -540,7 +540,6 @@ export function initMobileNavigationShell({
                 ${iconSvg}
                 ${item.hasBadge ? `<span class="mx-bnav-badge" data-bnav-cart-badge hidden>0</span>` : ''}
               </span>
-              <span class="mx-bnav-exp-label">${escapeHtml(item.label)}</span>
             </button>`;
         };
         const centerIdx = initNavCfg.dockItems.findIndex((it) => it.isCenter);
