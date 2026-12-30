@@ -11,6 +11,9 @@ import {
 import {
   DEFAULT_YTDLP_TIMEOUT_MS,
   extractRescuedAudioUrlFromError,
+  parseCgroupCpuQuotaCores,
+  parseCgroupMemoryLimitBytes,
+  parseCgroupStatField,
 } from '../scripts/altare-yt-bridge.mjs';
 
 function makeSyntheticFmp4Header({
@@ -280,4 +283,22 @@ test('extractRescuedAudioUrlFromError rescues valid googlevideo videoplayback UR
   assert.equal(extractRescuedAudioUrlFromError({ stdout: '' }), '');
   assert.equal(extractRescuedAudioUrlFromError(null), '');
 });
+
+test('cgroup v2/v1 parsers handle container RAM limits, inactive_file, and CPU quota accurately', () => {
+  const hostTotal = 173 * 1024 * 1024 * 1024;
+  const fourGiB = 4 * 1024 * 1024 * 1024;
+  assert.equal(parseCgroupMemoryLimitBytes(String(fourGiB), hostTotal), fourGiB);
+  assert.equal(parseCgroupMemoryLimitBytes('max', hostTotal), 0);
+  assert.equal(parseCgroupMemoryLimitBytes('9223372036854771712', hostTotal), 0);
+  assert.equal(parseCgroupMemoryLimitBytes(String(hostTotal + 1024), hostTotal), 0);
+
+  assert.equal(parseCgroupStatField('anon 12345\ninactive_file 67890\n', 'inactive_file'), 67890);
+  assert.equal(parseCgroupStatField('usage_usec 4829104\nuser_usec 3000000\n', 'usage_usec'), 4829104);
+  assert.equal(parseCgroupStatField('anon 12345\n', 'inactive_file'), 0);
+
+  assert.equal(parseCgroupCpuQuotaCores('180000 100000'), 1.8);
+  assert.equal(parseCgroupCpuQuotaCores('max 100000'), 0);
+  assert.equal(parseCgroupCpuQuotaCores(''), 0);
+});
+
 

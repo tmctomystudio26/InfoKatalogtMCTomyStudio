@@ -686,7 +686,155 @@ export function sanitizeLogMessage(text = '') {
     .slice(0, 320);
 }
 
+export function parseCgroupMemoryLimitBytes(rawText = '', hostTotalBytes = Number.POSITIVE_INFINITY) {
+  const s = String(rawText || '').trim().toLowerCase();
+  if (!s || s === 'max') return 0;
+  const n = Number(s);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  // Ignore cgroup v1 "unlimited" sentinel values (e.g. 9223372036854771712)
+  if (n >= 1024 * 1024 * 1024 * 1024 * 1024) return 0;
+  if (Number.isFinite(hostTotalBytes) && hostTotalBytes > 0 && n > hostTotalBytes) return 0;
+  return Math.floor(n);
+}
+
+export function parseCgroupStatField(rawText = '', fieldName = '') {
+  const re = new RegExp(`^${fieldName}\\s+(\\d+)\\s*$`, 'm');
+  const m = String(rawText || '').match(re);
+  return m ? Number(m[1]) : 0;
+}
+
+export function parseCgroupCpuQuotaCores(rawText = '') {
+  const parts = String(rawText || '').trim().split(/\s+/);
+  if (parts.length < 2 || parts[0] === 'max') return 0;
+  const quota = Number(parts[0]);
+  const period = Number(parts[1]);
+  if (!Number.isFinite(quota) || !Number.isFinite(period) || quota <= 0 || period <= 0) return 0;
+  return Math.round((quota / period) * 100) / 100;
+}
+
+export function readCgroupCpuInfo() {
+  // cgroup v2
+  try {
+    if (fs.existsSync('/sys/fs/cgroup/cpu.stat')) {
+      const statRaw = fs.readFileSync('/sys/fs/cgroup/cpu.stat', 'utf8');
+      const usageUsec = parseCgroupStatField(statRaw, 'usage_usec');
+      let quotaCores = 0;
+      if (fs.existsSync('/sys/fs/cgroup/cpu.max')) {
+        quotaCores = parseCgroupCpuQuotaCores(fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8'));
+      }
+      if (usageUsec > 0) {
+        return { usageUsec, quotaCores, source: 'cgroup-v2' };
+      }
+    }
+  } catch {
+    // Try cgroup v1
+  }
+  // cgroup v1
+  try {
+    const usagePath = '/sys/fs/cgroup/cpuacct/cpuacct.usage';
+    if (fs.existsSync(usagePath)) {
+      const usageNs = Number(fs.readFileSync(usagePath, 'utf8').trim());
+      let quotaCores = 0;
+      const quotaPath = '/sys/fs/cgroup/cpu/cpu.cfs_quota_us';
+      const periodPath = '/sys/fs/cgroup/cpu/cpu.cfs_period_us';
+      if (fs.existsSync(quotaPath) && fs.existsSync(periodPath)) {
+        const q = fs.readFileSync(quotaPath, 'utf8').trim();
+        const p = fs.readFileSync(periodPath, 'utf8').trim();
+        quotaCores = parseCgroupCpuQuotaCores(`${q} ${p}`);
+      }
+      if (Number.isFinite(usageNs) && usageNs > 0) {
+        return { usageUsec: usageNs / 1000, quotaCores, source: 'cgroup-v1' };
+      }
+    }
+  } catch {
+    // Fallback to host os.cpus()
+  }
+  return null;
+}
+
+export function readContainerUptimeSec() {
+  const hostUptime = Math.floor(os.uptime());
+  try {
+    if (fs.existsSync('/proc/1')) {
+      const st = fs.statSync('/proc/1');
+      const startMs = st.ctimeMs || st.mtimeMs || 0;
+      if (startMs > 0) {
+        const containerSec = Math.floor((Date.now() - startMs) / 1000);
+        if (containerSec >= 0 && containerSec < hostUptime) {
+          return Math.max(containerSec, Math.floor(process.uptime()));
+        }
+      }
+    }
+  } catch {
+    // Fallback to host uptime
+  }
+  return hostUptime;
+}
+
+export function readCgroupMemInfo(hostTotalBytes = Number.POSITIVE_INFINITY) {
+  // cgroup v2 (matches Docker / Pterodactyl / Altare memory display)
+  try {
+    const maxPath = '/sys/fs/cgroup/memory.max';
+    const curPath = '/sys/fs/cgroup/memory.current';
+    if (fs.existsSync(maxPath) && fs.existsSync(curPath)) {
+      const total = parseCgroupMemoryLimitBytes(fs.readFileSync(maxPath, 'utf8'), hostTotalBytes);
+      const current = Number(fs.readFileSync(curPath, 'utf8').trim());
+      if (total > 0 && Number.isFinite(current) && current >= 0) {
+        let inactiveFile = 0;
+        const statPath = '/sys/fs/cgroup/memory.stat';
+        if (fs.existsSync(statPath)) {
+          inactiveFile = parseCgroupStatField(fs.readFileSync(statPath, 'utf8'), 'inactive_file');
+        }
+        const used = Math.max(0, Math.min(total, current - inactiveFile));
+        const avail = Math.max(0, total - used);
+        return {
+          totalBytes: total,
+          availableBytes: avail,
+          usedBytes: used,
+          usedPct: Math.round((used / total) * 1000) / 10,
+          source: 'cgroup-v2',
+        };
+      }
+    }
+  } catch {
+    // Try cgroup v1
+  }
+  // cgroup v1
+  try {
+    const maxPath = '/sys/fs/cgroup/memory/memory.limit_in_bytes';
+    const curPath = '/sys/fs/cgroup/memory/memory.usage_in_bytes';
+    if (fs.existsSync(maxPath) && fs.existsSync(curPath)) {
+      const total = parseCgroupMemoryLimitBytes(fs.readFileSync(maxPath, 'utf8'), hostTotalBytes);
+      const current = Number(fs.readFileSync(curPath, 'utf8').trim());
+      if (total > 0 && Number.isFinite(current) && current >= 0) {
+        let inactiveFile = 0;
+        const statPath = '/sys/fs/cgroup/memory/memory.stat';
+        if (fs.existsSync(statPath)) {
+          inactiveFile = parseCgroupStatField(fs.readFileSync(statPath, 'utf8'), 'total_inactive_file');
+        }
+        const used = Math.max(0, Math.min(total, current - inactiveFile));
+        const avail = Math.max(0, total - used);
+        return {
+          totalBytes: total,
+          availableBytes: avail,
+          usedBytes: used,
+          usedPct: Math.round((used / total) * 1000) / 10,
+          source: 'cgroup-v1',
+        };
+      }
+    }
+  } catch {
+    // Fallback to /proc/meminfo
+  }
+  return null;
+}
+
 export function readLinuxMemInfo() {
+  const hostTotal = os.totalmem();
+  const cgroupMem = readCgroupMemInfo(hostTotal);
+  if (cgroupMem) {
+    return cgroupMem;
+  }
   try {
     if (fs.existsSync('/proc/meminfo')) {
       const raw = fs.readFileSync('/proc/meminfo', 'utf8');
@@ -710,7 +858,7 @@ export function readLinuxMemInfo() {
   } catch {
     // Fallback to os module
   }
-  const total = os.totalmem();
+  const total = hostTotal;
   const avail = os.freemem();
   const used = Math.max(0, total - avail);
   return {
@@ -876,7 +1024,23 @@ export function createAltareYtBridgeServer(customConfig = {}) {
     });
   }
 
+  let lastCgroupCpuSnapshot = null;
+
   function computeCpuUsagePct() {
+    const cg = readCgroupCpuInfo();
+    if (cg && cg.usageUsec > 0) {
+      const nowUsec = Number(process.hrtime.bigint() / 1000n);
+      const effectiveCores = cg.quotaCores > 0 ? cg.quotaCores : Math.max(1, os.cpus().length);
+      if (!lastCgroupCpuSnapshot) {
+        lastCgroupCpuSnapshot = { usageUsec: cg.usageUsec, wallUsec: nowUsec, quotaCores: effectiveCores };
+        return 0;
+      }
+      const dUsage = cg.usageUsec - lastCgroupCpuSnapshot.usageUsec;
+      const dWall = nowUsec - lastCgroupCpuSnapshot.wallUsec;
+      lastCgroupCpuSnapshot = { usageUsec: cg.usageUsec, wallUsec: nowUsec, quotaCores: effectiveCores };
+      if (dWall <= 0 || dUsage < 0) return 0;
+      return Math.max(0, Math.min(100, Math.round(((dUsage / dWall) / effectiveCores) * 1000) / 10));
+    }
     const cpus = os.cpus();
     let idle = 0;
     let total = 0;
@@ -1549,12 +1713,12 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         platform: `${os.platform()}/${os.arch()}`,
         nodeVersion: process.version,
         ytBin,
-        cpuCores: os.cpus().length,
+        cpuCores: readCgroupCpuInfo()?.quotaCores || os.cpus().length,
         loadAvg: os.loadavg().map((n) => Math.round(n * 100) / 100),
         cpuPct: historySamples[historySamples.length - 1]?.cpuPct ?? 0,
         mem,
         disk,
-        osUptimeSec: Math.floor(os.uptime()),
+        osUptimeSec: readContainerUptimeSec(),
         processUptimeSec: Math.floor(process.uptime()),
         processRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
         cloudflared,
