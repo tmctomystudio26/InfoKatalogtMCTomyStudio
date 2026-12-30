@@ -52,7 +52,7 @@ let _donateMod = null;
 let _tempMailMod = null;
 
 const loadGlobeMod = () => (_globeMod ? Promise.resolve(_globeMod) : import('./globe.js?v=113').then((m) => (_globeMod = m)));
-const loadSpeedtestMod = () => (_speedtestMod ? Promise.resolve(_speedtestMod) : import('./speedtest.js?v=113').then((m) => (_speedtestMod = m)));
+const loadSpeedtestMod = () => (_speedtestMod ? Promise.resolve(_speedtestMod) : import('./speedtest.js?v=159').then((m) => (_speedtestMod = m)));
 const loadDownloaderMod = () => (_downloaderMod ? Promise.resolve(_downloaderMod) : import('./downloader.js?v=128').then((m) => (_downloaderMod = m)));
 const loadCompressorMod = () => (_compressorMod ? Promise.resolve(_compressorMod) : import('./compressor.js?v=128').then((m) => (_compressorMod = m)));
 const loadConverterMod = () => (_converterMod ? Promise.resolve(_converterMod) : import('./converter.js?v=128').then((m) => (_converterMod = m)));
