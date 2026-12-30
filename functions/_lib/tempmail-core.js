@@ -16,6 +16,7 @@ import {
   generateRandomPrefix,
   isValidTempMailAddress,
   normalizeDomain,
+  parseAllowedDomains,
   parseRawMimeEmail,
   sanitizeEmailHtml,
   validateCustomPrefix,
@@ -39,8 +40,8 @@ function getDb(env = {}) {
   return null;
 }
 
-function getDomain(env = {}) {
-  return normalizeDomain(readEnv(env, 'TEMPMAIL_DOMAIN') || TEMPMAIL_CONSTANTS.defaultDomain);
+function getAllowedDomains(env = {}) {
+  return parseAllowedDomains(readEnv(env, 'TEMPMAIL_DOMAINS'), readEnv(env, 'TEMPMAIL_DOMAIN'));
 }
 
 function bytesToHex(bytes) {
@@ -286,12 +287,18 @@ export async function purgeExpiredTempMail(db, nowSec = Math.floor(Date.now() / 
  * Email Worker ingestion helper — stores incoming email ONLY for active, registered inboxes.
  * Prevents random catch-all spam to nonexistent addresses from exhausting D1 storage.
  */
-export async function ingestIncomingEmail(db, { recipient, rawEmail, domain = TEMPMAIL_CONSTANTS.defaultDomain, nowSec = Math.floor(Date.now() / 1000) }) {
+export async function ingestIncomingEmail(
+  db,
+  { recipient, rawEmail, domain = '', domains = null, nowSec = Math.floor(Date.now() / 1000) }
+) {
   if (!db) return { stored: false, reason: 'db_unbound' };
   await ensureTempMailSchema(db);
 
+  const allowedDomains = Array.isArray(domains) && domains.length > 0
+    ? parseAllowedDomains(domains)
+    : parseAllowedDomains('', domain);
   const cleanTo = String(recipient || '').trim().toLowerCase();
-  if (!isValidTempMailAddress(cleanTo, domain)) {
+  if (!isValidTempMailAddress(cleanTo, allowedDomains)) {
     return { stored: false, reason: 'invalid_recipient' };
   }
 
@@ -364,7 +371,8 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
   const nowSec = deps.nowSec ?? Math.floor(Date.now() / 1000);
   const url = new URL(request.url);
   const action = (url.searchParams.get('action') || (request.method === 'GET' ? 'config' : '')).trim();
-  const domain = getDomain(env);
+  const allowedDomains = getAllowedDomains(env);
+  const domain = allowedDomains[0] || TEMPMAIL_CONSTANTS.defaultDomain;
   const db = getDb(env);
   const sessionState = readSessionInboxes(request);
 
@@ -373,6 +381,7 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
       ok: true,
       dbBound: false,
       domain,
+      domains: allowedDomains,
       retentionDays: TEMPMAIL_CONSTANTS.retentionDays,
       activeInbox: null,
       savedInboxes: [],
@@ -410,6 +419,7 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
         dbBound: true,
         sharedMode: true,
         domain,
+        domains: allowedDomains,
         retentionDays: TEMPMAIL_CONSTANTS.retentionDays,
         activeInbox,
         savedInboxes: validInboxes,
@@ -422,7 +432,7 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
   // GET ?action=messages&address=... (public shared read — any user who knows the address can view)
   if (request.method === 'GET' && action === 'messages') {
     const reqAddr = (url.searchParams.get('address') || sessionState.active || '').trim().toLowerCase();
-    if (!reqAddr || !isValidTempMailAddress(reqAddr, domain)) {
+    if (!reqAddr || !isValidTempMailAddress(reqAddr, allowedDomains)) {
       return jsonResp(request, { ok: false, error: 'Alamat inbox tidak valid.' }, 400);
     }
     const inbox = await findActiveInbox(db, reqAddr, nowSec);
@@ -519,7 +529,16 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
       prefix = generateRandomPrefix();
     }
 
-    const address = formatEmailAddress(prefix, domain);
+    let selectedDomain = domain;
+    if (body?.domain && String(body.domain).trim()) {
+      const requestedDomain = String(body.domain).trim().toLowerCase().replace(/^@+/, '').replace(/\.+$/, '');
+      if (!allowedDomains.includes(requestedDomain)) {
+        return jsonResp(request, { ok: false, error: `Domain "${requestedDomain}" belum didukung.` }, 400);
+      }
+      selectedDomain = normalizeDomain(requestedDomain);
+    }
+
+    const address = formatEmailAddress(prefix, selectedDomain);
     const existing = await db
       .prepare('SELECT address, token_hash, created_at, expires_at FROM tm_inboxes WHERE address = ?')
       .bind(address)
@@ -586,7 +605,7 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
   // POST ?action=switch
   if (action === 'switch') {
     const reqAddr = String(body?.address || '').trim().toLowerCase();
-    if (!isValidTempMailAddress(reqAddr, domain)) {
+    if (!isValidTempMailAddress(reqAddr, allowedDomains)) {
       return jsonResp(request, { ok: false, error: 'Alamat inbox tidak valid.' }, 400);
     }
     const active = await findActiveInbox(db, reqAddr, nowSec);
@@ -608,7 +627,7 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
   if (action === 'delete-message') {
     const reqAddr = String(body?.address || sessionState.active || '').trim().toLowerCase();
     const msgId = String(body?.messageId || '').trim();
-    if (!msgId || !isValidTempMailAddress(reqAddr, domain)) {
+    if (!msgId || !isValidTempMailAddress(reqAddr, allowedDomains)) {
       return jsonResp(request, { ok: false, error: 'Parameter hapus pesan tidak valid.' }, 400);
     }
     const active = await findActiveInbox(db, reqAddr, nowSec);
@@ -625,7 +644,7 @@ export async function handleTempMailRequest(request, env = {}, deps = {}) {
   // POST ?action=clear-inbox
   if (action === 'clear-inbox') {
     const reqAddr = String(body?.address || sessionState.active || '').trim().toLowerCase();
-    if (!isValidTempMailAddress(reqAddr, domain)) {
+    if (!isValidTempMailAddress(reqAddr, allowedDomains)) {
       return jsonResp(request, { ok: false, error: 'Alamat inbox tidak valid.' }, 400);
     }
     const active = await findActiveInbox(db, reqAddr, nowSec);

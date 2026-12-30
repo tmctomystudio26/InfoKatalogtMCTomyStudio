@@ -22,7 +22,7 @@
  */
 
 import { ingestIncomingEmail, purgeExpiredTempMail } from '../functions/_lib/tempmail-core.js';
-import { TEMPMAIL_CONSTANTS, normalizeDomain } from '../js/tempmail-logic.js';
+import { TEMPMAIL_CONSTANTS, parseAllowedDomains } from '../js/tempmail-logic.js';
 
 async function readStreamToText(stream, maxBytes = TEMPMAIL_CONSTANTS.maxMessageBytes) {
   if (!stream || typeof stream.getReader !== 'function') return '';
@@ -63,11 +63,11 @@ export default {
       console.error('[tempmail] TEMPMAIL_DB binding missing for recipient:', recipient);
       return;
     }
-    const domain = normalizeDomain(env?.TEMPMAIL_DOMAIN || TEMPMAIL_CONSTANTS.defaultDomain);
+    const domains = parseAllowedDomains(env?.TEMPMAIL_DOMAINS || '', env?.TEMPMAIL_DOMAIN || '');
     try {
       const rawEmail = await readStreamToText(message?.raw, TEMPMAIL_CONSTANTS.maxMessageBytes);
-      const res = await ingestIncomingEmail(db, { recipient, rawEmail, domain });
-      console.log('[tempmail] email processed:', JSON.stringify({ recipient, domain, rawLen: rawEmail.length, ...res }));
+      const res = await ingestIncomingEmail(db, { recipient, rawEmail, domains });
+      console.log('[tempmail] email processed:', JSON.stringify({ recipient, domains, rawLen: rawEmail.length, ...res }));
     } catch (err) {
       console.error('[tempmail] email failed:', recipient, err?.message || String(err));
       throw err;
@@ -91,9 +91,10 @@ export default {
     }
   },
 
-  async fetch() {
+  async fetch(_request, env) {
+    const domains = parseAllowedDomains(env?.TEMPMAIL_DOMAINS || '', env?.TEMPMAIL_DOMAIN || '');
     return new Response(
-      JSON.stringify({ ok: true, service: 'manifestudio-tempmail-worker', mode: 'receive-only' }),
+      JSON.stringify({ ok: true, service: 'manifestudio-tempmail-worker', mode: 'receive-only', domains }),
       {
         status: 200,
         headers: { 'Content-Type': 'application/json; charset=utf-8' },

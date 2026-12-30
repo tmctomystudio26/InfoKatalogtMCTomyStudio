@@ -14,18 +14,20 @@ import {
   TEMPMAIL_CONSTANTS,
   buildSandboxedEmailSrcDoc,
   escapeHtml,
+  extractDomainFromAddress,
   formatFullDateId,
   formatRelativeTimeId,
   formatRemainingExpiry,
   generateRandomPrefix,
   normalizeDomain,
   normalizePrefixInput,
+  parseAllowedDomains,
   validateCustomPrefix,
-} from './tempmail-logic.js?v=150';
+} from './tempmail-logic.js?v=158';
 
 const API_BASE = '/api/tempmail';
 const POLL_INTERVAL_MS = 10_000;
-const CSS_HREF = './css/tempmail.css?v=150';
+const CSS_HREF = './css/tempmail.css?v=158';
 
 function ensureStylesheetLoaded() {
   if (typeof document === 'undefined') return;
@@ -85,6 +87,8 @@ function buildLocalPreviewMessages(address) {
 export function createTempMailController({ onToast = () => {} } = {}) {
   const state = {
     domain: TEMPMAIL_CONSTANTS.defaultDomain,
+    domains: [...TEMPMAIL_CONSTANTS.defaultDomains],
+    selectedDomain: TEMPMAIL_CONSTANTS.defaultDomain,
     retentionDays: TEMPMAIL_CONSTANTS.retentionDays,
     dbBound: true,
     localDemoMode: false,
@@ -173,21 +177,29 @@ export function createTempMailController({ onToast = () => {} } = {}) {
       if (!res.ok || res.status === 404) {
         throw new Error('offline');
       }
-      state.domain = normalizeDomain(res.data.domain || TEMPMAIL_CONSTANTS.defaultDomain);
+      state.domains = parseAllowedDomains(res.data.domains, res.data.domain || TEMPMAIL_CONSTANTS.defaultDomain);
+      state.domain = normalizeDomain(res.data.domain || state.domains[0] || TEMPMAIL_CONSTANTS.defaultDomain);
+      if (!state.domains.includes(state.selectedDomain)) {
+        state.selectedDomain = state.domain;
+      }
       state.retentionDays = Number(res.data.retentionDays) || TEMPMAIL_CONSTANTS.retentionDays;
       state.dbBound = Boolean(res.data.dbBound);
       state.localDemoMode = false;
       state.activeInbox = res.data.activeInbox || null;
       state.savedInboxes = Array.isArray(res.data.savedInboxes) ? res.data.savedInboxes : [];
       if (state.activeInbox) {
-        state.prefixInput = state.activeInbox.address.split('@')[0] || '';
+        const [activePrefix, activeDom] = String(state.activeInbox.address || '').split('@');
+        state.prefixInput = activePrefix || '';
+        if (activeDom && state.domains.includes(activeDom.toLowerCase())) {
+          state.selectedDomain = activeDom.toLowerCase();
+        }
         await refreshMessages({ silent: true });
       }
     } catch {
       if (isLocalDevHost()) {
         // Local UI verification preview only (never used on live production domain)
         const nowSec = Math.floor(Date.now() / 1000);
-        const demoAddr = `senja4821@${state.domain}`;
+        const demoAddr = `senja4821@${state.selectedDomain}`;
         state.dbBound = false;
         state.localDemoMode = true;
         state.activeInbox = {
@@ -209,23 +221,40 @@ export function createTempMailController({ onToast = () => {} } = {}) {
       state.initialized = true;
       if (isMounted) render();
     }
-    // Deep link support: ?tab=tempmail&inbox=pelangi7755 opens the shared inbox automatically
+    // Deep link support: ?tab=tempmail&inbox=pelangi7755 or ?tab=tempmail&inbox=pelangi7755@hoyongmamsangu.cv
     if (typeof window !== 'undefined' && (state.dbBound || state.localDemoMode)) {
       const qs = new URLSearchParams(window.location.search);
-      const deepInbox = normalizePrefixInput(qs.get('inbox') || '');
-      if (deepInbox && (!state.activeInbox || state.activeInbox.address.split('@')[0] !== deepInbox)) {
-        state.prefixInput = deepInbox;
-        await createOrClaimInbox(deepInbox, { fromDeepLink: true });
+      const rawDeep = String(qs.get('inbox') || '').trim().toLowerCase();
+      if (rawDeep) {
+        const deepDom = extractDomainFromAddress(rawDeep);
+        const deepPrefix = normalizePrefixInput(rawDeep);
+        const targetDom = deepDom && state.domains.includes(deepDom) ? deepDom : state.selectedDomain;
+        const targetAddr = deepPrefix ? `${deepPrefix}@${targetDom}` : '';
+        if (targetAddr && (!state.activeInbox || state.activeInbox.address !== targetAddr)) {
+          state.selectedDomain = targetDom;
+          state.prefixInput = deepPrefix;
+          await createOrClaimInbox(deepPrefix, { fromDeepLink: true, targetDomain: targetDom });
+        }
       }
     }
+  }
+
+  function formatInboxQueryToken(address = '') {
+    const clean = String(address || '').trim().toLowerCase();
+    const [prefix, addrDomain] = clean.split('@');
+    if (!prefix) return '';
+    if (addrDomain && addrDomain !== state.domain) {
+      return `${prefix}@${addrDomain}`;
+    }
+    return prefix;
   }
 
   function syncInboxQueryParam(address = '') {
     if (typeof window === 'undefined' || !address) return;
     try {
       const url = new URL(window.location.href);
-      const prefix = String(address).split('@')[0] || '';
-      if (prefix) url.searchParams.set('inbox', prefix);
+      const token = formatInboxQueryToken(address);
+      if (token) url.searchParams.set('inbox', token);
       window.history.replaceState(window.history.state, '', url.toString());
     } catch {
       // ignore history errors
@@ -233,17 +262,24 @@ export function createTempMailController({ onToast = () => {} } = {}) {
   }
 
   function buildShareableInboxUrl(address = '') {
-    const prefix = String(address || '').split('@')[0] || '';
-    if (!prefix || typeof window === 'undefined') return '';
+    const token = formatInboxQueryToken(address);
+    if (!token || typeof window === 'undefined') return '';
     const url = new URL(window.location.href);
     url.searchParams.set('tab', 'tempmail');
-    url.searchParams.set('inbox', prefix);
+    url.searchParams.set('inbox', token);
     return url.toString();
   }
 
-  async function createOrClaimInbox(rawPrefix = '', { fromDeepLink = false } = {}) {
+  async function createOrClaimInbox(rawPrefix = '', { fromDeepLink = false, targetDomain = '' } = {}) {
     state.error = '';
     const trimmed = String(rawPrefix || '').trim();
+    const chosenDomain =
+      targetDomain && state.domains.includes(targetDomain)
+        ? targetDomain
+        : state.domains.includes(state.selectedDomain)
+        ? state.selectedDomain
+        : state.domain;
+    state.selectedDomain = chosenDomain;
     let finalPrefix = '';
     if (trimmed) {
       const check = validateCustomPrefix(normalizePrefixInput(trimmed));
@@ -260,7 +296,7 @@ export function createTempMailController({ onToast = () => {} } = {}) {
 
     if (state.localDemoMode) {
       const nowSec = Math.floor(Date.now() / 1000);
-      const addr = `${finalPrefix}@${state.domain}`;
+      const addr = `${finalPrefix}@${chosenDomain}`;
       const inbox = {
         address: addr,
         createdAt: nowSec,
@@ -292,7 +328,7 @@ export function createTempMailController({ onToast = () => {} } = {}) {
     try {
       const res = await apiCall('create', {
         method: 'POST',
-        body: { prefix: finalPrefix },
+        body: { prefix: finalPrefix, domain: chosenDomain },
       });
       if (!res.ok) {
         state.error = res.data?.error || 'Gagal membuka inbox sementara.';
@@ -300,7 +336,11 @@ export function createTempMailController({ onToast = () => {} } = {}) {
       }
       const inbox = res.data.inbox;
       state.activeInbox = inbox;
-      state.prefixInput = inbox.address.split('@')[0] || finalPrefix;
+      const [inboxPrefix, inboxDom] = String(inbox.address || '').split('@');
+      state.prefixInput = inboxPrefix || finalPrefix;
+      if (inboxDom && state.domains.includes(inboxDom.toLowerCase())) {
+        state.selectedDomain = inboxDom.toLowerCase();
+      }
       state.savedInboxes = [
         inbox,
         ...state.savedInboxes.filter((x) => x.address !== inbox.address),
@@ -329,9 +369,12 @@ export function createTempMailController({ onToast = () => {} } = {}) {
       const found = state.savedInboxes.find((x) => x.address === address);
       if (found) {
         state.activeInbox = found;
-        state.prefixInput = address.split('@')[0] || '';
+        const [prefix, dom] = String(address).split('@');
+        state.prefixInput = prefix || '';
+        if (dom && state.domains.includes(dom.toLowerCase())) state.selectedDomain = dom.toLowerCase();
         state.messages = buildLocalPreviewMessages(address);
         state.selectedMsgId = state.messages[0]?.id || '';
+        syncInboxQueryParam(address);
         render();
       }
       return;
@@ -342,8 +385,11 @@ export function createTempMailController({ onToast = () => {} } = {}) {
       return;
     }
     state.activeInbox = res.data.inbox;
-    state.prefixInput = address.split('@')[0] || '';
+    const [prefix, dom] = String(address).split('@');
+    state.prefixInput = prefix || '';
+    if (dom && state.domains.includes(dom.toLowerCase())) state.selectedDomain = dom.toLowerCase();
     state.selectedMsgId = '';
+    syncInboxQueryParam(address);
     await refreshMessages({ silent: false });
   }
 
@@ -650,7 +696,27 @@ export function createTempMailController({ onToast = () => {} } = {}) {
                   autocapitalize="none"
                   ${state.creating ? 'disabled' : ''}
                 />
-                <span class="tm-domain-suffix">@${escapeHtml(state.domain)}</span>
+                ${
+                  state.domains.length > 1
+                    ? `
+                      <label for="tm-domain-select" class="tm-sr-only">Pilih domain email</label>
+                      <select
+                        id="tm-domain-select"
+                        class="tm-domain-select"
+                        data-testid="tempmail-domain-select"
+                        aria-label="Pilih domain email"
+                        ${state.creating ? 'disabled' : ''}
+                      >
+                        ${state.domains
+                          .map(
+                            (d) =>
+                              `<option value="${escapeHtml(d)}" ${d === state.selectedDomain ? 'selected' : ''}>@${escapeHtml(d)}</option>`
+                          )
+                          .join('')}
+                      </select>
+                    `
+                    : `<span class="tm-domain-suffix">@${escapeHtml(state.selectedDomain)}</span>`
+                }
               </div>
               <div class="tm-form-actions">
                 <button type="button" class="btn btn-secondary btn-sm" id="tm-random-btn" ${state.creating ? 'disabled' : ''}>
@@ -698,17 +764,19 @@ export function createTempMailController({ onToast = () => {} } = {}) {
                 <div class="tm-saved-row" aria-label="Daftar inbox tersimpan di sesi ini">
                   <span class="tm-saved-label">Inbox sesi ini:</span>
                   ${state.savedInboxes
-                    .map(
-                      (item) => `
+                    .map((item) => {
+                      const [p, dom] = String(item.address || '').split('@');
+                      const showFull = state.domains.length > 1 && dom && dom !== state.domain;
+                      return `
                         <button
                           type="button"
                           class="tm-saved-chip ${item.address === state.activeInbox?.address ? 'is-active' : ''}"
                           data-tm-switch="${escapeHtml(item.address)}"
                         >
-                          ${escapeHtml(item.address.split('@')[0])}
+                          ${escapeHtml(showFull ? `${p}@${dom}` : p)}
                         </button>
-                      `
-                    )
+                      `;
+                    })
                     .join('')}
                 </div>
               `
@@ -759,7 +827,7 @@ export function createTempMailController({ onToast = () => {} } = {}) {
               ? `
                 <div class="tm-empty">
                   <h4>Belum ada inbox aktif</h4>
-                  <p>Ketik nama custom sebelum <strong>@${escapeHtml(state.domain)}</strong> atau klik <strong>Acak</strong> lalu tekan <strong>Aktifkan Inbox</strong>.</p>
+                  <p>Ketik nama custom sebelum <strong>@${escapeHtml(state.selectedDomain)}</strong> atau klik <strong>Acak</strong> lalu tekan <strong>Buka / Aktifkan</strong>.</p>
                 </div>
               `
               : state.viewMode === 'otp'
@@ -789,6 +857,18 @@ export function createTempMailController({ onToast = () => {} } = {}) {
       if (state.error) {
         state.error = '';
         containerEl?.querySelector('.tm-error')?.remove();
+      }
+    });
+
+    const domainSelectEl = containerEl.querySelector('#tm-domain-select');
+    domainSelectEl?.addEventListener('change', (e) => {
+      const nextDom = String(e.target.value || '').trim().toLowerCase();
+      if (nextDom && state.domains.includes(nextDom)) {
+        state.selectedDomain = nextDom;
+        if (state.error) {
+          state.error = '';
+          containerEl?.querySelector('.tm-error')?.remove();
+        }
       }
     });
 

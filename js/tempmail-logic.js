@@ -1,12 +1,13 @@
 /**
  * Manifestudio Temp Mail — Pure Shared Logic (Client, Edge API, Email Worker & Tests)
  *
- * Domain: myrantau.my.id (configurable via TEMPMAIL_DOMAIN env var)
+ * Domains: myrantau.my.id, hoyongmamsangu.cv (configurable via TEMPMAIL_DOMAINS env var)
  * Retention: 14 days (2 weeks = 1,209,600 seconds)
  */
 
 export const TEMPMAIL_CONSTANTS = Object.freeze({
   defaultDomain: 'myrantau.my.id',
+  defaultDomains: Object.freeze(['myrantau.my.id', 'hoyongmamsangu.cv']),
   retentionDays: 14,
   retentionSec: 14 * 24 * 3600, // 1,209,600 seconds
   minPrefixLen: 3,
@@ -105,6 +106,53 @@ export function normalizeDomain(raw = '') {
   return clean;
 }
 
+export function isValidDomainName(raw = '') {
+  const clean = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, '')
+    .replace(/\.+$/, '');
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(clean);
+}
+
+/**
+ * Parse a comma/whitespace-separated domain list (or array) into a deduplicated,
+ * validated allowlist. Falls back to TEMPMAIL_CONSTANTS.defaultDomains when empty.
+ */
+export function parseAllowedDomains(rawList = '', fallbackSingle = '') {
+  const tokens = [];
+  const pushValid = (val) => {
+    const clean = String(val || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^@+/, '')
+      .replace(/\.+$/, '');
+    if (isValidDomainName(clean) && !tokens.includes(clean)) {
+      tokens.push(clean);
+    }
+  };
+
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) pushValid(item);
+  } else if (typeof rawList === 'string' && rawList.trim()) {
+    for (const part of rawList.split(/[,\s;]+/)) pushValid(part);
+  }
+
+  if (tokens.length === 0) {
+    if (fallbackSingle) pushValid(fallbackSingle);
+    for (const d of TEMPMAIL_CONSTANTS.defaultDomains) pushValid(d);
+  }
+
+  return tokens;
+}
+
+export function extractDomainFromAddress(address = '') {
+  const clean = String(address || '').trim().toLowerCase();
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0 || clean.indexOf('@', atIdx + 1) >= 0) return '';
+  return clean.slice(atIdx + 1);
+}
+
 export function normalizePrefixInput(raw = '') {
   const value = String(raw || '').trim().toLowerCase();
   const atIdx = value.indexOf('@');
@@ -166,14 +214,19 @@ export function generateRandomPrefix(cryptoObj = globalThis.crypto) {
   return `${word}${digits}`;
 }
 
-export function isValidTempMailAddress(address = '', expectedDomain = TEMPMAIL_CONSTANTS.defaultDomain) {
+export function isValidTempMailAddress(address = '', expectedDomainOrList = TEMPMAIL_CONSTANTS.defaultDomain) {
   const clean = String(address || '').trim().toLowerCase();
-  const domain = normalizeDomain(expectedDomain);
   const atIdx = clean.indexOf('@');
   if (atIdx <= 0 || clean.indexOf('@', atIdx + 1) >= 0) return false;
   const prefix = clean.slice(0, atIdx);
   const addrDomain = clean.slice(atIdx + 1);
-  if (addrDomain !== domain) return false;
+  if (Array.isArray(expectedDomainOrList)) {
+    const allowed = expectedDomainOrList.map((d) => normalizeDomain(d));
+    if (!allowed.includes(addrDomain)) return false;
+  } else {
+    const domain = normalizeDomain(expectedDomainOrList);
+    if (addrDomain !== domain) return false;
+  }
   return validateCustomPrefix(prefix).ok;
 }
 

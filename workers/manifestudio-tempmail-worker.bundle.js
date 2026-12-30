@@ -1,6 +1,7 @@
 // .repos/InfoKatalogtMCTomyStudio/js/tempmail-logic.js
 var TEMPMAIL_CONSTANTS = Object.freeze({
   defaultDomain: "myrantau.my.id",
+  defaultDomains: Object.freeze(["myrantau.my.id", "hoyongmamsangu.cv"]),
   retentionDays: 14,
   retentionSec: 14 * 24 * 3600,
   // 1,209,600 seconds
@@ -61,6 +62,29 @@ function normalizeDomain(raw = "") {
   }
   return clean;
 }
+function isValidDomainName(raw = "") {
+  const clean = String(raw || "").trim().toLowerCase().replace(/^@+/, "").replace(/\.+$/, "");
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(clean);
+}
+function parseAllowedDomains(rawList = "", fallbackSingle = "") {
+  const tokens = [];
+  const pushValid = (val) => {
+    const clean = String(val || "").trim().toLowerCase().replace(/^@+/, "").replace(/\.+$/, "");
+    if (isValidDomainName(clean) && !tokens.includes(clean)) {
+      tokens.push(clean);
+    }
+  };
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) pushValid(item);
+  } else if (typeof rawList === "string" && rawList.trim()) {
+    for (const part of rawList.split(/[,\s;]+/)) pushValid(part);
+  }
+  if (tokens.length === 0) {
+    if (fallbackSingle) pushValid(fallbackSingle);
+    for (const d of TEMPMAIL_CONSTANTS.defaultDomains) pushValid(d);
+  }
+  return tokens;
+}
 function validateCustomPrefix(raw = "") {
   const cleaned = String(raw || "").trim().toLowerCase();
   if (!cleaned) {
@@ -101,14 +125,19 @@ function validateCustomPrefix(raw = "") {
   }
   return { ok: true, prefix: cleaned };
 }
-function isValidTempMailAddress(address = "", expectedDomain = TEMPMAIL_CONSTANTS.defaultDomain) {
+function isValidTempMailAddress(address = "", expectedDomainOrList = TEMPMAIL_CONSTANTS.defaultDomain) {
   const clean = String(address || "").trim().toLowerCase();
-  const domain = normalizeDomain(expectedDomain);
   const atIdx = clean.indexOf("@");
   if (atIdx <= 0 || clean.indexOf("@", atIdx + 1) >= 0) return false;
   const prefix = clean.slice(0, atIdx);
   const addrDomain = clean.slice(atIdx + 1);
-  if (addrDomain !== domain) return false;
+  if (Array.isArray(expectedDomainOrList)) {
+    const allowed = expectedDomainOrList.map((d) => normalizeDomain(d));
+    if (!allowed.includes(addrDomain)) return false;
+  } else {
+    const domain = normalizeDomain(expectedDomainOrList);
+    if (addrDomain !== domain) return false;
+  }
   return validateCustomPrefix(prefix).ok;
 }
 function extractOtpCode(subject = "", textBody = "") {
@@ -414,11 +443,12 @@ async function purgeExpiredTempMail(db, nowSec = Math.floor(Date.now() / 1e3)) {
   await db.prepare("DELETE FROM tm_rate_limits WHERE expires_at <= ?").bind(nowSec).run();
   return { ok: true, purgedAt: nowSec };
 }
-async function ingestIncomingEmail(db, { recipient, rawEmail, domain = TEMPMAIL_CONSTANTS.defaultDomain, nowSec = Math.floor(Date.now() / 1e3) }) {
+async function ingestIncomingEmail(db, { recipient, rawEmail, domain = "", domains = null, nowSec = Math.floor(Date.now() / 1e3) }) {
   if (!db) return { stored: false, reason: "db_unbound" };
   await ensureTempMailSchema(db);
+  const allowedDomains = Array.isArray(domains) && domains.length > 0 ? parseAllowedDomains(domains) : parseAllowedDomains("", domain);
   const cleanTo = String(recipient || "").trim().toLowerCase();
-  if (!isValidTempMailAddress(cleanTo, domain)) {
+  if (!isValidTempMailAddress(cleanTo, allowedDomains)) {
     return { stored: false, reason: "invalid_recipient" };
   }
   const inbox = await db.prepare("SELECT address, expires_at FROM tm_inboxes WHERE address = ?").bind(cleanTo).first();
@@ -505,11 +535,11 @@ var manifestudio_tempmail_worker_default = {
       console.error("[tempmail] TEMPMAIL_DB binding missing for recipient:", recipient);
       return;
     }
-    const domain = normalizeDomain(env?.TEMPMAIL_DOMAIN || TEMPMAIL_CONSTANTS.defaultDomain);
+    const domains = parseAllowedDomains(env?.TEMPMAIL_DOMAINS || "", env?.TEMPMAIL_DOMAIN || "");
     try {
       const rawEmail = await readStreamToText(message?.raw, TEMPMAIL_CONSTANTS.maxMessageBytes);
-      const res = await ingestIncomingEmail(db, { recipient, rawEmail, domain });
-      console.log("[tempmail] email processed:", JSON.stringify({ recipient, domain, rawLen: rawEmail.length, ...res }));
+      const res = await ingestIncomingEmail(db, { recipient, rawEmail, domains });
+      console.log("[tempmail] email processed:", JSON.stringify({ recipient, domains, rawLen: rawEmail.length, ...res }));
     } catch (err) {
       console.error("[tempmail] email failed:", recipient, err?.message || String(err));
       throw err;
@@ -529,9 +559,10 @@ var manifestudio_tempmail_worker_default = {
       await task;
     }
   },
-  async fetch() {
+  async fetch(_request, env) {
+    const domains = parseAllowedDomains(env?.TEMPMAIL_DOMAINS || "", env?.TEMPMAIL_DOMAIN || "");
     return new Response(
-      JSON.stringify({ ok: true, service: "manifestudio-tempmail-worker", mode: "receive-only" }),
+      JSON.stringify({ ok: true, service: "manifestudio-tempmail-worker", mode: "receive-only", domains }),
       {
         status: 200,
         headers: { "Content-Type": "application/json; charset=utf-8" }

@@ -7,6 +7,8 @@ import {
   generateRandomPrefix,
   isValidTempMailAddress,
   normalizePrefixInput,
+  parseAllowedDomains,
+  extractDomainFromAddress,
   extractOtpCode,
   sanitizeEmailHtml,
   buildSandboxedEmailSrcDoc,
@@ -449,3 +451,110 @@ test('handleTempMailRequest & ingestIncomingEmail enforce DB binding, public sha
   }
   assert.equal(lastStatus, 429);
 });
+
+test('Temp Mail supports multi-domain allowlist (myrantau.my.id + hoyongmamsangu.cv) and rejects spoofed domains', async () => {
+  resetTempMailSchemaFlag();
+  assert.deepEqual(parseAllowedDomains(''), ['myrantau.my.id', 'hoyongmamsangu.cv']);
+  assert.deepEqual(parseAllowedDomains('hoyongmamsangu.cv, myrantau.my.id, hoyongmamsangu.cv, bad domain!'), [
+    'hoyongmamsangu.cv',
+    'myrantau.my.id',
+  ]);
+  assert.deepEqual(parseAllowedDomains('', 'myrantau.my.id'), ['myrantau.my.id', 'hoyongmamsangu.cv']);
+  assert.equal(extractDomainFromAddress('Akun@HoyongMamSangu.cv'), 'hoyongmamsangu.cv');
+  assert.equal(
+    isValidTempMailAddress('netflix.vip@hoyongmamsangu.cv', ['myrantau.my.id', 'hoyongmamsangu.cv']),
+    true
+  );
+  assert.equal(
+    isValidTempMailAddress('netflix.vip@evil.example', ['myrantau.my.id', 'hoyongmamsangu.cv']),
+    false
+  );
+
+  const baseUrl = 'https://manifestudio.my.id/api/tempmail';
+  const nowSec = 1767050000;
+  const db = createFakeD1();
+  const env = { TEMPMAIL_DB: db, TEMPMAIL_DOMAIN: 'myrantau.my.id' };
+
+  // Config returns both domains
+  const cfgRes = await handleTempMailRequest(new Request(`${baseUrl}?action=config`), env, { nowSec });
+  const cfgJson = await cfgRes.json();
+  assert.deepEqual(cfgJson.domains, ['myrantau.my.id', 'hoyongmamsangu.cv']);
+
+  // Unsupported domain rejected (400)
+  const badDomRes = await handleTempMailRequest(
+    new Request(`${baseUrl}?action=create`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://manifestudio.my.id',
+        'X-Requested-With': 'Manifestudio-TempMail',
+        'CF-Connecting-IP': '103.50.50.1',
+      },
+      body: JSON.stringify({ prefix: 'akun.satu', domain: 'spoof.evil' }),
+    }),
+    env,
+    { nowSec }
+  );
+  assert.equal(badDomRes.status, 400);
+
+  // Create inbox on hoyongmamsangu.cv
+  const createRes = await handleTempMailRequest(
+    new Request(`${baseUrl}?action=create`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://manifestudio.my.id',
+        'X-Requested-With': 'Manifestudio-TempMail',
+        'CF-Connecting-IP': '103.50.50.2',
+      },
+      body: JSON.stringify({ prefix: 'netflix.vip', domain: 'hoyongmamsangu.cv' }),
+    }),
+    env,
+    { nowSec }
+  );
+  assert.equal(createRes.status, 200);
+  const createJson = await createRes.json();
+  assert.equal(createJson.inbox.address, 'netflix.vip@hoyongmamsangu.cv');
+
+  // Ingest email arriving at @hoyongmamsangu.cv
+  const ingested = await ingestIncomingEmail(db, {
+    recipient: 'netflix.vip@hoyongmamsangu.cv',
+    rawEmail: 'From: Netflix <info@account.netflix.com>\r\nSubject: Kode Masuk 774219\r\nContent-Type: text/plain\r\n\r\nKode verifikasi Anda: 774219',
+    domains: ['myrantau.my.id', 'hoyongmamsangu.cv'],
+    nowSec,
+  });
+  assert.equal(ingested.stored, true);
+  assert.equal(ingested.hasOtp, true);
+
+  // Read messages on @hoyongmamsangu.cv
+  const msgRes = await handleTempMailRequest(
+    new Request(`${baseUrl}?action=messages&address=netflix.vip@hoyongmamsangu.cv`),
+    env,
+    { nowSec }
+  );
+  assert.equal(msgRes.status, 200);
+  const msgJson = await msgRes.json();
+  assert.equal(msgJson.messages.length, 1);
+  assert.equal(msgJson.messages[0].otpCode, '774219');
+
+  // Delete message on @hoyongmamsangu.cv
+  const delRes = await handleTempMailRequest(
+    new Request(`${baseUrl}?action=delete-message`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://manifestudio.my.id',
+        'X-Requested-With': 'Manifestudio-TempMail',
+      },
+      body: JSON.stringify({
+        address: 'netflix.vip@hoyongmamsangu.cv',
+        messageId: msgJson.messages[0].id,
+      }),
+    }),
+    env,
+    { nowSec }
+  );
+  assert.equal(delRes.status, 200);
+  assert.equal(db.messages.size, 0);
+});
+

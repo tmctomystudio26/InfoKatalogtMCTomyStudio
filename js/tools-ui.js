@@ -72,7 +72,7 @@ const loadNovelMod = () => (_novelMod ? Promise.resolve(_novelMod) : import('./n
 const loadCallerIdMod = () => (_callerIdMod ? Promise.resolve(_callerIdMod) : import('./callerid-ui.js?v=128').then((m) => (_callerIdMod = m)));
 const loadShortlinkMod = () => (_shortlinkMod ? Promise.resolve(_shortlinkMod) : import('./shortlink-ui.js?v=113').then((m) => (_shortlinkMod = m)));
 const loadDonateMod = () => (_donateMod ? Promise.resolve(_donateMod) : import('./donate-ui.js?v=113').then((m) => (_donateMod = m)));
-const loadTempMailMod = () => (_tempMailMod ? Promise.resolve(_tempMailMod) : import('./tempmail-ui.js?v=152').then((m) => (_tempMailMod = m)));
+const loadTempMailMod = () => (_tempMailMod ? Promise.resolve(_tempMailMod) : import('./tempmail-ui.js?v=158').then((m) => (_tempMailMod = m)));
 
 function renderLazyLoadingCard(label = 'Utilitas') {
   return `

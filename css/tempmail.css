@@ -159,6 +159,30 @@
   user-select: all;
 }
 
+.tm-domain-select {
+  flex-shrink: 0;
+  max-width: 215px;
+  padding: 0.68rem 0.7rem;
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--surface-hover);
+  border: 0;
+  border-left: 1px solid var(--border);
+  outline: none;
+  cursor: pointer;
+}
+
+.tm-domain-select:focus {
+  background: var(--accent-soft);
+}
+
+.tm-domain-select option {
+  background: var(--surface);
+  color: var(--ink);
+}
+
 .tm-form-actions {
   display: flex;
   align-items: center;
@@ -656,6 +680,12 @@
   .tm-addr-field {
     flex: 1 1 auto;
     width: 100%;
+  }
+
+  .tm-domain-select {
+    max-width: 185px;
+    padding: 0.65rem 0.5rem;
+    font-size: 0.78rem;
   }
 
   .tm-form-actions {
