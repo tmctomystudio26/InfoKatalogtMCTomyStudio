@@ -1535,7 +1535,7 @@ function bindStudioSectionEvents() {
       const targetTab = openToolEl.getAttribute('data-studio-open-tool');
       if (targetTab) {
         if (targetTab === 'music') {
-          import('./music.js?v=156')
+          import('./music.js?v=157')
             .then((m) => m.initMusicPlayer?.()?.restoreFab?.())
             .catch(() => {});
         }
@@ -1777,7 +1777,7 @@ async function bootstrap() {
     ['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach((evt) => {
       window.removeEventListener(evt, bootMusicWidget);
     });
-    import('./music.js?v=156')
+    import('./music.js?v=157')
       .then((m) => {
         const ctrl = m.initMusicPlayer?.();
         if (ctrl && typeof window !== 'undefined' && window.__manifestudioMusicSiteConfig?.resolved) {

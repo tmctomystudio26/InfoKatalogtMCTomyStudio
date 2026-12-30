@@ -22,6 +22,7 @@ import {
   buildDailyFreshTrackPool,
   clampEqGainDb,
   clampMusicFabPosition,
+  computeNextStallRecoveryAction,
   computeSafeResumeSeconds,
   createUserPlaylist,
   dedupeMatchingAltTracks,
@@ -29,6 +30,7 @@ import {
   extractYouTubeVideoId,
   filterFullLengthTracks,
   filterPresetCategoryTracks,
+  findSidxSegmentIndexForTime,
   formatAudioTime,
   getEqPresetGains,
   getLoadingProgressMeta,
@@ -54,8 +56,10 @@ import {
   normalizeMusicLibraryState,
   normalizeRepeatMode,
   normalizeYtMusicTrack,
+  parseIsoBmffInitAndSidx,
   parseSavedVolume,
   pickBackgroundSafeNextTrack,
+  pickNextSidxBatch,
   pickPrewarmQueueCandidates,
   pickShuffledViralTrack,
   pruneAndSerializeStreamCache,
@@ -80,9 +84,10 @@ import {
   shouldProbeViaFetch,
   shouldStopSilentHoldAndPauseNotification,
   shouldSuppressTransientLifecycleBurst,
+  shouldUseChunkedMseStream,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=156';
+} from './music-logic.js?v=157';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -1647,6 +1652,8 @@ export function initMusicPlayer() {
   let activeCategory = 'trending-live';
   let activeAudioSourceUrl = '';
   let hlsInstance = null;
+  let mseState = null;
+  const mseBypassUrls = new Set();
   let liveCategories = MUSIC_PRESET_CATEGORIES.map((c) => ({ ...c }));
   let liveTrendChips = [];
   let trendUpdatedAt = 0;
@@ -1837,6 +1844,13 @@ export function initMusicPlayer() {
   let lastFocusTransitionAt = 0;
   let autoResumeAttempts = 0;
   let stallRecoverTimer = null;
+  const stallTracker = {
+    trackId: '',
+    prevTime: 0,
+    prevBufEnd: 0,
+    lastProgressAtMs: 0,
+    attempts: 0,
+  };
   let screenWakeLock = null;
 
   // Equalizer (Web Audio 5-band BiquadFilterNode chain)
@@ -2163,7 +2177,111 @@ export function initMusicPlayer() {
     }
   }
 
+  function isIosSafariClient() {
+    if (typeof navigator === 'undefined') return false;
+    const ua = String(navigator.userAgent || '');
+    const platform = String(navigator.platform || '');
+    const isIos = /iPad|iPhone|iPod/i.test(ua) || (platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+    return isIos;
+  }
+
+  function canUseMseMp4Audio(codec = 'audio/mp4; codecs="mp4a.40.2"') {
+    try {
+      return Boolean(
+        typeof window !== 'undefined' &&
+          window.MediaSource &&
+          typeof window.MediaSource.isTypeSupported === 'function' &&
+          window.MediaSource.isTypeSupported(codec)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function getBufferedEndForTime(el, timeSec) {
+    try {
+      const buf = el?.buffered;
+      if (!buf || !buf.length) return 0;
+      const t = Math.max(0, Number(timeSec) || 0);
+      for (let i = 0; i < buf.length; i += 1) {
+        const start = buf.start(i);
+        const end = buf.end(i);
+        if (t >= start - 0.5 && t <= end + 0.5) {
+          return end;
+        }
+      }
+    } catch {
+      // Ignore buffered read errors
+    }
+    return 0;
+  }
+
+  function getBufferedAheadSec(el) {
+    const cur = Number.isFinite(el?.currentTime) ? el.currentTime : 0;
+    const end = getBufferedEndForTime(el, cur);
+    return end > cur ? end - cur : 0;
+  }
+
+  function isTimeBufferedInAudio(el, targetSec) {
+    try {
+      const buf = el?.buffered;
+      if (!buf || !buf.length) return false;
+      const t = Math.max(0, Number(targetSec) || 0);
+      for (let i = 0; i < buf.length; i += 1) {
+        if (t >= buf.start(i) && t <= buf.end(i) - 0.5) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    return false;
+  }
+
+  function destroyChunkedMse() {
+    if (!mseState) return;
+    const st = mseState;
+    mseState = null;
+    st.destroyed = true;
+    if (st.pumpTimer) {
+      clearInterval(st.pumpTimer);
+      st.pumpTimer = null;
+    }
+    if (st.abortController) {
+      try {
+        st.abortController.abort();
+      } catch {
+        // Ignore abort error
+      }
+      st.abortController = null;
+    }
+    if (st.seekingHandler) {
+      try {
+        audio.removeEventListener('seeking', st.seekingHandler);
+      } catch {
+        // Ignore
+      }
+      st.seekingHandler = null;
+    }
+    if (st.sourceBuffer && st.mediaSource && st.mediaSource.readyState === 'open') {
+      try {
+        if (st.sourceBuffer.updating) st.sourceBuffer.abort();
+      } catch {
+        // Ignore
+      }
+    }
+    if (st.objectUrl) {
+      try {
+        URL.revokeObjectURL(st.objectUrl);
+      } catch {
+        // Ignore revoke error
+      }
+      st.objectUrl = '';
+    }
+  }
+
   function destroyHlsInstance() {
+    destroyChunkedMse();
     if (!hlsInstance) return;
     try {
       hlsInstance.destroy();
@@ -2173,7 +2291,462 @@ export function initMusicPlayer() {
     hlsInstance = null;
   }
 
-  function attachAudioStreamSource(targetUrl, { forceReload = false } = {}) {
+  function startMountedNativePlayback(cleanUrl, { startSeek = 0 } = {}) {
+    if (explicitPaused || activeEngine !== 'audio-el' || activeAudioSourceUrl !== cleanUrl) return;
+    if (startSeek > 1) {
+      pendingSeekSeconds = startSeek;
+    }
+    if (!audio.paused && audio.readyState >= 2) return;
+    audio
+      .play()
+      .then(() => {
+        clearSwitchingSourceSoon(250);
+        if (activeAudioSourceUrl !== cleanUrl || explicitPaused) return;
+        applyPendingAudioSeek();
+        isPlaying = true;
+        isLoading = false;
+        finishLoadingProgress();
+        lastError = '';
+        consecutiveErrors = 0;
+        startTimeTicker();
+        syncMediaPositionState();
+        renderWidget();
+        notifySubscribers('play');
+        scheduleStreamPrewarm(600);
+      })
+      .catch((err) => {
+        clearSwitchingSourceSoon(0);
+        if (err?.name === 'AbortError') return;
+        if (err?.name === 'NotAllowedError') {
+          isPlaying = false;
+          isLoading = false;
+          finishLoadingProgress();
+          stopSilentHoldAndSyncPaused({ pauseYt: false });
+          renderWidget();
+          notifySubscribers('pause');
+        }
+      });
+  }
+
+  /**
+   * Chunked ISO BMFF (`sidx`-indexed) MSE streamer for YouTube Bridge MP4/AAC tracks.
+   * Bypasses GoogleVideo's open-ended `Range: bytes=0-` throttling (~2.7 KB/s -> ~1.6-2.4 MB/s)
+   * with exact moof/mdat fragment-aligned 2 MB / 4 MB Range fetches, generous 180s lookahead,
+   * automatic played-buffer eviction for low RAM on 1h-3h tracks, instant seek via `sidx`,
+   * and per-chunk retry with seamless fallback to native `<audio src>` if needed.
+   */
+  function attachChunkedMseSource(cleanUrl, { startSeconds = 0 } = {}) {
+    const MSE_FIRST_BATCH_BYTES = 2 * 1024 * 1024;
+    const MSE_BATCH_BYTES = 4 * 1024 * 1024;
+    const MSE_BUFFER_AHEAD_TARGET_SEC = 180;
+    const MSE_EVICT_BEHIND_SEC = 90;
+    const MSE_EVICT_TRIGGER_TIME_SEC = 120;
+    const MSE_MAX_CHUNKS_PER_RETRY = 3;
+
+    const mediaSource = new window.MediaSource();
+    const objectUrl = URL.createObjectURL(mediaSource);
+    const state = {
+      url: cleanUrl,
+      mediaSource,
+      objectUrl,
+      sourceBuffer: null,
+      abortController: null,
+      sidx: null,
+      nextSegIndex: 0,
+      pumping: false,
+      destroyed: false,
+      ended: false,
+      fallbackTriggered: false,
+      pumpTimer: null,
+      seekingHandler: null,
+      startRequested: false,
+      pendingStartSeekSec: Math.max(0, Number(startSeconds) || 0),
+      lastSeekGen: 0,
+      lastSeekSegIndex: -1,
+      lastSeekAtMs: 0,
+      totalFileBytes: 0,
+      onSeek: null,
+    };
+    mseState = state;
+
+    const fallbackToNative = (reason = 'mse-fallback') => {
+      if (state.destroyed || state.fallbackTriggered || activeAudioSourceUrl !== cleanUrl) return;
+      state.fallbackTriggered = true;
+      mseBypassUrls.add(cleanUrl);
+      const resumeAt = Math.max(
+        state.pendingStartSeekSec || 0,
+        Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+        getResumeSecondsForTrack(currentTrack)
+      );
+      destroyChunkedMse();
+      if (reason && typeof console !== 'undefined' && console.debug) {
+        console.debug('[music-mse] fallback to native audio:', reason);
+      }
+      configureAudioCors(cleanUrl);
+      audio.src = cleanUrl;
+      audio.muted = isMuted;
+      audio.volume = isMuted ? 0 : volume;
+      startMountedNativePlayback(cleanUrl, { startSeek: resumeAt });
+    };
+
+    const waitUpdateEnd = (sb) =>
+      new Promise((resolve, reject) => {
+        if (state.destroyed) {
+          resolve(false);
+          return;
+        }
+        if (!sb.updating) {
+          resolve(true);
+          return;
+        }
+        const onEnd = () => {
+          sb.removeEventListener('updateend', onEnd);
+          sb.removeEventListener('error', onErr);
+          resolve(!state.destroyed);
+        };
+        const onErr = () => {
+          sb.removeEventListener('updateend', onEnd);
+          sb.removeEventListener('error', onErr);
+          reject(new Error('sourcebuffer-error'));
+        };
+        sb.addEventListener('updateend', onEnd, { once: true });
+        sb.addEventListener('error', onErr, { once: true });
+      });
+
+    const appendBytes = async (sb, chunkBytes) => {
+      if (state.destroyed || state.mediaSource.readyState !== 'open') return false;
+      await waitUpdateEnd(sb);
+      if (state.destroyed || state.mediaSource.readyState !== 'open') return false;
+      try {
+        sb.appendBuffer(chunkBytes);
+      } catch (err) {
+        if (err?.name === 'QuotaExceededError') {
+          await evictOldBuffer(sb, true);
+          await waitUpdateEnd(sb);
+          if (state.destroyed || state.mediaSource.readyState !== 'open') return false;
+          sb.appendBuffer(chunkBytes);
+        } else {
+          throw err;
+        }
+      }
+      return waitUpdateEnd(sb);
+    };
+
+    const evictOldBuffer = async (sb, aggressive = false) => {
+      if (state.destroyed || state.mediaSource.readyState !== 'open' || sb.updating) return;
+      const cur = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      const triggerAt = aggressive ? 30 : MSE_EVICT_TRIGGER_TIME_SEC;
+      const keepBehind = aggressive ? 20 : MSE_EVICT_BEHIND_SEC;
+      if (cur <= triggerAt) return;
+      const removeEnd = cur - keepBehind;
+      try {
+        const buf = sb.buffered;
+        if (buf.length > 0 && buf.start(0) < removeEnd - 5) {
+          sb.remove(buf.start(0), removeEnd);
+          await waitUpdateEnd(sb);
+        }
+      } catch {
+        // Ignore eviction error
+      }
+    };
+
+    const fetchRangeWithRetry = async (startByte, endByte, seekGen) => {
+      const delays = [0, 450, 1100, 2400];
+      let lastErr = null;
+      for (let attempt = 0; attempt <= MSE_MAX_CHUNKS_PER_RETRY; attempt += 1) {
+        if (state.destroyed || seekGen !== state.lastSeekGen) return null;
+        if (delays[attempt] > 0) {
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+          if (state.destroyed || seekGen !== state.lastSeekGen) return null;
+        }
+        const ac = new AbortController();
+        state.abortController = ac;
+        const reqTimer = setTimeout(() => ac.abort(), 35000);
+        try {
+          const res = await fetch(cleanUrl, {
+            method: 'GET',
+            mode: 'cors',
+            credentials: 'omit',
+            headers: { Range: `bytes=${startByte}-${endByte}` },
+            signal: ac.signal,
+          });
+          clearTimeout(reqTimer);
+          if (state.destroyed || seekGen !== state.lastSeekGen) return null;
+          if (!res.ok && res.status !== 206) {
+            const err = new Error(`http-${res.status}`);
+            err.httpStatus = res.status;
+            // Don't waste retries on definitive 403/404/410 auth/expiry errors
+            if (res.status === 403 || res.status === 404 || res.status === 410) {
+              throw err;
+            }
+            lastErr = err;
+            continue;
+          }
+          const ct = String(res.headers.get('content-type') || '').toLowerCase();
+          if (ct && !ct.includes('mp4') && !ct.includes('aac') && !ct.includes('octet-stream')) {
+            const err = new Error(`unsupported-ct:${ct}`);
+            err.nonMp4 = true;
+            throw err;
+          }
+          const cr = String(res.headers.get('content-range') || '');
+          const totalMatch = /\/(\d+)$/.exec(cr);
+          if (totalMatch) {
+            state.totalFileBytes = Number.parseInt(totalMatch[1], 10) || state.totalFileBytes;
+          }
+          const ab = await res.arrayBuffer();
+          if (state.destroyed || seekGen !== state.lastSeekGen) return null;
+          return new Uint8Array(ab);
+        } catch (err) {
+          clearTimeout(reqTimer);
+          if (state.destroyed || seekGen !== state.lastSeekGen) return null;
+          if (err?.nonMp4 || err?.httpStatus === 403 || err?.httpStatus === 404 || err?.httpStatus === 410) {
+            throw err;
+          }
+          lastErr = err;
+        } finally {
+          if (state.abortController === ac) state.abortController = null;
+        }
+      }
+      throw lastErr || new Error('range-fetch-failed');
+    };
+
+    const ensureInitialPlayback = () => {
+      if (state.startRequested || state.destroyed || activeAudioSourceUrl !== cleanUrl) return;
+      state.startRequested = true;
+      startMountedNativePlayback(cleanUrl, { startSeek: state.pendingStartSeekSec });
+      state.pendingStartSeekSec = 0;
+    };
+
+    const pumpNextBatches = async ({ isFirstAfterSeek = false } = {}) => {
+      if (state.destroyed || state.pumping || state.ended || !state.sourceBuffer || !state.sidx) return;
+      if (state.mediaSource.readyState !== 'open') return;
+      const seekGen = state.lastSeekGen;
+      state.pumping = true;
+      try {
+        await evictOldBuffer(state.sourceBuffer, false);
+        let firstPass = isFirstAfterSeek;
+        while (!state.destroyed && !state.ended && seekGen === state.lastSeekGen) {
+          const segments = state.sidx.segments;
+          if (state.nextSegIndex >= segments.length) {
+            if (state.mediaSource.readyState === 'open') {
+              await waitUpdateEnd(state.sourceBuffer);
+              if (!state.destroyed && state.mediaSource.readyState === 'open' && !state.sourceBuffer.updating) {
+                try {
+                  state.mediaSource.endOfStream();
+                } catch {
+                  // Ignore endOfStream race
+                }
+              }
+            }
+            state.ended = true;
+            break;
+          }
+          const ahead = getBufferedAheadSec(audio);
+          const nextSegStart = segments[state.nextSegIndex].startTimeSec;
+          const playCur = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+          const distanceFromPlayhead = Math.max(0, nextSegStart - playCur);
+          // Only stop pumping once we have >= 180s buffered ahead of current playback time
+          if (!firstPass && (ahead >= MSE_BUFFER_AHEAD_TARGET_SEC || distanceFromPlayhead >= MSE_BUFFER_AHEAD_TARGET_SEC)) {
+            break;
+          }
+          const targetBytes = firstPass ? MSE_FIRST_BATCH_BYTES : MSE_BATCH_BYTES;
+          const batch = pickNextSidxBatch(segments, {
+            startIndex: state.nextSegIndex,
+            targetBytes,
+            maxBytes: MSE_BATCH_BYTES + 2 * 1024 * 1024,
+          });
+          if (!batch) break;
+          firstPass = false;
+          const data = await fetchRangeWithRetry(batch.startByte, batch.endByte, seekGen);
+          if (!data || state.destroyed || seekGen !== state.lastSeekGen) break;
+          if (data.byteLength < batch.byteLength) {
+            // Unexpected truncated body — retry via fallback rather than corrupting SourceBuffer
+            throw new Error(`truncated-batch:${data.byteLength}<${batch.byteLength}`);
+          }
+          const ok = await appendBytes(state.sourceBuffer, data);
+          if (!ok || state.destroyed || seekGen !== state.lastSeekGen) break;
+          state.nextSegIndex = batch.endIndex + 1;
+          ensureInitialPlayback();
+          if (batch.isLast) {
+            await waitUpdateEnd(state.sourceBuffer);
+            if (!state.destroyed && state.mediaSource.readyState === 'open' && !state.sourceBuffer.updating) {
+              try {
+                state.mediaSource.endOfStream();
+              } catch {
+                // Ignore
+              }
+            }
+            state.ended = true;
+            break;
+          }
+        }
+      } catch (err) {
+        if (!state.destroyed && seekGen === state.lastSeekGen) {
+          // If nothing has played yet or fatal auth/non-MP4 error, fall back to native <audio src>
+          if (!state.startRequested || err?.nonMp4 || err?.httpStatus === 403 || err?.httpStatus === 410) {
+            fallbackToNative(err?.message || 'pump-error');
+          } else {
+            // If already buffered ahead during mid-track blip, let playback continue and retry on next pump tick
+            if (getBufferedAheadSec(audio) < 4) {
+              fallbackToNative(err?.message || 'pump-dry-error');
+            }
+          }
+        }
+      } finally {
+        state.pumping = false;
+      }
+    };
+
+    const handleSeekTarget = (targetSec) => {
+      if (state.destroyed || !state.sidx || !state.sourceBuffer) return;
+      const safeTarget = Math.max(0, Math.min(state.sidx.totalDurationSec - 0.5, Number(targetSec) || 0));
+      if (isTimeBufferedInAudio(audio, safeTarget)) {
+        // Already in RAM buffer — zero network fetch needed!
+        return;
+      }
+      const targetSegIdx = findSidxSegmentIndexForTime(state.sidx.segments, safeTarget);
+      const nowMs = Date.now();
+      // Avoid aborting & re-fetching the exact same seek batch when controller.seekToSeconds fires
+      // right before the browser emits the native 'seeking' event.
+      if (
+        state.pumping &&
+        state.lastSeekSegIndex === targetSegIdx &&
+        nowMs - state.lastSeekAtMs < 1500
+      ) {
+        return;
+      }
+      state.lastSeekSegIndex = targetSegIdx;
+      state.lastSeekAtMs = nowMs;
+      state.lastSeekGen += 1;
+      state.ended = false;
+      if (state.abortController) {
+        try {
+          state.abortController.abort();
+        } catch {
+          // Ignore
+        }
+        state.abortController = null;
+      }
+      state.nextSegIndex = targetSegIdx;
+      state.pumping = false;
+      if (state.mediaSource.readyState === 'open' && state.sourceBuffer.updating) {
+        try {
+          state.sourceBuffer.abort();
+        } catch {
+          // Ignore
+        }
+      }
+      pumpNextBatches({ isFirstAfterSeek: true });
+    };
+    state.onSeek = handleSeekTarget;
+
+    state.seekingHandler = () => {
+      if (state.destroyed || activeAudioSourceUrl !== cleanUrl || !state.sidx) return;
+      handleSeekTarget(audio.currentTime);
+    };
+    audio.addEventListener('seeking', state.seekingHandler);
+
+    mediaSource.addEventListener(
+      'sourceopen',
+      async () => {
+        if (state.destroyed || activeAudioSourceUrl !== cleanUrl) return;
+        const seekGen = state.lastSeekGen;
+        try {
+          const startAt = state.pendingStartSeekSec;
+          const initialEndByte = startAt > 2 ? 65535 : MSE_FIRST_BATCH_BYTES - 1;
+          let leadBytes = await fetchRangeWithRetry(0, initialEndByte, seekGen);
+          if (!leadBytes || state.destroyed || seekGen !== state.lastSeekGen) return;
+
+          let parsed = parseIsoBmffInitAndSidx(leadBytes);
+          if (parsed.status === 'need-more') {
+            const needEnd = Math.min(2 * 1024 * 1024 - 1, Math.max(parsed.requiredBytes - 1, 262143));
+            if (needEnd > leadBytes.byteLength - 1) {
+              const moreBytes = await fetchRangeWithRetry(0, needEnd, seekGen);
+              if (!moreBytes || state.destroyed || seekGen !== state.lastSeekGen) return;
+              leadBytes = moreBytes;
+              parsed = parseIsoBmffInitAndSidx(leadBytes);
+            }
+          }
+          if (parsed.status !== 'ok' || !canUseMseMp4Audio(parsed.mimeCodec)) {
+            fallbackToNative(parsed.status === 'ok' ? `unsupported-codec:${parsed.mimeCodec}` : parsed.reason || parsed.status);
+            return;
+          }
+
+          state.sidx = parsed;
+          const sb = mediaSource.addSourceBuffer(parsed.mimeCodec);
+          sb.mode = 'segments';
+          state.sourceBuffer = sb;
+
+          if (parsed.totalDurationSec > 0 && Number.isFinite(parsed.totalDurationSec)) {
+            try {
+              mediaSource.duration = parsed.totalDurationSec;
+            } catch {
+              // Ignore duration assign error
+            }
+            if (!duration || duration < MIN_FULL_TRACK_SECONDS) {
+              duration = parsed.totalDurationSec;
+            }
+            if (currentTrack && (!currentTrack.duration || currentTrack.duration < MIN_FULL_TRACK_SECONDS)) {
+              currentTrack.duration = Math.round(parsed.totalDurationSec);
+            }
+          }
+
+          // Append exact init segment (ftyp + moov + sidx)
+          const initSlice = leadBytes.subarray(0, parsed.initEndByte + 1);
+          const initOk = await appendBytes(sb, initSlice);
+          if (!initOk || state.destroyed || seekGen !== state.lastSeekGen) return;
+
+          if (startAt > 2) {
+            // Resuming or seeking directly into a long track: jump straight to the target sidx segment!
+            state.nextSegIndex = findSidxSegmentIndexForTime(parsed.segments, startAt);
+            await pumpNextBatches({ isFirstAfterSeek: true });
+          } else {
+            // Starting at 0: append ALL complete moof/mdat fragments already inside the initial 2 MB burst!
+            let appendedUpTo = -1;
+            let lastCompleteEndByte = -1;
+            for (const seg of parsed.segments) {
+              if (seg.endByte < leadBytes.byteLength) {
+                appendedUpTo = seg.index;
+                lastCompleteEndByte = seg.endByte;
+              } else {
+                break;
+              }
+            }
+            if (appendedUpTo >= 0 && lastCompleteEndByte >= parsed.dataStartByte) {
+              const fragSlice = leadBytes.subarray(parsed.dataStartByte, lastCompleteEndByte + 1);
+              const fragOk = await appendBytes(sb, fragSlice);
+              if (!fragOk || state.destroyed || seekGen !== state.lastSeekGen) return;
+              state.nextSegIndex = appendedUpTo + 1;
+              ensureInitialPlayback();
+            } else {
+              state.nextSegIndex = 0;
+              await pumpNextBatches({ isFirstAfterSeek: true });
+            }
+          }
+
+          // Keep buffer topped up to 180s ahead (3 minutes!) and evict played bytes behind playhead
+          if (!state.destroyed && !state.pumpTimer) {
+            state.pumpTimer = setInterval(() => {
+              if (state.destroyed || state.ended || state.pumping || explicitPaused) return;
+              if (activeAudioSourceUrl !== cleanUrl || activeEngine !== 'audio-el' || isSilentHold) return;
+              pumpNextBatches({ isFirstAfterSeek: false });
+            }, 2000);
+          }
+        } catch (err) {
+          if (!state.destroyed && seekGen === state.lastSeekGen) {
+            fallbackToNative(err?.message || 'sourceopen-error');
+          }
+        }
+      },
+      { once: true }
+    );
+
+    audio.removeAttribute('crossorigin');
+    audio.src = objectUrl;
+    return 'mse-loading';
+  }
+
+  function attachAudioStreamSource(targetUrl, { forceReload = false, startSeconds = 0 } = {}) {
     const cleanUrl = String(targetUrl || '').trim();
     if (!cleanUrl) return 'empty';
     const sameActive = !forceReload && activeAudioSourceUrl === cleanUrl && !audio.error && audio.readyState >= 1;
@@ -2182,6 +2755,18 @@ export function initMusicPlayer() {
     destroyHlsInstance();
     activeAudioSourceUrl = cleanUrl;
     audio.loop = false;
+
+    if (
+      shouldUseChunkedMseStream({
+        streamUrl: cleanUrl,
+        canPlayMseMp4: canUseMseMp4Audio(),
+        isIosSafari: isIosSafariClient(),
+        bypassed: mseBypassUrls.has(cleanUrl),
+      })
+    ) {
+      return attachChunkedMseSource(cleanUrl, { startSeconds });
+    }
+
     configureAudioCors(cleanUrl);
 
     if (isHlsAudioStreamUrl(cleanUrl)) {
@@ -3121,11 +3706,12 @@ export function initMusicPlayer() {
       activeEngine = 'audio-el';
       isSwitchingSource = true;
       stopSilentHold();
-      const attachStatus = attachAudioStreamSource(candidateStreamUrl);
+      const attachStatus = attachAudioStreamSource(candidateStreamUrl, { startSeconds: resumeSec });
       audio.muted = isMuted;
       audio.volume = isMuted ? 0 : volume;
       ensureBackgroundAudioKeepAlive();
-      const playProm = attachStatus === 'hls-loading' ? Promise.resolve() : audio.play();
+      const playProm =
+        attachStatus === 'hls-loading' || attachStatus === 'mse-loading' ? Promise.resolve() : audio.play();
       try {
         await playProm;
         clearSwitchingSourceSoon(300);
@@ -3716,7 +4302,7 @@ export function initMusicPlayer() {
         isSameTrackRestart && activeAudioSourceUrl === targetStreamUrl && !audio.error && audio.readyState >= 1;
       let attachStatus = 'ready';
       if (!alreadyLoadedSameStream) {
-        attachStatus = attachAudioStreamSource(targetStreamUrl);
+        attachStatus = attachAudioStreamSource(targetStreamUrl, { startSeconds: targetStart });
       } else if (targetStart >= 0 && Math.abs((audio.currentTime || 0) - targetStart) > 2) {
         pendingSeekSeconds = targetStart;
       } else {
@@ -3726,8 +4312,7 @@ export function initMusicPlayer() {
       audio.volume = isMuted ? 0 : volume;
       renderWidget();
       notifySubscribers('loading');
-      if (attachStatus === 'hls-loading') {
-        isSwitchingSource = false;
+      if (attachStatus === 'hls-loading' || attachStatus === 'mse-loading') {
         return;
       }
       const playPromise = audio.play();
@@ -5461,6 +6046,9 @@ export function initMusicPlayer() {
       currentTime = targetSec;
       recordGoodPosition(currentTrack, targetSec, { force: true });
       if (activeEngine === 'audio-el') {
+        if (mseState && typeof mseState.onSeek === 'function' && mseState.sidx) {
+          mseState.onSeek(targetSec);
+        }
         if (Number.isFinite(audio.duration) && audio.duration > 0 && audio.readyState >= 1) {
           audio.currentTime = targetSec;
           pendingSeekSeconds = 0;
@@ -5897,31 +6485,106 @@ export function initMusicPlayer() {
     triggerSeamlessAutoNext('ended');
   });
 
-  const scheduleLongTrackStallRecovery = () => {
-    if (stallRecoverTimer) clearTimeout(stallRecoverTimer);
-    stallRecoverTimer = setTimeout(async () => {
-      stallRecoverTimer = null;
-      if (explicitPaused || !isPlaying || activeEngine !== 'audio-el' || isSilentHold || !currentTrack) return;
-      // Only refresh if audio genuinely appears stuck in waiting/paused state
-      if (audio.readyState < 3 || audio.paused) {
-        const resumeSec = getResumeSecondsForTrack(currentTrack);
-        const refreshed = await resolveBackgroundStreamForTrack(currentTrack, {
-          allowAltYt: true,
-          bypassCache: true,
-          priority: true,
-        }).catch(() => '');
-        if (refreshed && !explicitPaused && activeEngine === 'audio-el' && currentTrack) {
-          executePlaybackNow(currentTrack, { startSeconds: resumeSec });
-        }
-      }
-    }, 12000);
-  };
-
-  audio.addEventListener('playing', () => {
+  const resetStallTracker = (trackId = '') => {
     if (stallRecoverTimer) {
       clearTimeout(stallRecoverTimer);
       stallRecoverTimer = null;
     }
+    stallTracker.trackId = trackId;
+    stallTracker.prevTime = 0;
+    stallTracker.prevBufEnd = 0;
+    stallTracker.lastProgressAtMs = Date.now();
+    stallTracker.attempts = 0;
+  };
+
+  const scheduleLongTrackStallRecovery = (overrideDelayMs = 0) => {
+    if (stallRecoverTimer) clearTimeout(stallRecoverTimer);
+    const trackedEpoch = playbackEpoch;
+    const trackedId = currentTrack?.id || '';
+    const nowInit = Date.now();
+    if (stallTracker.trackId !== trackedId) {
+      stallTracker.trackId = trackedId;
+      stallTracker.prevTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      stallTracker.prevBufEnd = getBufferedEndForTime(audio, stallTracker.prevTime);
+      stallTracker.lastProgressAtMs = nowInit;
+      stallTracker.attempts = 0;
+    }
+    const waitMs = overrideDelayMs > 0 ? overrideDelayMs : 6000;
+    stallRecoverTimer = setTimeout(async () => {
+      stallRecoverTimer = null;
+      if (
+        trackedEpoch !== playbackEpoch ||
+        explicitPaused ||
+        !isPlaying ||
+        activeEngine !== 'audio-el' ||
+        isSilentHold ||
+        !currentTrack ||
+        currentTrack.id !== trackedId
+      ) {
+        return;
+      }
+      const now = Date.now();
+      const curTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      const bufAhead = getBufferedAheadSec(audio);
+      const bufEnd = curTime + bufAhead;
+      const decision = computeNextStallRecoveryAction({
+        readyState: audio.readyState,
+        paused: audio.paused,
+        currentTime: curTime,
+        bufferedAheadSec: bufAhead,
+        prevCheckTime: stallTracker.prevTime,
+        prevBufferedEnd: stallTracker.prevBufEnd,
+        elapsedSinceProgressMs: now - stallTracker.lastProgressAtMs,
+        attempts: stallTracker.attempts,
+        maxAttempts: 3,
+      });
+      if (mseState && mseState.pumping && !mseState.destroyed) {
+        stallTracker.lastProgressAtMs = now;
+        scheduleLongTrackStallRecovery(5000);
+        return;
+      }
+      if (decision.reason === 'progressing') {
+        stallTracker.prevTime = curTime;
+        stallTracker.prevBufEnd = bufEnd;
+        stallTracker.lastProgressAtMs = now;
+        scheduleLongTrackStallRecovery(decision.nextDelayMs);
+        return;
+      }
+      if (decision.action === 'nudge-play') {
+        ensureBackgroundAudioKeepAlive();
+        audio.play().catch(() => {});
+        scheduleLongTrackStallRecovery(decision.nextDelayMs);
+        return;
+      }
+      if (decision.action === 'wait' && decision.nextDelayMs > 0) {
+        scheduleLongTrackStallRecovery(decision.nextDelayMs);
+        return;
+      }
+      if (decision.action !== 'refresh') {
+        return;
+      }
+      stallTracker.attempts += 1;
+      stallTracker.lastProgressAtMs = now;
+      const resumeSec = getResumeSecondsForTrack(currentTrack);
+      const refreshed = await resolveBackgroundStreamForTrack(currentTrack, {
+        allowAltYt: true,
+        bypassCache: true,
+        priority: true,
+      }).catch(() => '');
+      if (
+        refreshed &&
+        trackedEpoch === playbackEpoch &&
+        !explicitPaused &&
+        activeEngine === 'audio-el' &&
+        currentTrack?.id === trackedId
+      ) {
+        executePlaybackNow(currentTrack, { startSeconds: resumeSec, isRetry: true });
+      }
+    }, waitMs);
+  };
+
+  audio.addEventListener('playing', () => {
+    resetStallTracker(currentTrack?.id || '');
     autoResumeAttempts = 0;
     if (currentTrack) {
       syncMediaSession(currentTrack);
@@ -5939,7 +6602,7 @@ export function initMusicPlayer() {
   audio.addEventListener('stalled', () => {
     if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el' || explicitPaused) return;
     ensureBackgroundAudioKeepAlive();
-    if (audio.paused && isPlaying) {
+    if (audio.paused && isPlaying && getBufferedAheadSec(audio) >= 1) {
       audio.play().catch(() => {});
     }
     scheduleLongTrackStallRecovery();
@@ -5947,10 +6610,23 @@ export function initMusicPlayer() {
 
   audio.addEventListener('error', async () => {
     if (isSilentHold || isUnlockingAudio || isSwitchingSource || activeEngine !== 'audio-el' || explicitPaused) return;
+    // If chunked MSE encountered a media error on a YouTube Bridge stream, gracefully fall back to native <audio src> once
+    if (mseState && activeAudioSourceUrl && !mseBypassUrls.has(activeAudioSourceUrl)) {
+      const bridgeUrl = activeAudioSourceUrl;
+      const resumeSec = getResumeSecondsForTrack(currentTrack);
+      mseBypassUrls.add(bridgeUrl);
+      destroyChunkedMse();
+      configureAudioCors(bridgeUrl);
+      audio.src = bridgeUrl;
+      audio.muted = isMuted;
+      audio.volume = isMuted ? 0 : volume;
+      startMountedNativePlayback(bridgeUrl, { startSeek: resumeSec });
+      return;
+    }
     const myEpoch = playbackEpoch;
     const failedTrack = currentTrack;
     const resumeSec = getResumeSecondsForTrack(failedTrack);
-    const failedSrc = failedTrack?.streamUrl || audio.currentSrc || audio.src || '';
+    const failedSrc = failedTrack?.streamUrl || activeAudioSourceUrl || audio.currentSrc || audio.src || '';
     const failedSource = failedTrack?.streamSource || '';
     recordAudioFailureForTrack(failedTrack, failedSrc, failedSource);
     if (failedTrack?.videoId) {

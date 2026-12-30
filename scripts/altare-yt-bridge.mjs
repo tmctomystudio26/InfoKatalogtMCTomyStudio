@@ -505,6 +505,73 @@ export function buildUpstreamRequestHeaders({
   return headers;
 }
 
+export const DEFAULT_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
+
+export function parseContentRangeTotal(contentRange = '') {
+  const m = /\/(\d+)\s*$/.exec(String(contentRange || '').trim());
+  return m ? Number.parseInt(m[1], 10) || 0 : 0;
+}
+
+/**
+ * Plans bounded HTTP Range fetches against GoogleVideo so open-ended requests (`bytes=0-`,
+ * `bytes=start-`, or missing Range) NEVER get throttled down to ~2.7 KB/s on long tracks.
+ */
+export function buildBridgeChunkRangePlan({
+  rangeHeader = '',
+  totalSize = 0,
+  chunkBytes = DEFAULT_STREAM_CHUNK_BYTES,
+} = {}) {
+  const safeChunk = Math.max(256 * 1024, Math.floor(Number(chunkBytes) || DEFAULT_STREAM_CHUNK_BYTES));
+  const total = Math.max(0, Math.floor(Number(totalSize) || 0));
+  const clean = String(rangeHeader || '').trim();
+
+  if (!clean) {
+    const end = total > 0 ? Math.min(safeChunk - 1, total - 1) : safeChunk - 1;
+    return { ok: true, mode: 'full-chunked', start: 0, end, chunkBytes: safeChunk };
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(clean);
+  if (!match || (!match[1] && !match[2])) {
+    return { ok: false, status: 416, reason: 'malformed-range' };
+  }
+
+  let start = 0;
+  let requestedEnd = -1;
+  if (!match[1] && match[2]) {
+    if (total <= 0) return { ok: false, status: 416, reason: 'suffix-unknown-total' };
+    const suffix = Number.parseInt(match[2], 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { ok: false, status: 416, reason: 'invalid-suffix' };
+    start = Math.max(0, total - suffix);
+    requestedEnd = total - 1;
+  } else {
+    start = Number.parseInt(match[1], 10);
+    if (!Number.isFinite(start) || start < 0) return { ok: false, status: 416, reason: 'invalid-start' };
+    if (match[2]) {
+      requestedEnd = Number.parseInt(match[2], 10);
+      if (!Number.isFinite(requestedEnd) || requestedEnd < start) {
+        return { ok: false, status: 416, reason: 'invalid-end' };
+      }
+    }
+  }
+
+  if (total > 0 && start >= total) {
+    return { ok: false, status: 416, reason: 'range-not-satisfiable' };
+  }
+
+  const maxChunkEnd = start + safeChunk - 1;
+  let end = requestedEnd >= 0 ? Math.min(requestedEnd, maxChunkEnd) : maxChunkEnd;
+  if (total > 0) end = Math.min(end, total - 1);
+
+  return {
+    ok: true,
+    mode: 'partial',
+    start,
+    end,
+    chunkBytes: safeChunk,
+    wasOpenEnded: requestedEnd < 0,
+  };
+}
+
 export function shouldRetryUpstream403({ status = 0, viaWarp = false } = {}) {
   if (viaWarp) return false;
   return status === 403 || status === 410;
@@ -1710,19 +1777,32 @@ export function createAltareYtBridgeServer(customConfig = {}) {
     stats.streamHits += 1;
     const rangeHeader = String(req.headers.range || '').trim();
     const isHead = req.method === 'HEAD';
+    const streamChunkBytes = Math.max(
+      256 * 1024,
+      Number(customConfig.streamChunkBytes) || DEFAULT_STREAM_CHUNK_BYTES
+    );
 
-    const fetchAudioWithRetry = async () => {
+    const rangePlan = buildBridgeChunkRangePlan({
+      rangeHeader,
+      chunkBytes: streamChunkBytes,
+    });
+    if (!rangePlan.ok) {
+      sendJson(res, rangePlan.status || 416, { ok: false, error: 'Range Not Satisfiable' }, corsOrigin);
+      return;
+    }
+
+    const fetchRangeWithRetry = async (targetRangeHeader, { method = 'GET' } = {}) => {
       let mediaUrl = await getCachedOrExtractAudioUrl(videoId);
       const doFetch = async (targetUrl, viaWarp = false) => {
         const ac = new AbortController();
         const abortUpstream = () => ac.abort();
         res.on('close', abortUpstream);
         try {
-          const headers = buildUpstreamRequestHeaders({ rangeHeader, viaWarp });
+          const headers = buildUpstreamRequestHeaders({ rangeHeader: targetRangeHeader, viaWarp });
           const upstream = await fetchUpstreamSmart(
             targetUrl,
             {
-              method: isHead ? 'HEAD' : 'GET',
+              method,
               headers,
               signal: ac.signal,
             },
@@ -1758,7 +1838,15 @@ export function createAltareYtBridgeServer(customConfig = {}) {
     };
 
     try {
-      const { upstream, abortUpstream } = await fetchAudioWithRetry();
+      // ALWAYS request bounded chunks (default 4 MB) from GoogleVideo so open-ended requests
+      // (`bytes=0-`, `bytes=start-`, or no Range) get unthrottled ~1.6-2.4 MB/s instead of ~2.7 KB/s.
+      const firstUpstreamRange = isHead
+        ? rangeHeader || 'bytes=0-0'
+        : `bytes=${rangePlan.start}-${rangePlan.end}`;
+      const firstAttempt = await fetchRangeWithRetry(firstUpstreamRange, {
+        method: isHead ? 'HEAD' : 'GET',
+      });
+      const { upstream, abortUpstream } = firstAttempt;
       if (!upstream.ok && upstream.status !== 206) {
         try {
           upstream.body?.cancel?.();
@@ -1776,17 +1864,26 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         return;
       }
 
+      const contentType = upstream.headers.get('content-type') || 'audio/mp4';
+      const contentRange = upstream.headers.get('content-range') || '';
+      const totalSize = parseContentRangeTotal(contentRange);
+      const isFullChunkedPump = !isHead && rangePlan.mode === 'full-chunked' && upstream.status === 206 && totalSize > 0;
+
       const outHeaders = buildBridgeCorsHeaders(corsOrigin, {
-        'Content-Type': upstream.headers.get('content-type') || 'audio/mp4',
-        'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
+        'Content-Type': contentType,
+        'Accept-Ranges': 'bytes',
         'Cache-Control': 'private, max-age=1800',
       });
-      const contentLength = upstream.headers.get('content-length');
-      const contentRange = upstream.headers.get('content-range');
-      if (contentLength) outHeaders['Content-Length'] = contentLength;
-      if (contentRange) outHeaders['Content-Range'] = contentRange;
-
-      res.writeHead(upstream.status, outHeaders);
+      const isFullHead = isHead && !rangeHeader && upstream.status === 206 && totalSize > 0;
+      if (isFullChunkedPump || isFullHead) {
+        outHeaders['Content-Length'] = String(totalSize);
+        res.writeHead(200, outHeaders);
+      } else {
+        const contentLength = upstream.headers.get('content-length');
+        if (contentLength) outHeaders['Content-Length'] = contentLength;
+        if (contentRange) outHeaders['Content-Range'] = contentRange;
+        res.writeHead(upstream.status, outHeaders);
+      }
 
       if (isHead || !upstream.body) {
         try {
@@ -1801,27 +1898,65 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
       stats.activeStreams += 1;
       let streamClosed = false;
+      let clientAborted = false;
       const finishActiveStream = () => {
         if (streamClosed) return;
         streamClosed = true;
         stats.activeStreams = Math.max(0, stats.activeStreams - 1);
       };
+      const onClientClose = () => {
+        clientAborted = true;
+        finishActiveStream();
+      };
+      res.on('close', onClientClose);
 
-      const nodeStream = Readable.fromWeb(upstream.body);
-      nodeStream.on('data', (chunk) => {
-        stats.bytesServedTotal += chunk.length || 0;
-      });
-      nodeStream.on('error', () => {
-        finishActiveStream();
-        res.off('close', abortUpstream);
-        if (!res.writableEnded) res.end();
-      });
-      nodeStream.on('end', () => {
-        finishActiveStream();
-        res.off('close', abortUpstream);
-      });
-      res.on('close', finishActiveStream);
-      nodeStream.pipe(res);
+      const pipeChunkStream = (bodyStream, cleanupAbort) =>
+        new Promise((resolve, reject) => {
+          const nodeStream = Readable.fromWeb(bodyStream);
+          let bytesRead = 0;
+          nodeStream.on('data', (chunk) => {
+            const len = chunk.length || 0;
+            bytesRead += len;
+            stats.bytesServedTotal += len;
+          });
+          nodeStream.on('error', (err) => {
+            res.off('close', cleanupAbort);
+            reject(err);
+          });
+          nodeStream.on('end', () => {
+            res.off('close', cleanupAbort);
+            resolve(bytesRead);
+          });
+          nodeStream.pipe(res, { end: false });
+        });
+
+      const firstChunkBytes = await pipeChunkStream(upstream.body, abortUpstream);
+      if (isFullChunkedPump && !clientAborted && !res.writableEnded) {
+        let cursor = rangePlan.start + firstChunkBytes;
+        while (cursor < totalSize && !clientAborted && !res.writableEnded) {
+          const nextEnd = Math.min(cursor + streamChunkBytes - 1, totalSize - 1);
+          const nextAttempt = await fetchRangeWithRetry(`bytes=${cursor}-${nextEnd}`, { method: 'GET' });
+          if (!nextAttempt.upstream.ok && nextAttempt.upstream.status !== 206) {
+            try {
+              nextAttempt.upstream.body?.cancel?.();
+            } catch {
+              // Ignore
+            }
+            res.off('close', nextAttempt.abortUpstream);
+            break;
+          }
+          if (!nextAttempt.upstream.body) {
+            res.off('close', nextAttempt.abortUpstream);
+            break;
+          }
+          const written = await pipeChunkStream(nextAttempt.upstream.body, nextAttempt.abortUpstream);
+          if (written <= 0) break;
+          cursor += written;
+        }
+      }
+      finishActiveStream();
+      res.off('close', onClientClose);
+      if (!res.writableEnded) res.end();
     } catch (err) {
       if (err?.name === 'AbortError' || res.writableEnded) return;
       appendLog('error', 'stream', `Gagal stream: ${err?.message || 'error'}`, { videoId });

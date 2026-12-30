@@ -2399,3 +2399,447 @@ export function shouldSuppressTransientLifecycleBurst({
   const now = Math.max(0, Number(nowMs) || 0);
   return last > 0 && now >= last && now - last < Math.max(0, Number(minGapMs) || 0);
 }
+
+/**
+ * Determines whether a YouTube Bridge stream URL should use chunked Range MSE playback
+ * to bypass GoogleVideo open-ended Range throttling (~2.7 KB/s -> ~1.6-2.4 MB/s).
+ * Enabled for ALL youtube-bridge tracks (not just duration >= 300s) because long 1h-3h
+ * tracks frequently report duration=0 in search metadata.
+ */
+export function shouldUseChunkedMseStream({
+  streamUrl = '',
+  canPlayMseMp4 = false,
+  isIosSafari = false,
+  bypassed = false,
+} = {}) {
+  if (bypassed || isIosSafari || !canPlayMseMp4) return false;
+  const clean = String(streamUrl || '').trim();
+  if (!clean || isHlsAudioStreamUrl(clean)) return false;
+  return isYoutubeBridgeStreamUrl(clean);
+}
+
+/**
+ * Reads an unsigned 32-bit big-endian integer from a Uint8Array.
+ */
+function readU32BE(bytes, offset) {
+  return (
+    ((bytes[offset] << 24) >>> 0) +
+    (bytes[offset + 1] << 16) +
+    (bytes[offset + 2] << 8) +
+    bytes[offset + 3]
+  ) >>> 0;
+}
+
+/**
+ * Reads an unsigned 64-bit big-endian integer as a safe JS Number.
+ */
+function readU64BE(bytes, offset) {
+  const hi = readU32BE(bytes, offset);
+  const lo = readU32BE(bytes, offset + 4);
+  return hi * 4294967296 + lo;
+}
+
+/**
+ * Reads a 4-character ASCII box type from a Uint8Array.
+ */
+function readBoxType(bytes, offset) {
+  return String.fromCharCode(
+    bytes[offset],
+    bytes[offset + 1],
+    bytes[offset + 2],
+    bytes[offset + 3]
+  );
+}
+
+/**
+ * Detects the AAC/audio codec string inside an ISO BMFF `moov` box (defaults to `mp4a.40.2`).
+ */
+function detectMp4AudioCodec(bytes, moovStart, moovEnd) {
+  let hasMp4a = false;
+  let hasOpus = false;
+  let hasFlac = false;
+  let objectTypeIndication = 0;
+
+  for (let i = moovStart; i + 4 <= moovEnd; i += 1) {
+    const b0 = bytes[i];
+    const b1 = bytes[i + 1];
+    const b2 = bytes[i + 2];
+    const b3 = bytes[i + 3];
+    // 'mp4a'
+    if (b0 === 0x6d && b1 === 0x70 && b2 === 0x34 && b3 === 0x61) {
+      hasMp4a = true;
+    }
+    // 'Opus'
+    if (b0 === 0x4f && b1 === 0x70 && b2 === 0x75 && b3 === 0x73) {
+      hasOpus = true;
+    }
+    // 'fLaC'
+    if (b0 === 0x66 && b1 === 0x4c && b2 === 0x61 && b3 === 0x43) {
+      hasFlac = true;
+    }
+    // 'esds' box -> locate DecoderConfigDescriptor tag (0x04)
+    if (b0 === 0x65 && b1 === 0x73 && b2 === 0x64 && b3 === 0x73 && i + 20 <= moovEnd) {
+      for (let j = i + 8; j + 2 < Math.min(moovEnd, i + 40); j += 1) {
+        if (bytes[j] === 0x04 && bytes[j + 1] > 0) {
+          // Skip optional 0x80 0x80 0x80 extended size bytes
+          let k = j + 1;
+          while (k < Math.min(moovEnd, j + 5) && (bytes[k] & 0x80) !== 0) k += 1;
+          if (k + 1 < moovEnd) {
+            objectTypeIndication = bytes[k + 1];
+          }
+          break;
+        }
+      }
+      // AudioSpecificConfig tag (0x05) inside esds gives exact AAC objectType (e.g. 2=LC, 5=HE-AAC)
+      for (let j = i + 12; j + 4 < Math.min(moovEnd, i + 64); j += 1) {
+        if (bytes[j] === 0x05) {
+          let k = j + 1;
+          while (k < Math.min(moovEnd, j + 5) && (bytes[k] & 0x80) !== 0) k += 1;
+          if (k + 1 < moovEnd) {
+            const ascByte0 = bytes[k + 1];
+            const audioObjectType = (ascByte0 >> 3) & 0x1f;
+            if (audioObjectType > 0 && objectTypeIndication === 0x40) {
+              return `mp4a.40.${audioObjectType}`;
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+  if (hasOpus) return 'opus';
+  if (hasFlac) return 'flac';
+  if (hasMp4a) return 'mp4a.40.2';
+  return '';
+}
+
+/**
+ * Parses ISO BMFF fragmented MP4 top-level `ftyp`, `moov`, and `sidx` boxes from a leading byte buffer.
+ * Returns `{ status: 'ok' | 'need-more' | 'unsupported', requiredBytes?, initEndByte?, mimeCodec?, timescale?, totalDurationSec?, segments? }`.
+ */
+export function parseIsoBmffInitAndSidx(inputBytes) {
+  const bytes =
+    inputBytes instanceof Uint8Array
+      ? inputBytes
+      : inputBytes instanceof ArrayBuffer
+        ? new Uint8Array(inputBytes)
+        : null;
+  if (!bytes || bytes.length < 16) {
+    return { status: 'need-more', requiredBytes: 65536 };
+  }
+
+  let offset = 0;
+  let hasFtyp = false;
+  let moovStart = -1;
+  let moovEnd = -1;
+  let sidxStart = -1;
+  let sidxEnd = -1;
+
+  while (offset + 8 <= bytes.length) {
+    let size = readU32BE(bytes, offset);
+    const type = readBoxType(bytes, offset + 4);
+    let headerSize = 8;
+    if (size === 1) {
+      if (offset + 16 > bytes.length) {
+        return { status: 'need-more', requiredBytes: offset + 65536 };
+      }
+      size = readU64BE(bytes, offset + 8);
+      headerSize = 16;
+    } else if (size === 0) {
+      return { status: 'unsupported', reason: 'unbounded-box' };
+    }
+    if (size < headerSize) {
+      return { status: 'unsupported', reason: 'invalid-box-size' };
+    }
+    const boxEnd = offset + size;
+
+    if (offset === 0 && type !== 'ftyp') {
+      return { status: 'unsupported', reason: 'not-iso-bmff' };
+    }
+    if (type === 'ftyp') {
+      hasFtyp = true;
+    } else if (type === 'moov') {
+      moovStart = offset;
+      moovEnd = boxEnd;
+      if (boxEnd > bytes.length) {
+        return { status: 'need-more', requiredBytes: boxEnd + 32768 };
+      }
+    } else if (type === 'sidx') {
+      sidxStart = offset;
+      sidxEnd = boxEnd;
+      if (boxEnd > bytes.length) {
+        return { status: 'need-more', requiredBytes: boxEnd };
+      }
+      break;
+    } else if (type === 'moof' || type === 'mdat') {
+      // Reached media data without finding sidx
+      return { status: 'unsupported', reason: 'missing-sidx' };
+    }
+
+    if (boxEnd > bytes.length) {
+      return { status: 'need-more', requiredBytes: boxEnd + 8192 };
+    }
+    offset = boxEnd;
+  }
+
+  if (!hasFtyp || moovStart < 0 || sidxStart < 0) {
+    return { status: 'need-more', requiredBytes: Math.max(bytes.length * 2, 65536) };
+  }
+
+  const codec = detectMp4AudioCodec(bytes, moovStart, moovEnd);
+  if (!codec || !codec.startsWith('mp4a')) {
+    return { status: 'unsupported', reason: `codec:${codec || 'unknown'}` };
+  }
+
+  // Parse sidx box (ISO/IEC 14496-12 §8.16.3)
+  const version = bytes[sidxStart + 8];
+  const timescale = readU32BE(bytes, sidxStart + 16);
+  if (!timescale || timescale <= 0) {
+    return { status: 'unsupported', reason: 'invalid-timescale' };
+  }
+  let pos = sidxStart + 20;
+  let earliestPresentationTime = 0;
+  let firstOffset = 0;
+  if (version === 0) {
+    if (pos + 12 > sidxEnd) return { status: 'unsupported', reason: 'truncated-sidx-v0' };
+    earliestPresentationTime = readU32BE(bytes, pos);
+    firstOffset = readU32BE(bytes, pos + 4);
+    pos += 8;
+  } else if (version === 1) {
+    if (pos + 20 > sidxEnd) return { status: 'unsupported', reason: 'truncated-sidx-v1' };
+    earliestPresentationTime = readU64BE(bytes, pos);
+    firstOffset = readU64BE(bytes, pos + 8);
+    pos += 16;
+  } else {
+    return { status: 'unsupported', reason: 'unknown-sidx-version' };
+  }
+  pos += 2; // reserved
+  const referenceCount = (bytes[pos] << 8) | bytes[pos + 1];
+  pos += 2;
+
+  if (referenceCount <= 0 || pos + referenceCount * 12 > sidxEnd) {
+    return { status: 'unsupported', reason: 'invalid-sidx-refs' };
+  }
+
+  const segments = [];
+  let cursorByte = sidxEnd + firstOffset;
+  let cursorTime = earliestPresentationTime;
+  for (let i = 0; i < referenceCount; i += 1) {
+    const typeAndSize = readU32BE(bytes, pos);
+    const referenceType = (typeAndSize >>> 31) & 1;
+    const refSize = typeAndSize & 0x7fffffff;
+    const subDur = readU32BE(bytes, pos + 4);
+    pos += 12;
+    if (referenceType === 1 || refSize <= 0) {
+      return { status: 'unsupported', reason: 'hierarchical-sidx' };
+    }
+    const startTimeSec = cursorTime / timescale;
+    const durationSec = subDur / timescale;
+    segments.push({
+      index: i,
+      startByte: cursorByte,
+      endByte: cursorByte + refSize - 1,
+      size: refSize,
+      startTimeSec,
+      durationSec,
+      endTimeSec: startTimeSec + durationSec,
+    });
+    cursorByte += refSize;
+    cursorTime += subDur;
+  }
+
+  return {
+    status: 'ok',
+    initEndByte: sidxEnd - 1,
+    dataStartByte: sidxEnd + firstOffset,
+    timescale,
+    codec,
+    mimeCodec: `audio/mp4; codecs="${codec}"`,
+    totalDurationSec: (cursorTime - earliestPresentationTime) / timescale,
+    totalBytes: cursorByte,
+    segments,
+  };
+}
+
+/**
+ * Binary-searches the `sidx` segment index containing `targetSec`.
+ */
+export function findSidxSegmentIndexForTime(segments = [], targetSec = 0) {
+  if (!Array.isArray(segments) || segments.length === 0) return 0;
+  const target = Math.max(0, Number(targetSec) || 0);
+  if (target <= segments[0].startTimeSec) return 0;
+  let lo = 0;
+  let hi = segments.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (segments[mid].startTimeSec <= target) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
+
+/**
+ * Groups consecutive `sidx` fragments into bounded HTTP Range batches (default 2 MB first burst,
+ * 4 MB steady-state chunks) aligned strictly to exact `moof`/`mdat` boundaries so GoogleVideo
+ * serves every batch at unthrottled ~1.6-2.4 MB/s speed with zero partial fragments.
+ */
+export function pickNextSidxBatch(
+  segments = [],
+  {
+    startIndex = 0,
+    targetBytes = 4 * 1024 * 1024,
+    maxBytes = 6 * 1024 * 1024,
+  } = {}
+) {
+  if (!Array.isArray(segments) || segments.length === 0) return null;
+  const startIdx = Math.max(0, Math.floor(Number(startIndex) || 0));
+  if (startIdx >= segments.length) return null;
+  const target = Math.max(256 * 1024, Number(targetBytes) || 4 * 1024 * 1024);
+  const cap = Math.max(target, Number(maxBytes) || 6 * 1024 * 1024);
+
+  let endIdx = startIdx;
+  let totalBytes = segments[startIdx].size;
+  while (endIdx + 1 < segments.length) {
+    const nextSize = segments[endIdx + 1].size;
+    if (totalBytes >= target) break;
+    if (totalBytes + nextSize > cap && totalBytes >= Math.min(target, 1024 * 1024)) break;
+    totalBytes += nextSize;
+    endIdx += 1;
+  }
+
+  return {
+    startIndex: startIdx,
+    endIndex: endIdx,
+    startByte: segments[startIdx].startByte,
+    endByte: segments[endIdx].endByte,
+    byteLength: totalBytes,
+    startTimeSec: segments[startIdx].startTimeSec,
+    endTimeSec: segments[endIdx].endTimeSec,
+    isLast: endIdx >= segments.length - 1,
+  };
+}
+
+/**
+ * Smart anti-thrash stall detector for HTML5 <audio> playback (especially 10m-3h tracks).
+ * Prevents resetting/destroying an actively downloading buffer during slow network moments
+ * and applies escalating backoff with a strict cap so tracks never stutter in an endless loop.
+ */
+export function computeNextStallRecoveryAction({
+  readyState = 0,
+  paused = false,
+  currentTime = 0,
+  bufferedAheadSec = 0,
+  prevCheckTime = 0,
+  prevBufferedEnd = 0,
+  elapsedSinceProgressMs = 0,
+  attempts = 0,
+  maxAttempts = 3,
+} = {}) {
+  const cur = Math.max(0, Number(currentTime) || 0);
+  const ahead = Math.max(0, Number(bufferedAheadSec) || 0);
+  const prevCur = Math.max(0, Number(prevCheckTime) || 0);
+  const prevBufEnd = Math.max(0, Number(prevBufferedEnd) || 0);
+  const bufEnd = cur + ahead;
+  const elapsed = Math.max(0, Number(elapsedSinceProgressMs) || 0);
+  const count = Math.max(0, Math.floor(Number(attempts) || 0));
+  const limit = Math.max(0, Math.floor(Number(maxAttempts) || 0));
+
+  // If playback time advanced or buffer grew meaningfully, leave the stream completely alone!
+  if (cur - prevCur >= 0.4 || bufEnd - prevBufEnd >= 1.5) {
+    return { action: 'wait', nextDelayMs: 6000, reason: 'progressing' };
+  }
+
+  // If enough audio is already buffered ahead, only nudge play() — NEVER destroy the buffer!
+  if (ahead >= 2.5 || (readyState >= 3 && ahead >= 1)) {
+    return {
+      action: paused ? 'nudge-play' : 'wait',
+      nextDelayMs: 4500,
+      reason: 'buffer-ready',
+    };
+  }
+
+  if (count >= limit) {
+    return { action: 'exhausted', nextDelayMs: 0, reason: 'max-attempts' };
+  }
+
+  const backoffSchedule = [8000, 16000, 30000];
+  const requiredWaitMs = backoffSchedule[Math.min(count, backoffSchedule.length - 1)];
+  if (elapsed < requiredWaitMs) {
+    return {
+      action: 'wait',
+      nextDelayMs: Math.max(2000, requiredWaitMs - elapsed),
+      reason: 'backoff-pending',
+    };
+  }
+
+  return {
+    action: 'refresh',
+    nextDelayMs: backoffSchedule[Math.min(count + 1, backoffSchedule.length - 1)],
+    reason: 'stalled-dry',
+  };
+}
+
+/**
+ * Computes a bounded HTTP Range chunk plan for server-side YouTube Bridge streaming
+ * so open-ended client requests (`bytes=0-`, `bytes=start-`, or missing Range) never get
+ * throttled by GoogleVideo down to ~2.7 KB/s.
+ */
+export function buildBridgeChunkRangePlan({
+  rangeHeader = '',
+  totalSize = 0,
+  chunkBytes = 4 * 1024 * 1024,
+} = {}) {
+  const safeChunk = Math.max(256 * 1024, Math.floor(Number(chunkBytes) || 4 * 1024 * 1024));
+  const total = Math.max(0, Math.floor(Number(totalSize) || 0));
+  const clean = String(rangeHeader || '').trim();
+
+  if (!clean) {
+    const end = total > 0 ? Math.min(safeChunk - 1, total - 1) : safeChunk - 1;
+    return { ok: true, mode: 'full-chunked', start: 0, end, chunkBytes: safeChunk };
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(clean);
+  if (!match || (!match[1] && !match[2])) {
+    return { ok: false, status: 416, reason: 'malformed-range' };
+  }
+
+  let start = 0;
+  let requestedEnd = -1;
+  if (!match[1] && match[2]) {
+    // Suffix byte range: bytes=-N
+    if (total <= 0) return { ok: false, status: 416, reason: 'suffix-unknown-total' };
+    const suffix = Number.parseInt(match[2], 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { ok: false, status: 416, reason: 'invalid-suffix' };
+    start = Math.max(0, total - suffix);
+    requestedEnd = total - 1;
+  } else {
+    start = Number.parseInt(match[1], 10);
+    if (!Number.isFinite(start) || start < 0) return { ok: false, status: 416, reason: 'invalid-start' };
+    if (match[2]) {
+      requestedEnd = Number.parseInt(match[2], 10);
+      if (!Number.isFinite(requestedEnd) || requestedEnd < start) {
+        return { ok: false, status: 416, reason: 'invalid-end' };
+      }
+    }
+  }
+
+  if (total > 0 && start >= total) {
+    return { ok: false, status: 416, reason: 'range-not-satisfiable' };
+  }
+
+  const maxChunkEnd = start + safeChunk - 1;
+  let end = requestedEnd >= 0 ? Math.min(requestedEnd, maxChunkEnd) : maxChunkEnd;
+  if (total > 0) end = Math.min(end, total - 1);
+
+  return {
+    ok: true,
+    mode: 'partial',
+    start,
+    end,
+    chunkBytes: safeChunk,
+    wasOpenEnded: requestedEnd < 0,
+  };
+}
