@@ -8,6 +8,10 @@ import {
   pickNextSidxBatch,
   shouldUseChunkedMseStream,
 } from './music-logic.js';
+import {
+  DEFAULT_YTDLP_TIMEOUT_MS,
+  extractRescuedAudioUrlFromError,
+} from '../scripts/altare-yt-bridge.mjs';
 
 function makeSyntheticFmp4Header({
   timescale = 44100,
@@ -262,3 +266,18 @@ test('buildBridgeChunkRangePlan caps open-ended requests to 4 MB chunks and reje
   assert.equal(pastEnd.ok, false);
   assert.equal(pastEnd.status, 416);
 });
+
+test('extractRescuedAudioUrlFromError rescues valid googlevideo videoplayback URLs and uses 30s default timeout', () => {
+  assert.equal(DEFAULT_YTDLP_TIMEOUT_MS, 30_000);
+
+  const validUrl =
+    'https://rr4---sn-u1npoc-51.googlevideo.com/videoplayback?expire=1798700000&itag=140&source=youtube';
+  assert.equal(
+    extractRescuedAudioUrlFromError({ stdout: `WARNING: some notice\n${validUrl}\n` }),
+    validUrl
+  );
+  assert.equal(extractRescuedAudioUrlFromError({ stdout: 'https://www.youtube.com/watch?v=abc12345678\n' }), '');
+  assert.equal(extractRescuedAudioUrlFromError({ stdout: '' }), '');
+  assert.equal(extractRescuedAudioUrlFromError(null), '');
+});
+

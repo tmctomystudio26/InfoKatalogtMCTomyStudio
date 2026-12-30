@@ -44,6 +44,7 @@ const MAX_HISTORY_SAMPLES = 60;
 const SAMPLE_INTERVAL_MS = 3000;
 const ADMIN_SIG_WINDOW_MS = 90_000;
 const MAX_LOG_FILE_BYTES = 256 * 1024;
+export const DEFAULT_YTDLP_TIMEOUT_MS = 30_000;
 const CRITICAL_YT_COOKIE_NAMES = [
   '__Secure-1PAPISID',
   '__Secure-3PAPISID',
@@ -596,6 +597,21 @@ export function extractYtDlpFailureText(err) {
   return sanitizeLogMessage(priorityLine);
 }
 
+/**
+ * Extracts a usable GoogleVideo audio URL from a yt-dlp error object's stdout
+ * when yt-dlp already printed the URL before exiting non-zero or timing out.
+ */
+export function extractRescuedAudioUrlFromError(err) {
+  const stdout = String(err?.stdout || '');
+  if (!stdout) return '';
+  return (
+    stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find((s) => /^https:\/\/[^/\s]*googlevideo\.com\/videoplayback\b/i.test(s)) || ''
+  );
+}
+
 export function classifyYtDlpError(rawError = '') {
   const detail = sanitizeLogMessage(rawError || 'Extraction failed');
   const lower = detail.toLowerCase();
@@ -1017,18 +1033,67 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
       const child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'pipe'] });
       const bodyPass = new PassThrough();
+      let bodyClosed = false;
       let headerBuf = Buffer.alloc(0);
       let headerDone = false;
       let settled = false;
       let stderrText = '';
 
-      const onAbort = () => {
+      const safeKillChild = () => {
         try {
-          child.kill('SIGTERM');
+          if (child.exitCode === null && !child.killed) {
+            child.kill('SIGTERM');
+          }
         } catch {
           // Ignore
         }
-        bodyPass.destroy();
+      };
+
+      const safeWriteBody = (data) => {
+        if (bodyClosed || bodyPass.destroyed || bodyPass.writableEnded || bodyPass.writableFinished) {
+          return false;
+        }
+        try {
+          bodyPass.write(data);
+          return true;
+        } catch {
+          bodyClosed = true;
+          return false;
+        }
+      };
+
+      const safeEndBody = () => {
+        if (bodyClosed || bodyPass.destroyed || bodyPass.writableEnded || bodyPass.writableFinished) {
+          return;
+        }
+        try {
+          bodyPass.end();
+        } catch {
+          bodyClosed = true;
+        }
+      };
+
+      const safeDestroyBody = (err) => {
+        if (bodyClosed || bodyPass.destroyed) return;
+        bodyClosed = true;
+        try {
+          bodyPass.destroy(err);
+        } catch {
+          // Ignore
+        }
+      };
+
+      bodyPass.on('error', () => {
+        bodyClosed = true;
+      });
+      bodyPass.on('close', () => {
+        bodyClosed = true;
+        safeKillChild();
+      });
+
+      const onAbort = () => {
+        safeKillChild();
+        safeDestroyBody();
         if (!settled) {
           settled = true;
           const abortErr = new Error('The operation was aborted');
@@ -1063,7 +1128,9 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
       child.stdout.on('data', (chunk) => {
         if (headerDone) {
-          bodyPass.write(chunk);
+          if (!safeWriteBody(chunk)) {
+            safeKillChild();
+          }
           return;
         }
         headerBuf = Buffer.concat([headerBuf, chunk]);
@@ -1074,7 +1141,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
               headerDone = true;
               settled = true;
               cleanupSignal();
-              child.kill('SIGTERM');
+              safeKillChild();
               reject(new Error('curl header block exceeded 64KB'));
             }
             return;
@@ -1092,7 +1159,9 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           settled = true;
           const webBody = method === 'HEAD' ? null : Readable.toWeb(bodyPass);
           if (method !== 'HEAD' && headerBuf.length > 0) {
-            bodyPass.write(headerBuf);
+            if (!safeWriteBody(headerBuf)) {
+              safeKillChild();
+            }
           }
           headerBuf = Buffer.alloc(0);
           resolve({
@@ -1102,14 +1171,14 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             body: webBody,
           });
           if (method === 'HEAD') {
-            bodyPass.end();
+            safeEndBody();
           }
         }
       });
 
       child.on('error', (err) => {
         cleanupSignal();
-        bodyPass.destroy(err);
+        safeDestroyBody(err);
         if (!settled) {
           settled = true;
           reject(err);
@@ -1122,10 +1191,10 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           settled = true;
           const detail = stderrText.trim() || `curl exited with code ${code}`;
           reject(new Error(detail));
-          bodyPass.destroy();
+          safeDestroyBody();
           return;
         }
-        bodyPass.end();
+        safeEndBody();
       });
     });
   }
@@ -1145,13 +1214,17 @@ export function createAltareYtBridgeServer(customConfig = {}) {
               .map((s) => s.trim())
               .find((s) => /^https:\/\//i.test(s));
 
+          const ytdlpTimeoutMs = Math.max(
+            15_000,
+            Number(customConfig.ytdlpTimeoutMs) || DEFAULT_YTDLP_TIMEOUT_MS
+          );
           let primaryErrText = '';
           if (masterCookiesPath) {
             try {
               const execRes = await withReadOnlyCookiesCopy(masterCookiesPath, async (scratchCookies) => {
                 const args = buildYtDlpExtractArgs(videoId, scratchCookies, { usePotAlways });
                 return execFileAsync(ytBin, args, {
-                  timeout: 15000,
+                  timeout: ytdlpTimeoutMs,
                   maxBuffer: 1024 * 1024,
                 });
               });
@@ -1163,6 +1236,13 @@ export function createAltareYtBridgeServer(customConfig = {}) {
               }
               primaryErrText = 'yt-dlp returned empty audio URL';
             } catch (err) {
+              const rescuedUrl = extractRescuedAudioUrlFromError(err);
+              if (rescuedUrl) {
+                fallbackAlertByVideoId.delete(videoId);
+                viaWarpByVideoId.set(videoId, false);
+                appendLog('info', 'extract', 'URL audio berhasil diselamatkan dari output yt-dlp', { videoId });
+                return rescuedUrl;
+              }
               primaryErrText = extractYtDlpFailureText(err);
             }
           } else {
@@ -1181,7 +1261,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
                   playerClient: 'tv_simply',
                 });
                 const warpRes = await execFileAsync(ytBin, warpArgs, {
-                  timeout: 15000,
+                  timeout: ytdlpTimeoutMs,
                   maxBuffer: 1024 * 1024,
                   env: { ...process.env, NO_PROXY: '127.0.0.1,localhost' },
                 });
@@ -1197,7 +1277,19 @@ export function createAltareYtBridgeServer(customConfig = {}) {
                   );
                   return warpLine;
                 }
-              } catch {
+              } catch (warpErr) {
+                const rescuedWarpUrl = extractRescuedAudioUrlFromError(warpErr);
+                if (rescuedWarpUrl) {
+                  fallbackAlertByVideoId.set(videoId, primaryClassified);
+                  viaWarpByVideoId.set(videoId, true);
+                  appendLog(
+                    'warn',
+                    'extract',
+                    `Cookies ditolak (${primaryClassified.code}), URL audio WARP berhasil diselamatkan`,
+                    { videoId }
+                  );
+                  return rescuedWarpUrl;
+                }
                 // Continue to direct anonymous fallback or preserve primary cookie error.
               }
             }
@@ -1205,7 +1297,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             if (masterCookiesPath) {
               try {
                 const anonRes = await execFileAsync(ytBin, buildYtDlpExtractArgs(videoId, '', { usePotAlways }), {
-                  timeout: 15000,
+                  timeout: ytdlpTimeoutMs,
                   maxBuffer: 1024 * 1024,
                 });
                 const anonLine = parseUrl(anonRes?.stdout);
@@ -1217,7 +1309,16 @@ export function createAltareYtBridgeServer(customConfig = {}) {
                   });
                   return anonLine;
                 }
-              } catch {
+              } catch (anonErr) {
+                const rescuedAnonUrl = extractRescuedAudioUrlFromError(anonErr);
+                if (rescuedAnonUrl) {
+                  fallbackAlertByVideoId.set(videoId, primaryClassified);
+                  viaWarpByVideoId.set(videoId, false);
+                  appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), URL fallback berhasil diselamatkan`, {
+                    videoId,
+                  });
+                  return rescuedAnonUrl;
+                }
                 // Preserve the primary cookie-rejection message so admin sees the real cause.
               }
             }
