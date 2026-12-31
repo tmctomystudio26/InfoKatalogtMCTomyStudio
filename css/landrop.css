@@ -6,11 +6,18 @@
   --ld-teal-border: color-mix(in srgb, #0d9488 38%, var(--border));
   display: flex;
   flex-direction: column;
-  gap: 0.9rem;
   width: 100%;
   max-width: 980px;
   margin: 0 auto;
-  padding-bottom: 5.5rem;
+  padding-bottom: calc(5.2rem + env(safe-area-inset-bottom));
+}
+
+.ld-shell-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  width: 100%;
+  min-width: 0;
 }
 
 :root[data-theme="dark"] .ld-shell {
@@ -58,24 +65,55 @@ body.ld-focus-lock #landrop-hub-mount {
   width: 100vw !important;
   height: 100dvh !important;
   margin: 0 !important;
-  padding: max(0.65rem, env(safe-area-inset-top)) max(0.8rem, env(safe-area-inset-right))
-    max(0.8rem, env(safe-area-inset-bottom)) max(0.8rem, env(safe-area-inset-left)) !important;
+  padding: max(0.85rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
+    max(0.95rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)) !important;
   background: var(--bg) !important;
   overflow-y: auto !important;
-  gap: 0.65rem;
+  overflow-x: hidden !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
 }
 
-.ld-shell.ld-is-fullscreen .ld-stage-wrap {
-  flex: 1 1 auto;
-  display: flex;
-  flex-direction: column;
+.ld-shell.ld-is-fullscreen .ld-shell-inner {
+  width: 100%;
+  max-width: 1040px;
+  margin: auto 0;
+  gap: 0.8rem;
+}
+
+.ld-shell.ld-is-fullscreen.is-screen-tab .ld-shell-inner {
+  max-width: 1320px;
+  height: 100%;
+  margin: 0;
   min-height: 0;
 }
 
+.ld-shell.ld-is-fullscreen .ld-top-bar,
+.ld-shell.ld-is-fullscreen .ld-peer-card,
+.ld-shell.ld-is-fullscreen .ld-work-tabs,
+.ld-shell.ld-is-fullscreen .ld-security-foot,
+.ld-shell.ld-is-fullscreen .ld-status-note {
+  flex-shrink: 0;
+}
+
+.ld-shell.ld-is-fullscreen .ld-stage-wrap {
+  flex: 1 1 0%;
+  display: flex;
+  flex-direction: column;
+  min-height: 240px;
+  overflow: hidden;
+}
+
+.ld-shell.ld-is-fullscreen .ld-stage-controls {
+  flex-shrink: 0;
+}
+
 .ld-shell.ld-is-fullscreen .ld-video-stage {
-  flex: 1 1 auto;
-  min-height: calc(100dvh - 175px);
+  flex: 1 1 0%;
+  min-height: 180px;
   max-height: none;
+  aspect-ratio: auto;
 }
 
 /* Pure Edge-to-Edge Video Stage Fullscreen (Upin & Ipin / Screen Preview) */
@@ -275,8 +313,10 @@ body.ld-focus-lock #landrop-hub-mount {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 0.36rem;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ld-icon-action:hover {
@@ -818,7 +858,8 @@ body.ld-focus-lock #landrop-hub-mount {
 .ld-video-stage {
   position: relative;
   width: 100%;
-  min-height: 290px;
+  aspect-ratio: 16 / 9;
+  min-height: 200px;
   max-height: 70vh;
   border-radius: 15px;
   overflow: hidden;
@@ -839,7 +880,7 @@ body.ld-focus-lock #landrop-hub-mount {
 .ld-video-el {
   width: 100%;
   height: 100%;
-  max-height: 70vh;
+  max-height: 100%;
   object-fit: contain;
   display: block;
 }
@@ -849,22 +890,24 @@ body.ld-focus-lock #landrop-hub-mount {
 }
 
 .ld-video-empty {
-  padding: 1.8rem 1.2rem;
+  padding: 1.25rem 1rem;
   text-align: center;
   color: #94a3b8;
   max-width: 420px;
+  max-height: 100%;
+  overflow-y: auto;
 }
 
 .ld-video-empty strong {
   display: block;
   color: #f8fafc;
-  font-size: 0.96rem;
-  margin-bottom: 0.35rem;
+  font-size: 0.92rem;
+  margin-bottom: 0.32rem;
 }
 
 .ld-video-empty p {
   margin: 0;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   line-height: 1.48;
 }
 
@@ -901,6 +944,10 @@ body.ld-focus-lock #landrop-hub-mount {
   transform: translate(-50%, -50%);
   pointer-events: none;
   z-index: 5;
+}
+
+.ld-laser-dot[hidden] {
+  display: none !important;
 }
 
 /* Compact Single-Row Floating Bottom HUD */
@@ -1060,8 +1107,54 @@ body.ld-focus-lock #landrop-hub-mount {
 }
 
 @media (max-width: 720px) {
+  .ld-shell {
+    padding-bottom: calc(6.8rem + env(safe-area-inset-bottom));
+  }
+  .ld-shell.ld-is-fullscreen {
+    padding: max(0.6rem, env(safe-area-inset-top)) max(0.65rem, env(safe-area-inset-right))
+      max(0.75rem, env(safe-area-inset-bottom)) max(0.65rem, env(safe-area-inset-left)) !important;
+  }
+  .ld-shell.ld-is-fullscreen .ld-shell-inner {
+    gap: 0.6rem;
+    margin: 0;
+  }
+  .ld-shell.ld-is-fullscreen.is-screen-tab .ld-shell-inner {
+    height: 100%;
+  }
+  .ld-shell-inner {
+    gap: 0.7rem;
+  }
+  .ld-card {
+    padding: 0.85rem 0.92rem;
+    border-radius: 16px;
+  }
+  .ld-top-bar {
+    padding: 0.72rem 0.85rem;
+    gap: 0.6rem;
+  }
+  .ld-top-actions {
+    width: 100%;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+    gap: 0.42rem;
+  }
+  .ld-mode-switch {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .ld-mode-btn {
+    flex: 1 1 0;
+    padding: 0.4rem 0.45rem;
+    font-size: 0.75rem;
+    text-align: center;
+  }
+  .ld-top-bar .ld-icon-action {
+    padding: 0.42rem 0.65rem;
+    font-size: 0.75rem;
+  }
   .ld-pair-grid {
     grid-template-columns: minmax(0, 1fr);
+    gap: 0.7rem;
   }
   .ld-host-layout {
     justify-content: center;
@@ -1071,10 +1164,45 @@ body.ld-focus-lock #landrop-hub-mount {
     height: 142px;
   }
   .ld-room-code {
-    font-size: 1.5rem;
+    font-size: 1.48rem;
+  }
+  .ld-peer-card {
+    padding: 0.72rem 0.82rem;
+    gap: 0.55rem;
+  }
+  .ld-peer-name {
+    font-size: 0.9rem;
+    white-space: normal;
+    line-height: 1.25;
+  }
+  .ld-stage-controls {
+    gap: 0.4rem;
+  }
+  .ld-stage-controls .ld-btn-row {
+    flex: 1 1 auto;
   }
   .ld-video-stage {
-    min-height: 220px;
+    min-height: 185px;
+    aspect-ratio: 16 / 10;
+  }
+  .ld-video-empty {
+    padding: 0.95rem 0.85rem;
+  }
+  .ld-video-empty strong {
+    font-size: 0.86rem;
+    margin-bottom: 0.25rem;
+  }
+  .ld-video-empty p {
+    font-size: 0.74rem;
+    line-height: 1.42;
+  }
+  .ld-work-tabs {
+    padding: 0.24rem;
+    gap: 0.2rem;
+  }
+  .ld-work-tab {
+    font-size: 0.72rem;
+    padding: 0.48rem 0.3rem;
   }
   /* Keep mobile HUD ultra-sleek & single-row: hide text labels on narrow phones */
   .ld-hud-lbl {
@@ -1089,5 +1217,13 @@ body.ld-focus-lock #landrop-hub-mount {
   .ld-sel-tile {
     padding: 0.62rem 0.25rem;
     font-size: 0.72rem;
+  }
+  .ld-security-foot {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 0.22rem;
+    font-size: 0.71rem;
+    padding: 0.25rem 0.4rem 0;
   }
 }

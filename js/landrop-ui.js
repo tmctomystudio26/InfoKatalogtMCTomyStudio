@@ -19,11 +19,11 @@ import {
   extractRoomCodeFromLocation,
   formatFileSize,
   normalizeRoomCode,
-} from './landrop-logic.js?v=163';
-import { createLanDropEngine } from './landrop-engine.js?v=163';
+} from './landrop-logic.js?v=164';
+import { createLanDropEngine } from './landrop-engine.js?v=164';
 
-const CSS_HREF = './css/landrop.css?v=163';
-const QR_MOD_PATH = './vendor/qrcode.min.js?v=163';
+const CSS_HREF = './css/landrop.css?v=164';
+const QR_MOD_PATH = './vendor/qrcode.min.js?v=164';
 
 const ICONS = {
   laptop: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/></svg>`,
@@ -223,6 +223,7 @@ export function createLanDropController({ onToast = () => {} } = {}) {
           if (!active) {
             state.autoplayAudioBlocked = false;
             state.remoteHasAudio = false;
+            clearLaser({ broadcast: false });
           }
           render();
         },
@@ -259,15 +260,11 @@ export function createLanDropController({ onToast = () => {} } = {}) {
         },
         onLaserPointer: ({ x, y, active }) => {
           if (!active) {
-            state.remoteLaser = null;
-          } else {
-            state.remoteLaser = { x, y };
-            clearTimeout(remoteLaserHideTimer);
-            remoteLaserHideTimer = setTimeout(() => {
-              state.remoteLaser = null;
-              updateLaserDot();
-            }, 1800);
+            clearLaser({ broadcast: false });
+            return;
           }
+          state.remoteLaser = { x, y };
+          scheduleLaserHide();
           updateLaserDot();
         },
       });
@@ -275,15 +272,40 @@ export function createLanDropController({ onToast = () => {} } = {}) {
     return engine;
   }
 
+  function scheduleLaserHide() {
+    clearTimeout(remoteLaserHideTimer);
+    remoteLaserHideTimer = setTimeout(() => {
+      state.remoteLaser = null;
+      updateLaserDot();
+    }, 1400);
+  }
+
+  function clearLaser({ broadcast = false } = {}) {
+    clearTimeout(remoteLaserHideTimer);
+    remoteLaserHideTimer = null;
+    state.remoteLaser = null;
+    updateLaserDot();
+    if (broadcast && engine && state.connState === 'connected') {
+      try {
+        engine.sendLaser(0, 0, false);
+      } catch {
+        // Ignore send errors on closed channel
+      }
+    }
+  }
+
   function updateLaserDot() {
     if (!mountEl) return;
     const dot = mountEl.querySelector('#ld-laser-dot');
     if (!dot) return;
-    if (!state.remoteLaser) {
+    const hasVideo = Boolean(state.remoteStream || state.localStream);
+    if (!state.remoteLaser || !hasVideo) {
       dot.hidden = true;
+      dot.style.display = 'none';
       return;
     }
     dot.hidden = false;
+    dot.style.display = '';
     dot.style.left = `${(state.remoteLaser.x * 100).toFixed(2)}%`;
     dot.style.top = `${(state.remoteLaser.y * 100).toFixed(2)}%`;
   }
@@ -355,7 +377,10 @@ export function createLanDropController({ onToast = () => {} } = {}) {
     const stage = mountEl.querySelector('#ld-video-stage');
     const anyFs = state.focusFullscreen || state.stageFullscreen;
 
-    if (shell) shell.classList.toggle('ld-is-fullscreen', state.focusFullscreen);
+    if (shell) {
+      shell.classList.toggle('ld-is-fullscreen', state.focusFullscreen);
+      shell.classList.toggle('is-screen-tab', state.connState === 'connected' && state.workTab === 'screen');
+    }
     if (stage) stage.classList.toggle('ld-stage-fullscreen', state.stageFullscreen);
     document.body.classList.toggle('ld-focus-lock', anyFs);
 
@@ -1084,6 +1109,8 @@ export function createLanDropController({ onToast = () => {} } = {}) {
     });
 
     mountEl.querySelector('#ld-disconnect')?.addEventListener('click', async () => {
+      clearLaser({ broadcast: false });
+      state.laserMode = false;
       await getEngine().disconnect();
       state.qrSvg = '';
       state.roomCode = '';
@@ -1110,7 +1137,12 @@ export function createLanDropController({ onToast = () => {} } = {}) {
 
     mountEl.querySelectorAll('[data-ld-work-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.workTab = btn.getAttribute('data-ld-work-tab') || 'files';
+        const nextTab = btn.getAttribute('data-ld-work-tab') || 'files';
+        if (nextTab !== 'screen') {
+          state.laserMode = false;
+          clearLaser({ broadcast: true });
+        }
+        state.workTab = nextTab;
         state.hudHidden = false;
         render();
         attachStreamElements();
@@ -1249,6 +1281,8 @@ export function createLanDropController({ onToast = () => {} } = {}) {
       }
     });
     mountEl.querySelector('#ld-stop-share')?.addEventListener('click', () => {
+      state.laserMode = false;
+      clearLaser({ broadcast: true });
       getEngine().stopLocalShare({ notify: true });
     });
 
@@ -1288,6 +1322,9 @@ export function createLanDropController({ onToast = () => {} } = {}) {
     });
     mountEl.querySelector('#ld-hud-laser')?.addEventListener('click', () => {
       state.laserMode = !state.laserMode;
+      if (!state.laserMode) {
+        clearLaser({ broadcast: true });
+      }
       syncHudInPlace();
     });
 
@@ -1301,22 +1338,35 @@ export function createLanDropController({ onToast = () => {} } = {}) {
         const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
         const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
         state.remoteLaser = { x, y };
+        scheduleLaserHide();
         updateLaserDot();
         getEngine().sendLaser(x, y, true);
       });
       stage.addEventListener('pointerdown', (e) => {
         if (e.target.closest?.('#ld-stage-hud, #ld-unmute-banner')) return;
         bumpHudActivity();
-        if (!state.laserMode) return;
+        if (!state.laserMode || (!state.remoteStream && !state.localStream)) return;
         const rect = stage.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
         const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
         const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
         state.remoteLaser = { x, y };
+        scheduleLaserHide();
         updateLaserDot();
         getEngine().sendLaser(x, y, true);
       });
+      stage.addEventListener('pointerup', (e) => {
+        if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+          clearLaser({ broadcast: true });
+        }
+      });
+      stage.addEventListener('pointercancel', () => {
+        clearLaser({ broadcast: true });
+      });
       stage.addEventListener('pointerleave', () => {
-        if (state.laserMode) getEngine().sendLaser(0, 0, false);
+        if (state.laserMode || state.remoteLaser) {
+          clearLaser({ broadcast: true });
+        }
       });
     }
 
@@ -1353,66 +1403,68 @@ export function createLanDropController({ onToast = () => {} } = {}) {
     const isRoomMissingErr = /tidak ditemukan|kedaluwarsa|berakhir|terjangkau/i.test(state.error);
 
     mountEl.innerHTML = `
-      <div class="ld-shell ${state.focusFullscreen ? 'ld-is-fullscreen' : ''}" id="ld-shell" data-testid="landrop-hub">
-        <div class="ld-card ld-top-bar">
-          <div class="ld-identity">
-            <div class="ld-device-avatar">${isMobileLabel(eng.deviceSummary) ? ICONS.phone : ICONS.laptop}</div>
-            <div class="ld-identity-text">
-              <div class="ld-alias-row">
-                <span class="ld-alias-name">${escapeHtml(alias.name)}</span>
-                <span class="ld-tag-chip">${escapeHtml(alias.tag)}</span>
-              </div>
-              <div class="ld-identity-sub">
-                <span class="ld-dot ${isConnected ? '' : state.connState === 'waiting' || state.connState === 'connecting' ? 'is-wait' : 'is-idle'}"></span>
-                <span>${escapeHtml(eng.deviceSummary)}</span>
-                <span>·</span>
-                <span class="ld-e2e-mini">E2E P2P</span>
+      <div class="ld-shell ${state.focusFullscreen ? 'ld-is-fullscreen' : ''} ${isConnected && state.workTab === 'screen' ? 'is-screen-tab' : ''}" id="ld-shell" data-testid="landrop-hub">
+        <div class="ld-shell-inner">
+          <div class="ld-card ld-top-bar">
+            <div class="ld-identity">
+              <div class="ld-device-avatar">${isMobileLabel(eng.deviceSummary) ? ICONS.phone : ICONS.laptop}</div>
+              <div class="ld-identity-text">
+                <div class="ld-alias-row">
+                  <span class="ld-alias-name">${escapeHtml(alias.name)}</span>
+                  <span class="ld-tag-chip">${escapeHtml(alias.tag)}</span>
+                </div>
+                <div class="ld-identity-sub">
+                  <span class="ld-dot ${isConnected ? '' : state.connState === 'waiting' || state.connState === 'connecting' ? 'is-wait' : 'is-idle'}"></span>
+                  <span>${escapeHtml(eng.deviceSummary)}</span>
+                  <span>·</span>
+                  <span class="ld-e2e-mini">E2E P2P</span>
+                </div>
               </div>
             </div>
+            <div class="ld-top-actions">
+              ${
+                !isConnected
+                  ? `
+                    <div class="ld-mode-switch" role="tablist" aria-label="Metode pairing">
+                      <button type="button" role="tab" class="ld-mode-btn ${state.pairTab === 'quick' ? 'is-active' : ''}" data-ld-pair-tab="quick" aria-selected="${state.pairTab === 'quick'}">Room &amp; QR</button>
+                      <button type="button" role="tab" class="ld-mode-btn ${state.pairTab === 'offline' ? 'is-active' : ''}" data-ld-pair-tab="offline" aria-selected="${state.pairTab === 'offline'}">Offline 0-Server</button>
+                    </div>
+                  `
+                  : ''
+              }
+              <button type="button" class="ld-icon-action" id="ld-toggle-fullscreen" data-testid="landrop-fullscreen-btn">
+                ${state.focusFullscreen ? ICONS.fsExit : ICONS.fsEnter}
+                <span>${state.focusFullscreen ? 'Keluar' : 'Fokus'}</span>
+              </button>
+            </div>
           </div>
-          <div class="ld-top-actions">
-            ${
-              !isConnected
-                ? `
-                  <div class="ld-mode-switch" role="tablist" aria-label="Metode pairing">
-                    <button type="button" role="tab" class="ld-mode-btn ${state.pairTab === 'quick' ? 'is-active' : ''}" data-ld-pair-tab="quick" aria-selected="${state.pairTab === 'quick'}">Room &amp; QR</button>
-                    <button type="button" role="tab" class="ld-mode-btn ${state.pairTab === 'offline' ? 'is-active' : ''}" data-ld-pair-tab="offline" aria-selected="${state.pairTab === 'offline'}">Offline 0-Server</button>
-                  </div>
-                `
-                : ''
-            }
-            <button type="button" class="ld-icon-action" id="ld-toggle-fullscreen" data-testid="landrop-fullscreen-btn">
-              ${state.focusFullscreen ? ICONS.fsExit : ICONS.fsEnter}
-              <span>${state.focusFullscreen ? 'Keluar' : 'Fokus'}</span>
-            </button>
+
+          ${
+            state.error
+              ? `
+                <div class="ld-status-note is-error" role="alert">
+                  <span>${escapeHtml(state.error)}</span>
+                  ${
+                    isRoomMissingErr && state.pairTab === 'quick'
+                      ? `<button type="button" class="ld-icon-action" id="ld-switch-offline">Pakai Offline 0-Server</button>`
+                      : ''
+                  }
+                </div>
+              `
+              : ''
+          }
+          ${
+            !state.error && state.statusMsg && !isConnected
+              ? `<div class="ld-status-note" role="status"><span>${escapeHtml(state.statusMsg)}</span></div>`
+              : ''
+          }
+
+          ${isConnected ? renderConnectedView() : renderPairingView()}
+
+          <div class="ld-security-foot">
+            <span>Langsung antar perangkat lewat Wi-Fi/hotspot tanpa disimpan di server.</span>
+            <span>Cocokkan kode 4 digit sebelum berbagi file sensitif.</span>
           </div>
-        </div>
-
-        ${
-          state.error
-            ? `
-              <div class="ld-status-note is-error" role="alert">
-                <span>${escapeHtml(state.error)}</span>
-                ${
-                  isRoomMissingErr && state.pairTab === 'quick'
-                    ? `<button type="button" class="ld-icon-action" id="ld-switch-offline">Pakai Offline 0-Server</button>`
-                    : ''
-                }
-              </div>
-            `
-            : ''
-        }
-        ${
-          !state.error && state.statusMsg && !isConnected
-            ? `<div class="ld-status-note" role="status"><span>${escapeHtml(state.statusMsg)}</span></div>`
-            : ''
-        }
-
-        ${isConnected ? renderConnectedView() : renderPairingView()}
-
-        <div class="ld-security-foot">
-          <span>Langsung antar perangkat lewat Wi-Fi/hotspot tanpa disimpan di server.</span>
-          <span>Cocokkan kode 4 digit sebelum berbagi file sensitif.</span>
         </div>
       </div>
     `;
