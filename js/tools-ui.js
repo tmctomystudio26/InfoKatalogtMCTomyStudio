@@ -74,7 +74,7 @@ const loadShortlinkMod = () => (_shortlinkMod ? Promise.resolve(_shortlinkMod) :
 const loadDonateMod = () => (_donateMod ? Promise.resolve(_donateMod) : import('./donate-ui.js?v=113').then((m) => (_donateMod = m)));
 const loadTempMailMod = () => (_tempMailMod ? Promise.resolve(_tempMailMod) : import('./tempmail-ui.js?v=158').then((m) => (_tempMailMod = m)));
 let _landropMod = null;
-const loadLandropMod = () => (_landropMod ? Promise.resolve(_landropMod) : import('./landrop-ui.js?v=164').then((m) => (_landropMod = m)));
+const loadLandropMod = () => (_landropMod ? Promise.resolve(_landropMod) : import('./landrop-ui.js?v=165').then((m) => (_landropMod = m)));
 
 function renderLazyLoadingCard(label = 'Utilitas') {
   return `

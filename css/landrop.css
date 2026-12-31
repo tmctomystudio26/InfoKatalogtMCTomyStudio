@@ -898,7 +898,7 @@ body.ld-focus-lock #landrop-hub-mount {
   overflow-y: auto;
 }
 
-.ld-video-empty strong {
+.ld-video-empty > strong {
   display: block;
   color: #f8fafc;
   font-size: 0.92rem;
@@ -1188,7 +1188,7 @@ body.ld-focus-lock #landrop-hub-mount {
   .ld-video-empty {
     padding: 0.95rem 0.85rem;
   }
-  .ld-video-empty strong {
+  .ld-video-empty > strong {
     font-size: 0.86rem;
     margin-bottom: 0.25rem;
   }

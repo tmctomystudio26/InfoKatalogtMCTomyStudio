@@ -22,7 +22,7 @@ import {
 } from './landrop-logic.js?v=164';
 import { createLanDropEngine } from './landrop-engine.js?v=164';
 
-const CSS_HREF = './css/landrop.css?v=164';
+const CSS_HREF = './css/landrop.css?v=165';
 const QR_MOD_PATH = './vendor/qrcode.min.js?v=164';
 
 const ICONS = {
