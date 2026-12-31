@@ -1,11 +1,11 @@
 /**
- * Manifest Drop — UI Controller (v163)
+ * Manifest Drop — UI Controller (v166)
  *
  * - LocalSend-inspired clean, airy light/dark UI with friendly device aliases
  * - 4-Tile Selection grid: Media, Teks, File, Folder
  * - Per-file icon progress list + Total Progress summary bar
  * - Full Tab/System Audio support on Screen Share (with autoplay unlock banner)
- * - Rock-solid Focus Fullscreen & Edge-to-Edge Video Stage Fullscreen (no DOM teardown)
+ * - Persistent Focus Fullscreen (immune to re-renders/pickers) & Video Stage Fullscreen
  * - Compact single-row mobile HUD (icon-first, never blocks video)
  * - Race-free Room & QR pairing + 1-click Offline 0-Server fallback
  */
@@ -19,11 +19,11 @@ import {
   extractRoomCodeFromLocation,
   formatFileSize,
   normalizeRoomCode,
-} from './landrop-logic.js?v=164';
-import { createLanDropEngine } from './landrop-engine.js?v=164';
+} from './landrop-logic.js?v=166';
+import { createLanDropEngine } from './landrop-engine.js?v=166';
 
-const CSS_HREF = './css/landrop.css?v=165';
-const QR_MOD_PATH = './vendor/qrcode.min.js?v=164';
+const CSS_HREF = './css/landrop.css?v=166';
+const QR_MOD_PATH = './vendor/qrcode.min.js?v=166';
 
 const ICONS = {
   laptop: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/></svg>`,
@@ -115,6 +115,7 @@ export function createLanDropController({ onToast = () => {} } = {}) {
   let qrScannerRaf = null;
   let hudIdleTimer = null;
   let remoteLaserHideTimer = null;
+  let nativeFsActiveForStage = false;
   let deepLinkChecked = false;
 
   const state = {
@@ -481,16 +482,15 @@ export function createLanDropController({ onToast = () => {} } = {}) {
   async function toggleFocusFullscreen(forceVal) {
     const next = typeof forceVal === 'boolean' ? forceVal : !state.focusFullscreen;
     state.focusFullscreen = next;
-    if (!next) state.stageFullscreen = false;
+    if (!next && state.stageFullscreen) {
+      state.stageFullscreen = false;
+      if (nativeFsActiveForStage) {
+        nativeFsActiveForStage = false;
+        await exitNativeFs();
+      }
+    }
     state.hudHidden = false;
     syncFullscreenClasses();
-
-    if (next) {
-      const shell = mountEl?.querySelector('#ld-shell');
-      await requestNativeFs(shell);
-    } else {
-      await exitNativeFs();
-    }
   }
 
   async function toggleStageFullscreen(forceVal) {
@@ -502,6 +502,7 @@ export function createLanDropController({ onToast = () => {} } = {}) {
     if (next) {
       const stage = mountEl?.querySelector('#ld-video-stage');
       const ok = await requestNativeFs(stage);
+      nativeFsActiveForStage = ok;
       if (!ok) {
         const vid = mountEl?.querySelector('#ld-remote-video');
         // iOS Safari native video fullscreen fallback when stage requestFullscreen isn't supported
@@ -515,17 +516,20 @@ export function createLanDropController({ onToast = () => {} } = {}) {
       }
       bumpHudActivity();
     } else {
+      nativeFsActiveForStage = false;
       await exitNativeFs();
     }
   }
 
   function handleNativeFullscreenChange() {
     const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-    if (!fsEl && (state.focusFullscreen || state.stageFullscreen)) {
-      state.focusFullscreen = false;
-      state.stageFullscreen = false;
-      state.hudHidden = false;
-      syncFullscreenClasses();
+    if (!fsEl && nativeFsActiveForStage) {
+      nativeFsActiveForStage = false;
+      if (state.stageFullscreen) {
+        state.stageFullscreen = false;
+        state.hudHidden = false;
+        syncFullscreenClasses();
+      }
     }
   }
 
@@ -762,19 +766,36 @@ export function createLanDropController({ onToast = () => {} } = {}) {
 
   function renderTransfersOnlyOrFull() {
     if (!mountEl) return;
-    const listWrap = mountEl.querySelector('#ld-transfer-list-wrap');
-    if (state.connState === 'connected' && state.workTab === 'files' && listWrap) {
-      listWrap.innerHTML = `
-        <div class="ld-transfer-list" id="ld-transfer-list">
-          ${
-            state.transfers.length > 0
-              ? state.transfers.map(renderTransferItem).join('')
-              : `<p class="ld-card-sub" style="text-align:center;margin-top:0.3rem;">Belum ada file yang dikirim atau diterima.</p>`
+    if (state.connState === 'connected') {
+      const pendingInCount = state.transfers.filter((t) => t.direction === 'in' && t.status === 'pending').length;
+      const filesTab = mountEl.querySelector('[data-ld-work-tab="files"]');
+      if (filesTab) {
+        let pill = filesTab.querySelector('.ld-count-pill');
+        if (pendingInCount > 0) {
+          if (!pill) {
+            pill = document.createElement('span');
+            pill.className = 'ld-count-pill';
+            filesTab.appendChild(pill);
           }
-        </div>
-        ${renderTotalProgressBar()}
-      `;
-      bindTransferButtons(listWrap);
+          pill.textContent = String(pendingInCount);
+        } else if (pill) {
+          pill.remove();
+        }
+      }
+      const listWrap = mountEl.querySelector('#ld-transfer-list-wrap');
+      if (state.workTab === 'files' && listWrap) {
+        listWrap.innerHTML = `
+          <div class="ld-transfer-list" id="ld-transfer-list">
+            ${
+              state.transfers.length > 0
+                ? state.transfers.map(renderTransferItem).join('')
+                : `<p class="ld-card-sub" style="text-align:center;margin-top:0.3rem;">Belum ada file yang dikirim atau diterima.</p>`
+            }
+          </div>
+          ${renderTotalProgressBar()}
+        `;
+        bindTransferButtons(listWrap);
+      }
       return;
     }
     render();
