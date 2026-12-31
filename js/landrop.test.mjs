@@ -6,9 +6,11 @@ import {
   handleLanSignalRequest,
 } from '../functions/api/lan-signal.js';
 import {
+  LANDROP_CONSTANTS,
   assessFileSafety,
   buildFileOfferFrame,
   buildLandropShareUrl,
+  classifyFileKind,
   computeSasCode,
   decodeCompactSignal,
   detectDeviceSummary,
@@ -17,10 +19,12 @@ import {
   formatEta,
   formatFileSize,
   formatTransferSpeed,
+  generateFriendlyAlias,
   generateRoomCode,
   isValidRoomCode,
   normalizeRoomCode,
   parseControlFrame,
+  preferOpusStereoSdp,
   sanitizeDisplayFileName,
 } from './landrop-logic.js';
 
@@ -80,8 +84,26 @@ test('landrop-logic room codes, file safety, sanitization, formatting, and SAS c
   assert.throws(() => decodeCompactSignal('INVALID'));
 
   assert.equal(parseControlFrame('{"type":"rtc-offer","sdp":"v=0"}')?.type, 'rtc-offer');
+  assert.equal(parseControlFrame('{"type":"audio-state","muted":false}')?.type, 'audio-state');
   assert.equal(parseControlFrame('{"type":"evil-cmd"}'), null);
   assert.equal(detectDeviceSummary({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1' }), 'iPhone · Safari');
+
+  assert.equal(LANDROP_CONSTANTS.roomTtlSec, 300);
+  const alias = generateFriendlyAlias();
+  assert.ok(alias.name.includes(' '));
+  assert.match(alias.tag, /^#\d{2}$/);
+  assert.equal(classifyFileKind('video.mp4', 'video/mp4'), 'video');
+  assert.equal(classifyFileKind('foto.png', 'image/png'), 'image');
+  assert.equal(classifyFileKind('lagu.mp3', 'audio/mpeg'), 'audio');
+  assert.equal(classifyFileKind('dokumen.pdf', 'application/pdf'), 'pdf');
+  assert.equal(classifyFileKind('app.apk', ''), 'app');
+
+  const rawOpusSdp = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n';
+  const tunedSdp = preferOpusStereoSdp(rawOpusSdp);
+  assert.match(tunedSdp, /stereo=1/);
+  assert.match(tunedSdp, /sprop-stereo=1/);
+  assert.match(tunedSdp, /maxaveragebitrate=128000/);
+  assert.equal(preferOpusStereoSdp('v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n'), 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n');
 
   const shareUrl = buildLandropShareUrl('ABC234');
   assert.equal(shareUrl, 'https://manifestudio.my.id/tools.html?tab=landrop&room=ABC234');
@@ -97,6 +119,8 @@ test('/api/lan-signal enforces CSRF, max 2 peers, token auth, offer/answer relay
   const healthJson = await health.json();
   assert.equal(healthJson.ok, true);
   assert.equal(healthJson.service, 'manifest-drop-signal');
+  assert.equal(healthJson.ttlSec, 300);
+  assert.ok(['kv', 'edge-cache', 'memory'].includes(healthJson.storage));
 
   // Cross-origin & missing CSRF rejected
   const badOrigin = await handleLanSignalRequest(makeSignalReq({ action: 'create', roomCode: 'ABC234' }, { origin: 'https://evil.example.com' }));
@@ -141,11 +165,12 @@ test('/api/lan-signal enforces CSRF, max 2 peers, token auth, offer/answer relay
   );
   assert.equal(offerRes.status, 200);
 
-  const guestPoll = await handleLanSignalRequest(makeSignalReq({ action: 'poll', roomCode: 'ABC234', token: joined.token }));
+  const guestPoll = await handleLanSignalRequest(makeSignalReq({ action: 'poll', roomCode: 'ABC234', token: joined.token, sinceSeq: 0 }));
   const guestPollJson = await guestPoll.json();
   assert.equal(guestPollJson.ok, true);
   assert.equal(guestPollJson.messages.length, 1);
   assert.equal(guestPollJson.messages[0].signal.type, 'offer');
+  assert.ok(guestPollJson.lastSeq >= 1);
 
   // Leave immediately wipes room
   const leaveRes = await handleLanSignalRequest(makeSignalReq({ action: 'leave', roomCode: 'ABC234', token: created.token }));

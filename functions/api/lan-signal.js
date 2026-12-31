@@ -3,23 +3,30 @@
  *
  * Ephemeral, strictly isolated WebRTC signaling relay for Manifest Drop (P2P).
  * - Never touches STORE_ACCESS_KV, TEMPMAIL_DB, or admin sessions.
- * - Never receives, relays, or stores any files or screen video frames.
- * - Rooms auto-expire after 120 seconds and are wiped immediately on `leave`.
+ * - Never receives, relays, or stores any files or screen video/audio frames.
+ * - Rooms auto-expire after 300 seconds (5 min) and are wiped immediately on `leave`.
+ * - Storage hierarchy for reliability:
+ *     1. `env.LAN_SIGNAL_KV` (global multi-region KV if bound)
+ *     2. Cloudflare `caches.default` (shared across all isolates in the same PoP,
+ *        using race-free per-message immutable keys)
+ *     3. In-memory Map fallback (local dev / Node unit tests)
  * - Enforces same-origin CSRF header, per-IP rate limiting, 16 KB payload cap,
  *   per-peer secret tokens, and a hard max of 2 participants (host + guest).
  */
 
-const ROOM_TTL_SEC = 120;
+const ROOM_TTL_SEC = 300;
 const MAX_PAYLOAD_BYTES = 16_384;
-const MAX_QUEUE_MESSAGES = 48;
+const MAX_QUEUE_MESSAGES = 64;
+const MAX_POLL_BATCH = 32;
 const MAX_ROOMS_IN_MEMORY = 600;
 const RATE_WINDOW_MS = 60_000;
-const RATE_MAX_REQUESTS = 140;
+const RATE_MAX_REQUESTS = 240;
 const CSRF_HEADER = 'x-requested-with';
 const CSRF_VALUE = 'Manifestudio-Drop';
 const ROOM_CODE_RE = /^[A-HJ-NP-Z2-9]{6,8}$/;
 const TOKEN_RE = /^[a-f0-9]{24,64}$/;
 const ALLOWED_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'reject', 'bye']);
+const CACHE_ORIGIN = 'https://lan-signal.manifestudio.internal';
 
 const memRooms = new Map();
 const memRateLimits = new Map();
@@ -30,6 +37,17 @@ const NO_STORE_HEADERS = {
   'Expires': '0',
   'X-Content-Type-Options': 'nosniff',
 };
+
+function getEdgeCache() {
+  try {
+    if (typeof caches !== 'undefined' && caches && caches.default) {
+      return caches.default;
+    }
+  } catch {
+    // Not available in Node tests
+  }
+  return null;
+}
 
 function jsonRes(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
@@ -110,7 +128,7 @@ function sanitizeLabel(raw, fallback = 'Perangkat') {
   const cleaned = String(raw || '')
     .replace(/[\u0000-\u001f\u007f<>]/g, '')
     .trim()
-    .slice(0, 48);
+    .slice(0, 64);
   return cleaned || fallback;
 }
 
@@ -141,6 +159,43 @@ function validateSignalPayload(raw) {
   return { type };
 }
 
+// --- Edge Cache Helpers (race-free immutable keys per room event) ---
+function cacheReq(path) {
+  return new Request(`${CACHE_ORIGIN}${path}`, { method: 'GET' });
+}
+
+async function cachePutJson(edgeCache, path, data, ttlSec = ROOM_TTL_SEC) {
+  if (!edgeCache) return;
+  const res = new Response(JSON.stringify(data), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': `public, max-age=${Math.max(30, ttlSec)}`,
+    },
+  });
+  await edgeCache.put(cacheReq(path), res);
+}
+
+async function cacheGetJson(edgeCache, path) {
+  if (!edgeCache) return null;
+  const hit = await edgeCache.match(cacheReq(path));
+  if (!hit) return null;
+  try {
+    return await hit.json();
+  } catch {
+    return null;
+  }
+}
+
+async function cacheDel(edgeCache, path) {
+  if (!edgeCache) return;
+  try {
+    await edgeCache.delete(cacheReq(path));
+  } catch {
+    // Ignore delete miss
+  }
+}
+
 function kvKey(code) {
   return `room:${code}`;
 }
@@ -152,6 +207,27 @@ async function readRoom(env, code) {
     if (!raw || raw.expiresAt <= ts) return null;
     return raw;
   }
+
+  const edgeCache = getEdgeCache();
+  if (edgeCache) {
+    const closed = await cacheGetJson(edgeCache, `/v2/${code}/closed`);
+    if (closed) {
+      memRooms.delete(code);
+      return null;
+    }
+    const meta = await cacheGetJson(edgeCache, `/v2/${code}/meta`);
+    if (meta && meta.expiresAt > ts) {
+      const join = await cacheGetJson(edgeCache, `/v2/${code}/join`);
+      return {
+        ...meta,
+        guestToken: join?.guestToken || null,
+        guestLabel: join?.guestLabel || null,
+        expiresAt: Math.max(meta.expiresAt, join?.expiresAt || 0),
+        _viaEdgeCache: true,
+      };
+    }
+  }
+
   purgeExpiredMemory(ts);
   const room = memRooms.get(code);
   if (!room || room.expiresAt <= ts) {
@@ -161,20 +237,137 @@ async function readRoom(env, code) {
   return room;
 }
 
-async function writeRoom(env, code, room) {
+async function writeRoomMeta(env, code, room) {
   if (env?.LAN_SIGNAL_KV) {
     await env.LAN_SIGNAL_KV.put(kvKey(code), JSON.stringify(room), {
       expirationTtl: Math.max(60, room.expiresAt - nowSec()),
     });
     return;
   }
+  const edgeCache = getEdgeCache();
+  if (edgeCache) {
+    await cacheDel(edgeCache, `/v2/${code}/closed`);
+    await cachePutJson(edgeCache, `/v2/${code}/meta`, {
+      code: room.code,
+      createdAt: room.createdAt,
+      expiresAt: room.expiresAt,
+      hostToken: room.hostToken,
+      hostLabel: room.hostLabel,
+    }, ROOM_TTL_SEC);
+  }
   memRooms.set(code, room);
+}
+
+async function writeRoomJoin(env, code, room, guestToken, guestLabel, expiresAt) {
+  if (env?.LAN_SIGNAL_KV) {
+    room.guestToken = guestToken;
+    room.guestLabel = guestLabel;
+    room.expiresAt = expiresAt;
+    await env.LAN_SIGNAL_KV.put(kvKey(code), JSON.stringify(room), {
+      expirationTtl: Math.max(60, expiresAt - nowSec()),
+    });
+    return;
+  }
+  const edgeCache = getEdgeCache();
+  if (edgeCache) {
+    await cachePutJson(edgeCache, `/v2/${code}/join`, {
+      guestToken,
+      guestLabel,
+      expiresAt,
+    }, ROOM_TTL_SEC);
+  }
+  const mem = memRooms.get(code);
+  if (mem) {
+    mem.guestToken = guestToken;
+    mem.guestLabel = guestLabel;
+    mem.expiresAt = expiresAt;
+  } else {
+    memRooms.set(code, { ...room, guestToken, guestLabel, expiresAt });
+  }
+}
+
+async function appendSignalMessage(env, code, room, fromRole, signal, clientSeq, ts) {
+  const toRole = fromRole === 'host' ? 'guest' : 'host';
+  if (env?.LAN_SIGNAL_KV) {
+    const targetInbox = toRole === 'guest' ? room.guestInbox : room.hostInbox;
+    room.seq = (room.seq || 0) + 1;
+    targetInbox.push({ id: room.seq, from: fromRole, signal, at: ts });
+    if (targetInbox.length > MAX_QUEUE_MESSAGES) {
+      targetInbox.splice(0, targetInbox.length - MAX_QUEUE_MESSAGES);
+    }
+    room.expiresAt = ts + ROOM_TTL_SEC;
+    await env.LAN_SIGNAL_KV.put(kvKey(code), JSON.stringify(room), {
+      expirationTtl: Math.max(60, room.expiresAt - nowSec()),
+    });
+    return room.seq;
+  }
+
+  const edgeCache = getEdgeCache();
+  if (edgeCache && Number.isFinite(clientSeq) && clientSeq >= 1 && clientSeq <= MAX_QUEUE_MESSAGES * 4) {
+    const msgId = Math.floor(clientSeq);
+    const entry = { id: msgId, from: fromRole, signal, at: ts };
+    await cachePutJson(edgeCache, `/v2/${code}/msg/${fromRole}/${msgId}`, entry, ROOM_TTL_SEC);
+    return msgId;
+  }
+
+  // Fallback for Node unit tests / non-sequential callers
+  const targetInbox = toRole === 'guest' ? room.guestInbox : room.hostInbox;
+  if (Array.isArray(targetInbox)) {
+    room.seq = (room.seq || 0) + 1;
+    targetInbox.push({ id: room.seq, from: fromRole, signal, at: ts });
+    if (targetInbox.length > MAX_QUEUE_MESSAGES) {
+      targetInbox.splice(0, targetInbox.length - MAX_QUEUE_MESSAGES);
+    }
+    room.expiresAt = ts + ROOM_TTL_SEC;
+    memRooms.set(code, room);
+    return room.seq;
+  }
+  return 0;
+}
+
+async function readPendingMessages(env, code, room, forRole, sinceSeq = 0) {
+  const fromRole = forRole === 'host' ? 'guest' : 'host';
+  if (env?.LAN_SIGNAL_KV) {
+    const inbox = forRole === 'host' ? room.hostInbox : room.guestInbox;
+    const drained = inbox.splice(0, inbox.length);
+    if (drained.length > 0) {
+      await env.LAN_SIGNAL_KV.put(kvKey(code), JSON.stringify(room), {
+        expirationTtl: Math.max(60, room.expiresAt - nowSec()),
+      });
+    }
+    return { messages: drained, lastSeq: drained.length ? drained[drained.length - 1].id : sinceSeq };
+  }
+
+  const edgeCache = getEdgeCache();
+  if (edgeCache) {
+    const start = Math.max(1, Math.floor(Number(sinceSeq) || 0) + 1);
+    const out = [];
+    for (let i = 0; i < MAX_POLL_BATCH; i += 1) {
+      const seq = start + i;
+      const msg = await cacheGetJson(edgeCache, `/v2/${code}/msg/${fromRole}/${seq}`);
+      if (!msg) break;
+      out.push(msg);
+    }
+    const lastSeq = out.length > 0 ? out[out.length - 1].id : Math.max(0, Math.floor(Number(sinceSeq) || 0));
+    return { messages: out, lastSeq };
+  }
+
+  const inbox = forRole === 'host' ? room.hostInbox : room.guestInbox;
+  if (!Array.isArray(inbox)) return { messages: [], lastSeq: sinceSeq };
+  const drained = inbox.splice(0, inbox.length);
+  return { messages: drained, lastSeq: drained.length ? drained[drained.length - 1].id : sinceSeq };
 }
 
 async function deleteRoom(env, code) {
   if (env?.LAN_SIGNAL_KV) {
     await env.LAN_SIGNAL_KV.delete(kvKey(code));
     return;
+  }
+  const edgeCache = getEdgeCache();
+  if (edgeCache) {
+    await cachePutJson(edgeCache, `/v2/${code}/closed`, { closed: true, at: nowSec() }, 120);
+    await cacheDel(edgeCache, `/v2/${code}/meta`);
+    await cacheDel(edgeCache, `/v2/${code}/join`);
   }
   memRooms.delete(code);
 }
@@ -197,10 +390,11 @@ export async function handleLanSignalRequest(request, env = {}) {
   }
 
   if (method === 'GET') {
+    const storage = env?.LAN_SIGNAL_KV ? 'kv' : getEdgeCache() ? 'edge-cache' : 'memory';
     return jsonRes({
       ok: true,
       service: 'manifest-drop-signal',
-      storage: env?.LAN_SIGNAL_KV ? 'kv' : 'memory',
+      storage,
       ttlSec: ROOM_TTL_SEC,
       maxPayloadBytes: MAX_PAYLOAD_BYTES,
     });
@@ -269,7 +463,7 @@ export async function handleLanSignalRequest(request, env = {}) {
       guestInbox: [],
       seq: 0,
     };
-    await writeRoom(env, roomCode, room);
+    await writeRoomMeta(env, roomCode, room);
     return jsonRes({
       ok: true,
       roomCode,
@@ -289,17 +483,16 @@ export async function handleLanSignalRequest(request, env = {}) {
       return jsonRes({ ok: false, error: 'Room sudah penuh (maksimal 2 perangkat).' }, 409);
     }
     const guestToken = randomHex(16);
-    room.guestToken = guestToken;
-    room.guestLabel = sanitizeLabel(body?.label, 'Tamu');
-    room.expiresAt = ts + ROOM_TTL_SEC;
-    await writeRoom(env, roomCode, room);
+    const guestLabel = sanitizeLabel(body?.label, 'Tamu');
+    const expiresAt = ts + ROOM_TTL_SEC;
+    await writeRoomJoin(env, roomCode, room, guestToken, guestLabel, expiresAt);
     return jsonRes({
       ok: true,
       roomCode,
       role: 'guest',
       token: guestToken,
       peerLabel: room.hostLabel,
-      expiresAt: room.expiresAt,
+      expiresAt,
     });
   }
 
@@ -319,29 +512,21 @@ export async function handleLanSignalRequest(request, env = {}) {
     if (!signal) {
       return jsonRes({ ok: false, error: 'Payload sinyal WebRTC tidak valid.' }, 400);
     }
-    const targetInbox = role === 'host' ? room.guestInbox : room.hostInbox;
-    room.seq += 1;
-    targetInbox.push({ id: room.seq, from: role, signal, at: ts });
-    if (targetInbox.length > MAX_QUEUE_MESSAGES) {
-      targetInbox.splice(0, targetInbox.length - MAX_QUEUE_MESSAGES);
-    }
-    room.expiresAt = ts + ROOM_TTL_SEC;
-    await writeRoom(env, roomCode, room);
-    return jsonRes({ ok: true, id: room.seq });
+    const clientSeq = Number(body?.seq);
+    const id = await appendSignalMessage(env, roomCode, room, role, signal, clientSeq, ts);
+    return jsonRes({ ok: true, id });
   }
 
   if (action === 'poll') {
-    const inbox = role === 'host' ? room.hostInbox : room.guestInbox;
-    const drained = inbox.splice(0, inbox.length);
-    if (drained.length > 0) {
-      await writeRoom(env, roomCode, room);
-    }
+    const sinceSeq = Number(body?.sinceSeq) || 0;
+    const { messages, lastSeq } = await readPendingMessages(env, roomCode, room, role, sinceSeq);
     return jsonRes({
       ok: true,
       role,
       peerJoined: Boolean(role === 'host' ? room.guestToken : room.hostToken),
       peerLabel: role === 'host' ? room.guestLabel : room.hostLabel,
-      messages: drained,
+      messages,
+      lastSeq,
       expiresAt: room.expiresAt,
     });
   }

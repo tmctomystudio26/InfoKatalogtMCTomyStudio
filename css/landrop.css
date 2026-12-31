@@ -1,59 +1,116 @@
-/* Manifest Drop — P2P Local File Transfer & Screen Preview (Native Light & Dark Theme) */
+/* Manifest Drop — LocalSend-inspired Clean P2P UI (Native Light & Dark Theme) */
 
 .ld-shell {
+  --ld-teal: #0d9488;
+  --ld-teal-soft: color-mix(in srgb, #0d9488 12%, transparent);
+  --ld-teal-border: color-mix(in srgb, #0d9488 38%, var(--border));
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: 0.9rem;
   width: 100%;
-  max-width: 1120px;
+  max-width: 980px;
   margin: 0 auto;
-  padding-bottom: 2.5rem;
+  padding-bottom: 5.5rem;
 }
 
-/* True Focus Fullscreen Mode — hides page chrome across desktop & iOS Safari */
+:root[data-theme="dark"] .ld-shell {
+  --ld-teal: #2dd4bf;
+  --ld-teal-soft: rgba(45, 212, 191, 0.13);
+  --ld-teal-border: rgba(45, 212, 191, 0.34);
+}
+
+/* =========================================================================
+   TRUE FOCUS FULLSCREEN & VIDEO FULLSCREEN (Zero DOM tear-down, iOS safe)
+   ========================================================================= */
+body.ld-focus-lock {
+  overflow: hidden !important;
+  overscroll-behavior: none;
+}
+
+body.ld-focus-lock .site-header,
+body.ld-focus-lock .site-footer,
+body.ld-focus-lock #site-footer,
+body.ld-focus-lock .bottom-nav,
+body.ld-focus-lock .fcs-root,
+body.ld-focus-lock .music-fab,
+body.ld-focus-lock .music-fab-btn,
+body.ld-focus-lock .tool-detail-header,
+body.ld-focus-lock .tool-breadcrumb-bar {
+  display: none !important;
+}
+
+body.ld-focus-lock main,
+body.ld-focus-lock #tool-detail-view,
+body.ld-focus-lock .tool-panel,
+body.ld-focus-lock #landrop-hub-mount {
+  transform: none !important;
+  filter: none !important;
+  contain: none !important;
+  overflow: visible !important;
+  z-index: auto !important;
+}
+
 .ld-shell.ld-is-fullscreen {
-  position: fixed;
-  inset: 0;
-  z-index: 9999;
-  max-width: none;
-  width: 100vw;
-  height: 100dvh;
-  margin: 0;
-  padding: max(0.75rem, env(safe-area-inset-top)) max(0.9rem, env(safe-area-inset-right))
-    max(0.9rem, env(safe-area-inset-bottom)) max(0.9rem, env(safe-area-inset-left));
-  background: var(--bg);
-  overflow-y: auto;
-  gap: 0.75rem;
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 2147483000 !important;
+  max-width: none !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  margin: 0 !important;
+  padding: max(0.65rem, env(safe-area-inset-top)) max(0.8rem, env(safe-area-inset-right))
+    max(0.8rem, env(safe-area-inset-bottom)) max(0.8rem, env(safe-area-inset-left)) !important;
+  background: var(--bg) !important;
+  overflow-y: auto !important;
+  gap: 0.65rem;
 }
 
 .ld-shell.ld-is-fullscreen .ld-stage-wrap {
   flex: 1 1 auto;
-  min-height: calc(100dvh - 180px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .ld-shell.ld-is-fullscreen .ld-video-stage {
-  height: 100%;
-  min-height: calc(100dvh - 200px);
+  flex: 1 1 auto;
+  min-height: calc(100dvh - 175px);
+  max-height: none;
 }
 
-body.ld-focus-lock {
-  overflow: hidden !important;
+/* Pure Edge-to-Edge Video Stage Fullscreen (Upin & Ipin / Screen Preview) */
+.ld-video-stage.ld-stage-fullscreen,
+.ld-video-stage:fullscreen,
+.ld-video-stage:-webkit-full-screen {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 2147483500 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  max-width: none !important;
+  max-height: none !important;
+  border-radius: 0 !important;
+  border: 0 !important;
+  margin: 0 !important;
+  background: #000000 !important;
 }
 
-body.ld-focus-lock .site-header,
-body.ld-focus-lock .studio-bottom-nav,
-body.ld-focus-lock .mobile-bottom-nav,
-body.ld-focus-lock .fcs-root,
-body.ld-focus-lock .music-fab,
-body.ld-focus-lock #music-floating-btn {
-  display: none !important;
+.ld-video-stage.ld-stage-fullscreen .ld-video-el,
+.ld-video-stage:fullscreen .ld-video-el,
+.ld-video-stage:-webkit-full-screen .ld-video-el {
+  width: 100% !important;
+  height: 100% !important;
+  max-height: 100dvh !important;
 }
 
+/* =========================================================================
+   CARDS & HEADER IDENTITY
+   ========================================================================= */
 .ld-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 1.15rem 1.25rem;
+  border-radius: 18px;
+  padding: 1rem 1.15rem;
   box-shadow: var(--shadow-card);
 }
 
@@ -62,53 +119,103 @@ body.ld-focus-lock #music-floating-btn {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.65rem;
+  padding: 0.78rem 1rem;
 }
 
 .ld-identity {
   display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.ld-device-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: var(--ld-teal-soft);
+  color: var(--ld-teal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border: 1px solid var(--ld-teal-border);
+}
+
+.ld-identity-text {
+  min-width: 0;
+}
+
+.ld-alias-row {
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.6rem;
+  gap: 0.4rem;
 }
 
-.ld-device-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  padding: 0.38rem 0.72rem;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--surface-elevated);
+.ld-alias-name {
+  font-size: 0.94rem;
+  font-weight: 700;
   color: var(--ink);
-  font-size: 0.82rem;
-  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.ld-e2e-badge {
+.ld-tag-chip {
+  font-family: var(--font-mono, monospace);
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.1rem 0.42rem;
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.ld-e2e-mini {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--ld-teal);
+}
+
+.ld-sas-chip {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
-  padding: 0.35rem 0.68rem;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--success, #10b981) 38%, var(--border));
-  background: color-mix(in srgb, var(--success, #10b981) 12%, transparent);
-  color: var(--success, #10b981);
-  font-size: 0.76rem;
+  gap: 0.3rem;
+  padding: 0.18rem 0.5rem;
+  border-radius: 7px;
+  background: var(--ld-teal-soft);
+  border: 1px solid var(--ld-teal-border);
+  color: var(--ld-teal);
+  font-family: var(--font-mono, monospace);
+  font-size: 0.72rem;
   font-weight: 700;
 }
 
+.ld-identity-sub {
+  font-size: 0.76rem;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.12rem;
+}
+
 .ld-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 999px;
-  background: var(--success, #10b981);
+  background: var(--ld-teal);
   display: inline-block;
   flex-shrink: 0;
 }
 
 .ld-dot.is-wait {
-  background: var(--warning, #f59e0b);
+  background: #f59e0b;
   animation: ldPulse 1.4s ease-in-out infinite;
 }
 
@@ -118,23 +225,23 @@ body.ld-focus-lock #music-floating-btn {
 
 @keyframes ldPulse {
   0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.85); }
+  50% { opacity: 0.4; transform: scale(0.82); }
 }
 
 .ld-top-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.42rem;
 }
 
 .ld-mode-switch {
   display: inline-flex;
-  padding: 0.25rem;
-  border-radius: 12px;
+  padding: 0.22rem;
+  border-radius: 11px;
   border: 1px solid var(--border);
   background: var(--surface-elevated);
-  gap: 0.25rem;
+  gap: 0.2rem;
 }
 
 .ld-mode-btn {
@@ -142,44 +249,61 @@ body.ld-focus-lock #music-floating-btn {
   border: 0;
   background: transparent;
   color: var(--muted);
-  font-size: 0.82rem;
+  font-size: 0.78rem;
   font-weight: 600;
-  padding: 0.46rem 0.88rem;
-  border-radius: 9px;
+  padding: 0.4rem 0.76rem;
+  border-radius: 8px;
   cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease;
+  transition: background 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
 }
 
 .ld-mode-btn.is-active {
-  background: var(--accent, #2563eb);
-  color: #fff;
+  background: #0d9488;
+  color: #ffffff;
 }
 
+.ld-icon-action {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--ink);
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.44rem 0.72rem;
+  border-radius: 10px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36rem;
+  white-space: nowrap;
+}
+
+.ld-icon-action:hover {
+  border-color: var(--ld-teal-border);
+  background: var(--ld-teal-soft);
+}
+
+/* =========================================================================
+   PAIRING CARDS (Clean LocalSend aesthetic)
+   ========================================================================= */
 .ld-pair-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
-}
-
-.ld-card-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 0.75rem;
-  margin-bottom: 0.85rem;
+  gap: 0.9rem;
 }
 
 .ld-card-title {
   margin: 0;
-  font-size: 1.02rem;
+  font-size: 0.98rem;
   font-weight: 700;
   color: var(--ink);
 }
 
 .ld-card-sub {
-  margin: 0.28rem 0 0;
-  font-size: 0.83rem;
-  line-height: 1.48;
+  margin: 0.25rem 0 0;
+  font-size: 0.81rem;
+  line-height: 1.46;
   color: var(--muted);
 }
 
@@ -187,12 +311,13 @@ body.ld-focus-lock #music-floating-btn {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 1rem;
+  gap: 0.95rem;
+  margin-top: 0.85rem;
 }
 
 .ld-qr-box {
-  width: 158px;
-  height: 158px;
+  width: 150px;
+  height: 150px;
   border-radius: 14px;
   background: #ffffff;
   border: 1px solid var(--border);
@@ -201,7 +326,7 @@ body.ld-focus-lock #music-floating-btn {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
 }
 
 .ld-qr-box svg {
@@ -211,22 +336,22 @@ body.ld-focus-lock #music-floating-btn {
 }
 
 .ld-code-panel {
-  flex: 1 1 200px;
+  flex: 1 1 190px;
   display: flex;
   flex-direction: column;
-  gap: 0.65rem;
+  gap: 0.58rem;
 }
 
 .ld-room-code {
   font-family: var(--font-mono, monospace);
-  font-size: 1.85rem;
+  font-size: 1.72rem;
   font-weight: 800;
-  letter-spacing: 0.18em;
+  letter-spacing: 0.16em;
   color: var(--ink);
-  padding: 0.45rem 0.75rem;
+  padding: 0.44rem 0.7rem;
   border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--surface-elevated);
+  border: 1px solid var(--ld-teal-border);
+  background: var(--ld-teal-soft);
   text-align: center;
   user-select: all;
 }
@@ -234,24 +359,57 @@ body.ld-focus-lock #music-floating-btn {
 .ld-btn-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.ld-btn-teal {
+  appearance: none;
+  border: 0;
+  border-radius: 11px;
+  padding: 0.62rem 1rem;
+  background: #0d9488;
+  color: #ffffff;
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  transition: filter 0.15s ease, transform 0.12s ease;
+}
+
+.ld-btn-teal:hover {
+  filter: brightness(1.08);
+}
+
+.ld-btn-teal:active {
+  transform: scale(0.98);
+}
+
+.ld-btn-teal.is-sm {
+  padding: 0.42rem 0.78rem;
+  font-size: 0.79rem;
+  border-radius: 9px;
 }
 
 .ld-join-form {
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
+  gap: 0.68rem;
+  margin-top: 0.85rem;
 }
 
 .ld-code-input {
   width: 100%;
   font-family: var(--font-mono, monospace);
-  font-size: 1.25rem;
+  font-size: 1.24rem;
   font-weight: 700;
   letter-spacing: 0.18em;
   text-transform: uppercase;
   text-align: center;
-  padding: 0.68rem 0.85rem;
+  padding: 0.66rem 0.8rem;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--surface-elevated);
@@ -260,8 +418,8 @@ body.ld-focus-lock #music-floating-btn {
 }
 
 .ld-code-input:focus {
-  border-color: var(--accent, #2563eb);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #2563eb) 22%, transparent);
+  border-color: #0d9488;
+  box-shadow: 0 0 0 3px var(--ld-teal-soft);
 }
 
 .ld-scanner-box {
@@ -271,6 +429,7 @@ body.ld-focus-lock #music-floating-btn {
   border: 1px solid var(--border);
   background: #020617;
   aspect-ratio: 4 / 3;
+  margin-top: 0.75rem;
 }
 
 .ld-scanner-video {
@@ -282,18 +441,18 @@ body.ld-focus-lock #music-floating-btn {
 
 .ld-scanner-close {
   position: absolute;
-  top: 0.55rem;
-  right: 0.55rem;
+  top: 0.5rem;
+  right: 0.5rem;
 }
 
 .ld-textarea {
   width: 100%;
-  min-height: 92px;
+  min-height: 86px;
   resize: vertical;
   font-family: var(--font-mono, monospace);
   font-size: 0.78rem;
   padding: 0.65rem 0.75rem;
-  border-radius: 10px;
+  border-radius: 11px;
   border: 1px solid var(--border);
   background: var(--surface-elevated);
   color: var(--ink);
@@ -301,102 +460,194 @@ body.ld-focus-lock #music-floating-btn {
 }
 
 .ld-textarea:focus {
-  border-color: var(--accent, #2563eb);
+  border-color: #0d9488;
 }
 
-.ld-sas-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.34rem 0.68rem;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 42%, var(--border));
-  background: color-mix(in srgb, var(--accent, #2563eb) 10%, transparent);
-  color: var(--ink);
-  font-family: var(--font-mono, monospace);
-  font-size: 0.8rem;
+/* =========================================================================
+   CONNECTED WORKSPACE — LocalSend-style Selection Tiles & Device Card
+   ========================================================================= */
+.ld-selection-label {
+  font-size: 0.76rem;
   font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 0.55rem;
 }
 
-.ld-work-tabs {
+.ld-selection-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+
+.ld-sel-tile {
+  appearance: none;
+  border: 1px solid var(--ld-teal-border);
+  background: var(--ld-teal-soft);
+  color: var(--ink);
+  border-radius: 14px;
+  padding: 0.72rem 0.4rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.34rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.ld-sel-tile svg {
+  color: var(--ld-teal);
+}
+
+.ld-sel-tile:hover {
+  background: color-mix(in srgb, #0d9488 22%, transparent);
+  transform: translateY(-1px);
+}
+
+.ld-sel-tile:active {
+  transform: scale(0.97);
+}
+
+/* Connected peer card (LocalSend Cute Avocado style) */
+.ld-peer-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.85rem 1rem;
+  border-radius: 15px;
+  border: 1px solid var(--ld-teal-border);
+  background: var(--ld-teal-soft);
+}
+
+.ld-peer-left {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.ld-peer-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ld-teal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border: 1px solid var(--ld-teal-border);
+}
+
+.ld-peer-name {
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ld-peer-badges {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.4rem;
-  padding: 0.3rem;
-  border-radius: 13px;
+  gap: 0.32rem;
+  margin-top: 0.22rem;
+}
+
+/* Clean Section Tabs */
+.ld-work-tabs {
+  display: flex;
+  gap: 0.3rem;
+  padding: 0.28rem;
+  border-radius: 14px;
   border: 1px solid var(--border);
   background: var(--surface);
 }
 
 .ld-work-tab {
-  flex: 1 1 120px;
+  flex: 1 1 0;
   appearance: none;
   border: 0;
   background: transparent;
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: 0.8rem;
   font-weight: 700;
-  padding: 0.62rem 0.85rem;
+  padding: 0.56rem 0.5rem;
   border-radius: 10px;
   cursor: pointer;
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 0.4rem;
-  transition: background 0.16s ease, color 0.16s ease;
+  gap: 0.2rem;
+  position: relative;
+  transition: background 0.15s ease, color 0.15s ease;
 }
 
 .ld-work-tab.is-active {
-  background: var(--accent, #2563eb);
-  color: #fff;
+  background: var(--ld-teal-soft);
+  color: var(--ld-teal);
+}
+
+.ld-tab-dot {
+  position: absolute;
+  top: 0.4rem;
+  right: 0.55rem;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ld-teal);
 }
 
 .ld-count-pill {
-  font-size: 0.72rem;
-  font-weight: 800;
-  padding: 0.1rem 0.42rem;
+  position: absolute;
+  top: 0.25rem;
+  right: 0.4rem;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 0.3rem;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.22);
+  background: #0d9488;
+  color: #fff;
+  font-size: 0.65rem;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
+/* Dropzone */
 .ld-dropzone {
   position: relative;
-  border: 2px dashed color-mix(in srgb, var(--accent, #2563eb) 48%, var(--border));
-  border-radius: 16px;
-  padding: 1.75rem 1.25rem;
+  border: 1.5px dashed var(--ld-teal-border);
+  border-radius: 14px;
+  padding: 1.1rem 1rem;
   text-align: center;
-  background: color-mix(in srgb, var(--accent, #2563eb) 5%, var(--surface-elevated));
+  background: var(--surface-elevated);
   cursor: pointer;
-  transition: border-color 0.18s ease, background 0.18s ease, transform 0.16s ease;
+  margin-top: 0.75rem;
+  transition: border-color 0.16s ease, background 0.16s ease;
 }
 
 .ld-dropzone.is-dragover {
-  border-color: var(--accent, #2563eb);
-  background: color-mix(in srgb, var(--accent, #2563eb) 14%, var(--surface-elevated));
-  transform: scale(1.005);
-}
-
-.ld-dropzone-icon {
-  width: 48px;
-  height: 48px;
-  margin: 0 auto 0.65rem;
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--accent, #2563eb) 16%, transparent);
-  color: var(--accent, #2563eb);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  border-color: #0d9488;
+  background: var(--ld-teal-soft);
 }
 
 .ld-dropzone strong {
   display: block;
-  font-size: 0.96rem;
+  font-size: 0.88rem;
   color: var(--ink);
-  margin-bottom: 0.28rem;
 }
 
 .ld-dropzone span {
-  font-size: 0.82rem;
+  font-size: 0.76rem;
   color: var(--muted);
 }
 
@@ -408,67 +659,94 @@ body.ld-focus-lock #music-floating-btn {
   pointer-events: none;
 }
 
+/* File Transfer List (LocalSend clean rows + icons) */
 .ld-transfer-list {
   display: flex;
   flex-direction: column;
-  gap: 0.65rem;
-  margin-top: 1rem;
+  gap: 0.52rem;
+  margin-top: 0.85rem;
 }
 
 .ld-transfer-item {
   border: 1px solid var(--border);
   border-radius: 13px;
-  padding: 0.8rem 0.95rem;
+  padding: 0.72rem 0.85rem;
   background: var(--surface-elevated);
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
+  gap: 0.45rem;
 }
 
 .ld-transfer-item.is-risk {
-  border-color: color-mix(in srgb, var(--warning, #f59e0b) 60%, var(--border));
-  background: color-mix(in srgb, var(--warning, #f59e0b) 8%, var(--surface-elevated));
+  border-color: color-mix(in srgb, #f59e0b 55%, var(--border));
+  background: color-mix(in srgb, #f59e0b 7%, var(--surface-elevated));
 }
 
 .ld-transfer-head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
+  gap: 0.72rem;
+}
+
+.ld-file-icon-box {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--ld-teal-soft);
+  color: var(--ld-teal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ld-file-icon-box.is-risk {
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+  color: #f59e0b;
+}
+
+.ld-transfer-info {
+  min-width: 0;
+  flex: 1;
 }
 
 .ld-transfer-name {
-  font-size: 0.88rem;
+  font-size: 0.85rem;
   font-weight: 700;
   color: var(--ink);
-  word-break: break-all;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ld-transfer-meta {
-  font-size: 0.78rem;
+  font-size: 0.74rem;
   color: var(--muted);
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
+  gap: 0.35rem;
   align-items: center;
+  margin-top: 0.12rem;
+}
+
+.ld-done-label {
+  color: var(--ld-teal);
+  font-weight: 700;
 }
 
 .ld-risk-tag {
   display: inline-flex;
-  align-items: center;
-  gap: 0.28rem;
-  padding: 0.16rem 0.5rem;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--warning, #f59e0b) 18%, transparent);
-  color: var(--warning, #f59e0b);
-  font-size: 0.72rem;
+  padding: 0.1rem 0.42rem;
+  border-radius: 6px;
+  background: color-mix(in srgb, #f59e0b 18%, transparent);
+  color: #f59e0b;
+  font-size: 0.68rem;
   font-weight: 700;
 }
 
 .ld-progress-track {
   width: 100%;
-  height: 7px;
+  height: 6px;
   border-radius: 999px;
   background: var(--border);
   overflow: hidden;
@@ -477,14 +755,37 @@ body.ld-focus-lock #music-floating-btn {
 .ld-progress-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #06b6d4, #2563eb);
+  background: linear-gradient(90deg, #0d9488, #06b6d4);
   transition: width 0.14s linear;
 }
 
+.ld-total-progress {
+  margin-top: 0.85rem;
+  padding: 0.78rem 0.9rem;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.ld-total-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+/* =========================================================================
+   SCREEN PREVIEW STAGE & SLEEK SINGLE-ROW HUD (No covering video on mobile!)
+   ========================================================================= */
 .ld-stage-wrap {
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
+  gap: 0.65rem;
 }
 
 .ld-stage-controls {
@@ -492,15 +793,34 @@ body.ld-focus-lock #music-floating-btn {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
+  gap: 0.48rem;
+}
+
+.ld-audio-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.34rem;
+  padding: 0.3rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  border: 1px solid var(--ld-teal-border);
+  background: var(--ld-teal-soft);
+  color: var(--ld-teal);
+}
+
+.ld-audio-pill.is-muted {
+  border-color: color-mix(in srgb, #f59e0b 45%, var(--border));
+  background: color-mix(in srgb, #f59e0b 10%, transparent);
+  color: #f59e0b;
 }
 
 .ld-video-stage {
   position: relative;
   width: 100%;
-  min-height: 360px;
-  max-height: 72vh;
-  border-radius: 16px;
+  min-height: 290px;
+  max-height: 70vh;
+  border-radius: 15px;
   overflow: hidden;
   border: 1px solid var(--border);
   background: #020617;
@@ -508,23 +828,20 @@ body.ld-focus-lock #music-floating-btn {
   align-items: center;
   justify-content: center;
   user-select: none;
-  touch-action: none;
+  touch-action: manipulation;
 }
 
 .ld-video-stage.is-laser {
   cursor: crosshair;
+  touch-action: none;
 }
 
 .ld-video-el {
   width: 100%;
   height: 100%;
-  max-height: 72vh;
+  max-height: 70vh;
   object-fit: contain;
   display: block;
-}
-
-.ld-shell.ld-is-fullscreen .ld-video-el {
-  max-height: calc(100dvh - 180px);
 }
 
 .ld-video-el.is-cover {
@@ -532,7 +849,7 @@ body.ld-focus-lock #music-floating-btn {
 }
 
 .ld-video-empty {
-  padding: 2rem 1.25rem;
+  padding: 1.8rem 1.2rem;
   text-align: center;
   color: #94a3b8;
   max-width: 420px;
@@ -541,14 +858,36 @@ body.ld-focus-lock #music-floating-btn {
 .ld-video-empty strong {
   display: block;
   color: #f8fafc;
-  font-size: 1rem;
-  margin-bottom: 0.4rem;
+  font-size: 0.96rem;
+  margin-bottom: 0.35rem;
 }
 
 .ld-video-empty p {
   margin: 0;
-  font-size: 0.84rem;
-  line-height: 1.5;
+  font-size: 0.8rem;
+  line-height: 1.48;
+}
+
+.ld-unmute-banner {
+  position: absolute;
+  top: 0.7rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  appearance: none;
+  border: 1px solid rgba(45, 212, 191, 0.75);
+  background: rgba(15, 23, 42, 0.9);
+  color: #f8fafc;
+  padding: 0.48rem 0.9rem;
+  border-radius: 999px;
+  font-size: 0.79rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  white-space: nowrap;
 }
 
 .ld-laser-dot {
@@ -556,80 +895,113 @@ body.ld-focus-lock #music-floating-btn {
   width: 18px;
   height: 18px;
   border-radius: 999px;
-  background: rgba(34, 211, 238, 0.92);
+  background: rgba(45, 212, 191, 0.95);
   border: 2px solid #fff;
-  box-shadow: 0 0 18px rgba(34, 211, 238, 0.95), 0 0 36px rgba(37, 99, 235, 0.7);
+  box-shadow: 0 0 18px rgba(45, 212, 191, 0.95), 0 0 32px rgba(13, 148, 136, 0.75);
   transform: translate(-50%, -50%);
   pointer-events: none;
   z-index: 5;
 }
 
+/* Compact Single-Row Floating Bottom HUD */
 .ld-stage-hud {
   position: absolute;
-  left: 0.75rem;
-  right: 0.75rem;
-  bottom: 0.75rem;
+  left: 50%;
+  bottom: 0.55rem;
+  transform: translateX(-50%);
+  max-width: calc(100% - 0.9rem);
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.5rem 0.65rem;
-  border-radius: 12px;
+  gap: 0.28rem;
+  padding: 0.3rem 0.38rem;
+  border-radius: 999px;
   background: rgba(2, 6, 23, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   color: #f8fafc;
-  z-index: 6;
-  transition: opacity 0.25s ease;
+  z-index: 7;
+  overflow-x: auto;
+  scrollbar-width: none;
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.ld-stage-hud::-webkit-scrollbar {
+  display: none;
 }
 
 .ld-video-stage.is-hud-hidden .ld-stage-hud {
   opacity: 0;
   pointer-events: none;
+  transform: translateX(-50%) translateY(8px);
 }
 
 .ld-hud-btn {
   appearance: none;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  background: rgba(15, 23, 42, 0.7);
-  color: #f8fafc;
-  font-size: 0.78rem;
+  border: 0;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 0.74rem;
   font-weight: 600;
-  padding: 0.38rem 0.72rem;
-  border-radius: 8px;
+  padding: 0.38rem 0.58rem;
+  border-radius: 999px;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.ld-hud-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
 }
 
 .ld-hud-btn.is-active {
-  background: #06b6d4;
-  border-color: #67e8f9;
-  color: #020617;
+  background: #0d9488;
+  color: #ffffff;
 }
 
+.ld-hud-btn.is-warn {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+}
+
+.ld-hud-sep {
+  width: 1px;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.18);
+  flex-shrink: 0;
+}
+
+/* =========================================================================
+   TEXT SHARE & STATUS BANNERS
+   ========================================================================= */
 .ld-text-composer {
   display: flex;
   flex-direction: column;
-  gap: 0.6rem;
+  gap: 0.58rem;
 }
 
 .ld-text-feed {
   display: flex;
   flex-direction: column;
-  gap: 0.55rem;
-  margin-top: 0.9rem;
+  gap: 0.5rem;
+  margin-top: 0.85rem;
 }
 
 .ld-text-msg {
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 0.72rem 0.88rem;
+  padding: 0.68rem 0.85rem;
   background: var(--surface-elevated);
 }
 
 .ld-text-msg.is-self {
-  border-color: color-mix(in srgb, var(--accent, #2563eb) 42%, var(--border));
-  background: color-mix(in srgb, var(--accent, #2563eb) 9%, var(--surface-elevated));
+  border-color: var(--ld-teal-border);
+  background: var(--ld-teal-soft);
 }
 
 .ld-text-msg-head {
@@ -637,34 +1009,43 @@ body.ld-focus-lock #music-floating-btn {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  font-size: 0.75rem;
+  font-size: 0.74rem;
   color: var(--muted);
-  margin-bottom: 0.35rem;
+  margin-bottom: 0.3rem;
 }
 
 .ld-text-body {
   margin: 0;
-  font-size: 0.88rem;
-  line-height: 1.5;
+  font-size: 0.86rem;
+  line-height: 1.48;
   color: var(--ink);
   white-space: pre-wrap;
   word-break: break-word;
 }
 
 .ld-status-note {
-  padding: 0.72rem 0.9rem;
-  border-radius: 11px;
+  padding: 0.68rem 0.88rem;
+  border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--surface-elevated);
   color: var(--muted);
-  font-size: 0.83rem;
-  line-height: 1.48;
+  font-size: 0.81rem;
+  line-height: 1.46;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
 }
 
 .ld-status-note.is-error {
-  border-color: color-mix(in srgb, var(--danger, #ef4444) 45%, var(--border));
-  background: color-mix(in srgb, var(--danger, #ef4444) 10%, transparent);
-  color: var(--danger, #ef4444);
+  border-color: color-mix(in srgb, #ef4444 45%, var(--border));
+  background: color-mix(in srgb, #ef4444 9%, transparent);
+  color: #f87171;
+}
+
+:root[data-theme="light"] .ld-status-note.is-error {
+  color: #dc2626;
 }
 
 .ld-security-foot {
@@ -672,13 +1053,13 @@ body.ld-focus-lock #music-floating-btn {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.6rem;
-  font-size: 0.78rem;
+  gap: 0.5rem;
+  font-size: 0.75rem;
   color: var(--muted);
-  padding: 0.2rem 0.15rem;
+  padding: 0.15rem 0.25rem;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 720px) {
   .ld-pair-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -686,13 +1067,27 @@ body.ld-focus-lock #music-floating-btn {
     justify-content: center;
   }
   .ld-qr-box {
-    width: 146px;
-    height: 146px;
+    width: 142px;
+    height: 142px;
   }
   .ld-room-code {
     font-size: 1.5rem;
   }
   .ld-video-stage {
-    min-height: 250px;
+    min-height: 220px;
+  }
+  /* Keep mobile HUD ultra-sleek & single-row: hide text labels on narrow phones */
+  .ld-hud-lbl {
+    display: none;
+  }
+  .ld-hud-btn {
+    padding: 0.44rem 0.54rem;
+  }
+  .ld-selection-grid {
+    gap: 0.42rem;
+  }
+  .ld-sel-tile {
+    padding: 0.62rem 0.25rem;
+    font-size: 0.72rem;
   }
 }

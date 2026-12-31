@@ -9,7 +9,7 @@
 export const LANDROP_CONSTANTS = Object.freeze({
   roomCodeAlphabet: 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789',
   roomCodeLength: 6,
-  roomTtlSec: 120,
+  roomTtlSec: 300,
   chunkBytes: 64 * 1024, // 64 KiB safe across Chrome, Firefox, Safari, Android
   highWaterMarkBytes: 1024 * 1024, // 1 MiB pause threshold
   lowWaterMarkBytes: 256 * 1024, // 256 KiB resume threshold
@@ -35,6 +35,7 @@ const ALLOWED_CONTROL_TYPES = new Set([
   'file-cancel',
   'screen-start',
   'screen-stop',
+  'audio-state',
   'rtc-offer',
   'rtc-answer',
   'rtc-ice',
@@ -293,3 +294,60 @@ export function escapeHtml(text) {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
+
+const ALIAS_NOUNS = [
+  'Kucing', 'Elang', 'Kelinci', 'Panda', 'Rusa', 'Lumba', 'Beruang', 'Kupu', 'Rubah', 'Pinguin',
+];
+const ALIAS_ADJS = [
+  'Cepat', 'Ramah', 'Cerdas', 'Tenang', 'Biru', 'Hemat', 'Lincah', 'Manis', 'Keren', 'Jernih',
+];
+
+export function generateFriendlyAlias() {
+  const arr = new Uint8Array(3);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(arr);
+  } else {
+    arr[0] = Math.floor(Math.random() * 256);
+    arr[1] = Math.floor(Math.random() * 256);
+    arr[2] = Math.floor(Math.random() * 256);
+  }
+  const noun = ALIAS_NOUNS[arr[0] % ALIAS_NOUNS.length];
+  const adj = ALIAS_ADJS[arr[1] % ALIAS_ADJS.length];
+  const tag = String(10 + (arr[2] % 89));
+  return { name: `${noun} ${adj}`, tag: `#${tag}` };
+}
+
+export function classifyFileKind(filename, mimeType = '') {
+  const ext = extractFileExtension(filename);
+  const mime = String(mimeType || '').toLowerCase();
+  if (mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'bmp'].includes(ext)) return 'image';
+  if (mime.startsWith('video/') || ['mp4', 'mkv', 'mov', 'webm', 'avi', 'm4v'].includes(ext)) return 'video';
+  if (mime.startsWith('audio/') || ['mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac'].includes(ext)) return 'audio';
+  if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return 'archive';
+  if (RISKY_EXTENSIONS.has(ext)) return 'app';
+  if (['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md', 'csv'].includes(ext)) return 'doc';
+  return 'file';
+}
+
+/**
+ * Tunes Opus SDP fmtp for crisp stereo media/tab audio (e.g., YouTube/movie playback)
+ * without corrupting SDP structure. Safe no-op when Opus isn't present.
+ */
+export function preferOpusStereoSdp(sdp) {
+  const text = String(sdp || '');
+  if (!text || !/a=rtpmap:\d+\s+opus\/48000/i.test(text)) return text;
+  const ptMatch = text.match(/a=rtpmap:(\d+)\s+opus\/48000/i);
+  if (!ptMatch) return text;
+  const pt = ptMatch[1];
+  const fmtpRe = new RegExp(`(a=fmtp:${pt}\\s+[^\\r\\n]+)`, 'i');
+  if (!fmtpRe.test(text)) return text;
+  return text.replace(fmtpRe, (line) => {
+    let out = line;
+    if (!/stereo=/i.test(out)) out += ';stereo=1';
+    if (!/sprop-stereo=/i.test(out)) out += ';sprop-stereo=1';
+    if (!/maxaveragebitrate=/i.test(out)) out += ';maxaveragebitrate=128000';
+    return out;
+  });
+}
+

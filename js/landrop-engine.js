@@ -17,14 +17,17 @@ import {
   encodeCompactSignal,
   formatEta,
   formatTransferSpeed,
+  generateFriendlyAlias,
   generateRoomCode,
   normalizeRoomCode,
   parseControlFrame,
+  preferOpusStereoSdp,
   sanitizeDisplayFileName,
-} from './landrop-logic.js?v=160';
+} from './landrop-logic.js?v=163';
 
 const SIGNAL_API = '/api/lan-signal';
-const POLL_INTERVAL_MS = 500;
+const POLL_INTERVAL_MS = 550;
+const MAX_POLL_RETRIES = 4;
 const RTC_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.cloudflare.com:3478' },
@@ -79,10 +82,15 @@ function waitForIceGatheringComplete(pc, timeoutMs = 4000) {
 }
 
 export function createLanDropEngine(callbacks = {}) {
-  const localLabel = detectDeviceSummary();
+  const deviceSummary = detectDeviceSummary();
+  const alias = generateFriendlyAlias();
+  const localLabel = `${alias.name} ${alias.tag} · ${deviceSummary}`;
   let pc = null;
   let dataChannel = null;
   let pollTimer = null;
+  let pollErrors = 0;
+  let sendSeq = 0;
+  let pollSinceSeq = 0;
   let roomCode = '';
   let token = '';
   let role = ''; // 'host' | 'guest'
@@ -94,6 +102,7 @@ export function createLanDropEngine(callbacks = {}) {
   let roomCleanedUp = false;
   let localScreenStream = null;
   let localShareKind = ''; // '' | 'screen' | 'camera'
+  let localAudioMuted = false;
   let remoteMediaStream = null;
   let destroyed = false;
 
@@ -103,6 +112,7 @@ export function createLanDropEngine(callbacks = {}) {
   let activeIncomingId = '';
   let pendingIceQueue = [];
   let isNegotiating = false;
+  let renegotiateQueued = false;
 
   const emit = (name, detail) => {
     try {
@@ -144,6 +154,11 @@ export function createLanDropEngine(callbacks = {}) {
     }
   }
 
+  function nextSendSeq() {
+    sendSeq += 1;
+    return sendSeq;
+  }
+
   function stopLocalShare({ notify = true } = {}) {
     if (localScreenStream) {
       for (const track of localScreenStream.getTracks()) {
@@ -157,7 +172,7 @@ export function createLanDropEngine(callbacks = {}) {
     }
     if (pc) {
       for (const sender of pc.getSenders()) {
-        if (sender.track && sender.track.kind === 'video') {
+        if (sender.track && (sender.track.kind === 'video' || sender.track.kind === 'audio')) {
           try {
             pc.removeTrack(sender);
           } catch {
@@ -168,10 +183,26 @@ export function createLanDropEngine(callbacks = {}) {
     }
     const prevKind = localShareKind;
     localShareKind = '';
+    localAudioMuted = false;
     if (notify && prevKind) {
       sendControl({ type: 'screen-stop' });
     }
-    emit('onLocalStream', { stream: null, kind: '' });
+    emit('onLocalStream', { stream: null, kind: '', hasAudio: false });
+  }
+
+  function setLocalAudioMuted(muted) {
+    localAudioMuted = Boolean(muted);
+    if (localScreenStream) {
+      for (const t of localScreenStream.getAudioTracks()) {
+        t.enabled = !localAudioMuted;
+      }
+      sendControl({
+        type: 'audio-state',
+        hasAudio: localScreenStream.getAudioTracks().length > 0,
+        muted: localAudioMuted,
+      });
+    }
+    return localAudioMuted;
   }
 
   function teardownPeer() {
@@ -216,6 +247,9 @@ export function createLanDropEngine(callbacks = {}) {
     role = '';
     connectionMode = '';
     roomCleanedUp = false;
+    pollErrors = 0;
+    sendSeq = 0;
+    pollSinceSeq = 0;
     emit('onState', { state: 'idle', message: '' });
   }
 
@@ -387,14 +421,19 @@ export function createLanDropEngine(callbacks = {}) {
 
     if (msg.type === 'screen-start') {
       const kind = msg.kind === 'camera' ? 'camera' : 'screen';
-      emit('onRemoteShareState', { active: true, kind });
+      emit('onRemoteShareState', { active: true, kind, hasAudio: Boolean(msg.hasAudio) });
+      return;
+    }
+
+    if (msg.type === 'audio-state') {
+      emit('onRemoteAudioState', { hasAudio: Boolean(msg.hasAudio), muted: Boolean(msg.muted) });
       return;
     }
 
     if (msg.type === 'screen-stop') {
       remoteMediaStream = null;
-      emit('onRemoteStream', { stream: null, kind: '' });
-      emit('onRemoteShareState', { active: false, kind: '' });
+      emit('onRemoteStream', { stream: null, kind: '', hasAudio: false });
+      emit('onRemoteShareState', { active: false, kind: '', hasAudio: false });
       return;
     }
 
@@ -583,7 +622,8 @@ export function createLanDropEngine(callbacks = {}) {
       await pc.setRemoteDescription({ type: 'offer', sdp });
       await flushPendingIce();
       const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      const tunedSdp = preferOpusStereoSdp(answer.sdp);
+      await pc.setLocalDescription({ type: 'answer', sdp: tunedSdp }).catch(() => pc.setLocalDescription(answer));
       sendControl({ type: 'rtc-answer', sdp: pc.localDescription?.sdp || '' });
     } catch {
       // Ignore renegotiation race
@@ -591,16 +631,30 @@ export function createLanDropEngine(callbacks = {}) {
   }
 
   async function renegotiateInBand() {
-    if (!pc || isNegotiating || !dataChannel || dataChannel.readyState !== 'open') return;
+    if (!pc || !dataChannel || dataChannel.readyState !== 'open') return;
+    if (isNegotiating) {
+      renegotiateQueued = true;
+      return;
+    }
+    if (pc.signalingState !== 'stable') {
+      renegotiateQueued = true;
+      return;
+    }
     isNegotiating = true;
+    renegotiateQueued = false;
     try {
       const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
+      const tunedSdp = preferOpusStereoSdp(offer.sdp);
+      await pc.setLocalDescription({ type: 'offer', sdp: tunedSdp }).catch(() => pc.setLocalDescription(offer));
       sendControl({ type: 'rtc-offer', sdp: pc.localDescription?.sdp || '' });
     } catch {
       // Ignore negotiation hiccup
     } finally {
       isNegotiating = false;
+      if (renegotiateQueued && pc?.signalingState === 'stable') {
+        renegotiateQueued = false;
+        setTimeout(renegotiateInBand, 40);
+      }
     }
   }
 
@@ -624,6 +678,7 @@ export function createLanDropEngine(callbacks = {}) {
         action: 'send',
         roomCode,
         token,
+        seq: nextSendSeq(),
         signal: {
           type: 'ice',
           candidate: candPayload,
@@ -632,12 +687,36 @@ export function createLanDropEngine(callbacks = {}) {
     };
 
     pc.ontrack = (evt) => {
-      const stream = evt.streams?.[0] || new MediaStream([evt.track]);
-      remoteMediaStream = stream;
-      emit('onRemoteStream', { stream, kind: 'screen' });
+      // Combine separate video & audio ontrack events cleanly into one remote MediaStream
+      const incoming = evt.streams?.[0];
+      if (incoming) {
+        if (!remoteMediaStream || remoteMediaStream.id !== incoming.id) {
+          remoteMediaStream = incoming;
+        } else if (!remoteMediaStream.getTracks().some((t) => t.id === evt.track.id)) {
+          remoteMediaStream.addTrack(evt.track);
+        }
+      } else {
+        if (!remoteMediaStream) remoteMediaStream = new MediaStream();
+        if (!remoteMediaStream.getTracks().some((t) => t.id === evt.track.id)) {
+          remoteMediaStream.addTrack(evt.track);
+        }
+      }
+      const streamRef = remoteMediaStream;
+      const hasAudio = streamRef.getAudioTracks().some((t) => t.readyState === 'live');
+      emit('onRemoteStream', { stream: streamRef, kind: 'screen', hasAudio });
       evt.track.onended = () => {
-        remoteMediaStream = null;
-        emit('onRemoteStream', { stream: null, kind: '' });
+        if (!remoteMediaStream) return;
+        const liveVideo = remoteMediaStream.getVideoTracks().some((t) => t.readyState === 'live');
+        if (!liveVideo) {
+          remoteMediaStream = null;
+          emit('onRemoteStream', { stream: null, kind: '', hasAudio: false });
+        } else {
+          emit('onRemoteStream', {
+            stream: remoteMediaStream,
+            kind: 'screen',
+            hasAudio: remoteMediaStream.getAudioTracks().some((t) => t.readyState === 'live'),
+          });
+        }
       };
     };
 
@@ -695,6 +774,7 @@ export function createLanDropEngine(callbacks = {}) {
           action: 'send',
           roomCode,
           token,
+          seq: nextSendSeq(),
           signal: { type: 'answer', sdp: localSdp },
         });
       }
@@ -720,11 +800,20 @@ export function createLanDropEngine(callbacks = {}) {
     }
   }
 
-  function schedulePoll() {
+  function schedulePoll(delayMs = POLL_INTERVAL_MS) {
     if (destroyed || roomCleanedUp || connectionMode !== 'signal' || !roomCode || !token) return;
     pollTimer = setTimeout(async () => {
       try {
-        const res = await postSignal({ action: 'poll', roomCode, token });
+        const res = await postSignal({
+          action: 'poll',
+          roomCode,
+          token,
+          sinceSeq: pollSinceSeq,
+        });
+        pollErrors = 0;
+        if (Number.isFinite(res.lastSeq) && res.lastSeq > pollSinceSeq) {
+          pollSinceSeq = res.lastSeq;
+        }
         if (res.peerLabel) peerLabel = res.peerLabel;
 
         // Host creates WebRTC offer as soon as guest joins the room
@@ -737,24 +826,37 @@ export function createLanDropEngine(callbacks = {}) {
             action: 'send',
             roomCode,
             token,
+            seq: nextSendSeq(),
             signal: { type: 'offer', sdp: localSdp },
           });
         }
 
         if (Array.isArray(res.messages)) {
           for (const item of res.messages) {
+            if (Number.isFinite(item.id) && item.id > pollSinceSeq) {
+              pollSinceSeq = item.id;
+            }
             await processIncomingSignal(item.signal);
           }
         }
       } catch (err) {
         if (!roomCleanedUp) {
-          emit('onError', err?.message || 'Koneksi signaling terputus.');
+          pollErrors += 1;
+          if (pollErrors < MAX_POLL_RETRIES) {
+            // Brief edge-routing hiccup retry before giving up
+            schedulePoll(700 * pollErrors);
+            return;
+          }
+          emit(
+            'onError',
+            err?.message || 'Room tidak terjangkau di jaringan ini. Coba buat room baru atau gunakan mode Offline 0-Server.'
+          );
           await disconnect({ notifyPeer: false });
           return;
         }
       }
-      schedulePoll();
-    }, POLL_INTERVAL_MS);
+      schedulePoll(POLL_INTERVAL_MS);
+    }, delayMs);
   }
 
   async function hostRoom(preferredCode = '') {
@@ -762,6 +864,9 @@ export function createLanDropEngine(callbacks = {}) {
     connectionMode = 'signal';
     role = 'host';
     roomCleanedUp = false;
+    pollErrors = 0;
+    sendSeq = 0;
+    pollSinceSeq = 0;
     roomCode = normalizeRoomCode(preferredCode) || generateRoomCode(6);
 
     emit('onState', { state: 'creating', roomCode, message: 'Membuat room pairing...' });
@@ -785,10 +890,27 @@ export function createLanDropEngine(callbacks = {}) {
     connectionMode = 'signal';
     role = 'guest';
     roomCleanedUp = false;
+    pollErrors = 0;
+    sendSeq = 0;
+    pollSinceSeq = 0;
     roomCode = clean;
 
     emit('onState', { state: 'connecting', roomCode, message: `Menghubungi room ${clean}...` });
-    const joined = await postSignal({ action: 'join', roomCode, label: localLabel });
+    let joined = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        joined = await postSignal({ action: 'join', roomCode, label: localLabel });
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!/404|tidak ditemukan|kedaluwarsa/i.test(String(err?.message || '')) || attempt === 2) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+      }
+    }
+    if (!joined) throw lastErr || new Error('Gagal bergabung ke room.');
     token = joined.token;
     peerLabel = joined.peerLabel || 'Host';
     createPeerConnection(false);
@@ -938,7 +1060,7 @@ export function createLanDropEngine(callbacks = {}) {
     return entry;
   }
 
-  async function startMediaShare(kind = 'screen') {
+  async function startMediaShare(kind = 'screen', { withAudio = true } = {}) {
     if (!pc || !dataChannel || dataChannel.readyState !== 'open') {
       throw new Error('Hubungkan dua perangkat terlebih dahulu sebelum membagikan layar.');
     }
@@ -947,30 +1069,65 @@ export function createLanDropEngine(callbacks = {}) {
     if (kind === 'camera') {
       stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
+        audio: withAudio
+          ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+          : false,
       });
+    } else if (withAudio) {
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 30, max: 60 } },
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            suppressLocalAudioPlayback: false,
+          },
+          systemAudio: 'include',
+          selfBrowserSurface: 'exclude',
+        });
+      } catch (err) {
+        if (err?.name === 'NotAllowedError') throw err;
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        } catch (err2) {
+          if (err2?.name === 'NotAllowedError') throw err2;
+          stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        }
+      }
     } else {
       stream = await navigator.mediaDevices.getDisplayMedia({
         video: { frameRate: { ideal: 30, max: 60 } },
         audio: false,
       });
     }
+
     localScreenStream = stream;
     localShareKind = kind;
+    localAudioMuted = false;
     const videoTrack = stream.getVideoTracks()[0];
+    const audioTracks = stream.getAudioTracks();
+    const hasAudio = audioTracks.length > 0;
+
     if (videoTrack) {
       videoTrack.onended = () => stopLocalShare({ notify: true });
-      sendControl({ type: 'screen-start', kind });
-      pc.addTrack(videoTrack, stream);
-      // Explicitly ensure offer goes out even if browser skips onnegotiationneeded
-      setTimeout(() => {
-        if (localScreenStream === stream && pc?.signalingState === 'stable') {
-          renegotiateInBand();
-        }
-      }, 60);
     }
-    emit('onLocalStream', { stream, kind });
-    return stream;
+    sendControl({ type: 'screen-start', kind, hasAudio });
+
+    // Attach ALL captured tracks (video + tab/system audio) so receiver hears video/music live
+    for (const track of stream.getTracks()) {
+      pc.addTrack(track, stream);
+    }
+
+    // Explicitly trigger renegotiation even if browser skips onnegotiationneeded
+    setTimeout(() => {
+      if (localScreenStream === stream && pc?.signalingState === 'stable') {
+        renegotiateInBand();
+      }
+    }, 80);
+
+    emit('onLocalStream', { stream, kind, hasAudio });
+    return { stream, hasAudio };
   }
 
   function sendLaser(x, y, active = true) {
@@ -979,6 +1136,8 @@ export function createLanDropEngine(callbacks = {}) {
 
   return {
     localLabel,
+    alias,
+    deviceSummary,
     hostRoom,
     joinRoom,
     createOfflineOffer,
@@ -990,6 +1149,7 @@ export function createLanDropEngine(callbacks = {}) {
     cancelTransfer,
     sendText,
     startMediaShare,
+    setLocalAudioMuted,
     stopLocalShare,
     sendLaser,
     disconnect,
