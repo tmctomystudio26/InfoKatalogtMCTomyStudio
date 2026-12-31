@@ -1,10 +1,10 @@
-import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=150';
+import { getDefaultCatalogSnapshot, loadCatalogData } from './data.js?v=161';
 import {
   inferBannerUtilityId,
   normalizeBanners,
   normalizeBrandConfig,
   normalizeUtilityConfig,
-} from './store.js?v=150';
+} from './store.js?v=161';
 import {
   computeBannerHydrationWindow,
   initPerformanceClass,
@@ -30,19 +30,19 @@ import {
   filterStudioFeatures,
   groupStudioFeaturesByCategory,
   parseStudioRoute,
-} from './studio-home.js?v=150';
-import { createFeatureCsController } from './feature-cs-ui.js?v=152';
+} from './studio-home.js?v=161';
+import { createFeatureCsController } from './feature-cs-ui.js?v=161';
 import {
   attachSwipeToDismiss,
   buildStudioSkeletonMarkup,
   initMobileNavigationShell,
   initPullToRefresh,
-} from './mobile-ux.js?v=156';
+} from './mobile-ux.js?v=161';
 
 let _toolsUiModPromise = null;
 function loadToolsUiModule() {
   if (!_toolsUiModPromise) {
-    _toolsUiModPromise = import('./tools-ui.js?v=160');
+    _toolsUiModPromise = import('./tools-ui.js?v=161');
   }
   return _toolsUiModPromise;
 }

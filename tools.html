@@ -151,7 +151,7 @@
         if ('serviceWorker' in navigator && !window.__manifestudioSwRegistered) {
           window.__manifestudioSwRegistered = true;
           window.addEventListener('load', function () {
-            navigator.serviceWorker.register('./sw.js?v=157', { updateViaCache: 'none' }).then(function (reg) {
+            navigator.serviceWorker.register('./sw.js?v=161', { updateViaCache: 'none' }).then(function (reg) {
               if (reg && typeof reg.update === 'function') return reg.update().catch(function () {});
             }).catch(function () {});
           }, { once: true });
@@ -485,6 +485,6 @@
     <div id="feature-cs-root" class="fcs-root"></div>
     <div id="store-access-modal-root" class="modal-overlay" hidden></div>
     <div id="toast-notification" class="toast-notification" role="status" aria-live="polite" hidden></div>
-    <script type="module" src="./js/tools-page.js?v=160"></script>
+    <script type="module" src="./js/tools-page.js?v=161"></script>
   </body>
 </html>

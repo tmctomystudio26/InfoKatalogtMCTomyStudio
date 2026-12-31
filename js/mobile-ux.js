@@ -16,7 +16,7 @@ import {
   computePullToRefreshState,
   computeSwipeDismissState,
   resolveBottomNavActiveKey,
-} from './mobile-ux-logic.js?v=156';
+} from './mobile-ux-logic.js?v=161';
 
 export { buildProductSkeletonMarkup, buildStudioSkeletonMarkup };
 

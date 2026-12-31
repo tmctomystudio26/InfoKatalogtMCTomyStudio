@@ -70,6 +70,42 @@
   ! Cache-Control
   Cache-Control: no-cache, must-revalidate
 
+/js/landrop-ui.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/landrop-engine.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/landrop-logic.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/store.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/data.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/studio-home.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/tools-ui.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/feature-cs-ui.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/js/feature-cs-logic.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
 /js/app.js
   ! Cache-Control
   Cache-Control: no-cache, must-revalidate
