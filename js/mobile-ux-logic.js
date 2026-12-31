@@ -220,7 +220,7 @@ export function buildMenuSheetSections({
       { id: 'store-cart', label: 'Keranjang & Checkout', desc: cartCount > 0 ? `${cartCount} item siap dipesan` : 'Belum ada item di keranjang', icon: 'cart', badge: cartCount > 0 ? String(cartCount) : '' },
       { id: 'store-custom', label: 'Request Custom', desc: 'Tanya akun atau paket khusus', icon: 'sparkles' },
       { id: 'store-faq', label: 'FAQ & Garansi', desc: 'Aturan garansi & pengiriman', icon: 'help' },
-      { id: 'store-utilities', label: 'Manifestudio (Utilitas Gratis)', desc: '18 alat harian tanpa login', icon: 'external', href: utilitiesHref },
+      { id: 'store-utilities', label: 'Manifestudio (Utilitas Gratis)', desc: '19 alat harian tanpa login', icon: 'external', href: utilitiesHref },
     ],
   });
 

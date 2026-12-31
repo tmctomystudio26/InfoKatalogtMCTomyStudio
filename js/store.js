@@ -568,7 +568,7 @@ export function inferBannerUtilityId(banner = {}) {
   const href = String(banner?.href || '').trim();
   const match = href.match(/[?&](?:tab|tool)=([a-z0-9_-]+)/i);
   if (match && match[1]) return match[1].toLowerCase();
-  const idMatch = String(banner?.id || '').match(/^banner-(prayer|weather|worldclock|speedtest|downloader|shortlink|donate|tempmail|compressor|converter|songfinder|music|dracin|audioeditor|manifestai|plagiarism|novel|callerid)$/i);
+  const idMatch = String(banner?.id || '').match(/^banner-(prayer|weather|worldclock|speedtest|downloader|shortlink|donate|tempmail|landrop|compressor|converter|songfinder|music|dracin|audioeditor|manifestai|plagiarism|novel|callerid)$/i);
   return idMatch ? idMatch[1].toLowerCase() : '';
 }
 
@@ -798,6 +798,18 @@ export const DEFAULT_BANNERS = [
     ctaLabel: 'Buka Temp Mail →',
     href: './tools.html?tab=tempmail',
     image: './assets/banners/banner-tempmail.jpg',
+    scrim: 'downloader',
+    enabled: true,
+  },
+  {
+    id: 'banner-landrop',
+    utilityId: 'landrop',
+    kicker: 'Menu Utilitas · P2P Lokal · Tanpa Server',
+    heading: 'Manifest Drop — Transfer File & Preview Layar P2P',
+    sub: 'Kirim file antar PC & HP lewat Wi-Fi yang sama tanpa upload ke server, lengkap dengan preview layar live, Laser Pointer, dan mode layar penuh fokus.',
+    ctaLabel: 'Buka Manifest Drop →',
+    href: './tools.html?tab=landrop',
+    image: './assets/banners/banner-landrop.jpg',
     scrim: 'downloader',
     enabled: true,
   },
@@ -1095,6 +1107,18 @@ export const DEFAULT_UTILITY_CONFIG = {
       heroTitle: 'Temp Mail Publik & Ekstraktor OTP Instan',
       heroDescription:
         'Lindungi email utama Anda dari spam saat daftar layanan. Ketik nama custom sebelum @myrantau.my.id atau buat acak, pantau kotak masuk otomatis, lalu salin kode OTP sekali klik dengan tampilan HTML yang sudah dibersihkan.',
+    },
+    {
+      id: 'landrop',
+      label: 'Manifest Drop',
+      icon: './assets/icons/tool-landrop.svg',
+      pageTitle: 'Manifest Drop — Transfer File & Preview Layar P2P Tanpa Server',
+      pageSubtitle:
+        'Kirim file antar PC & HP dalam jaringan yang sama secara langsung (terenkripsi E2E), lengkap dengan preview layar target, Laser Pointer, dan mode layar penuh fokus.',
+      heroKicker: 'P2P Lokal E2E · PC ↔ HP · Tanpa Server · Mode Layar Penuh',
+      heroTitle: 'Transfer File & Preview Layar Antar Perangkat',
+      heroDescription:
+        'Pindahkan foto, video, dokumen, atau teks langsung antar perangkat lewat Wi-Fi/hotspot yang sama tanpa menyimpan file di server. Pindai QR sekali untuk pairing cepat atau gunakan mode Offline 0-Server.',
     },
   ],
 };

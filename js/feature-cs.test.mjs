@@ -24,8 +24,8 @@ import {
   decideDracinVerticalSwipeOutcome,
 } from './dracin-logic.js';
 
-test('FEATURE_CS_KNOWLEDGE_BASE covers all 18 Manifestudio utilities including Shortlink Bypass, Please Donate & Temp Mail', () => {
-  assert.equal(FEATURE_CS_KNOWLEDGE_BASE.length, 18);
+test('FEATURE_CS_KNOWLEDGE_BASE covers all 19 Manifestudio utilities including Shortlink Bypass, Please Donate, Temp Mail & Manifest Drop', () => {
+  assert.equal(FEATURE_CS_KNOWLEDGE_BASE.length, 19);
   const ids = new Set(FEATURE_CS_KNOWLEDGE_BASE.map((f) => f.id));
   for (const expected of [
     'manifestai',
@@ -39,6 +39,7 @@ test('FEATURE_CS_KNOWLEDGE_BASE covers all 18 Manifestudio utilities including S
     'shortlink',
     'donate',
     'tempmail',
+    'landrop',
     'compressor',
     'converter',
     'prayer',

@@ -42,7 +42,7 @@ import {
 let _toolsUiModPromise = null;
 function loadToolsUiModule() {
   if (!_toolsUiModPromise) {
-    _toolsUiModPromise = import('./tools-ui.js?v=159');
+    _toolsUiModPromise = import('./tools-ui.js?v=160');
   }
   return _toolsUiModPromise;
 }
@@ -57,6 +57,7 @@ const VALID_TABS = new Set([
   'shortlink',
   'donate',
   'tempmail',
+  'landrop',
   'compressor',
   'converter',
   'songfinder',
@@ -1649,7 +1650,7 @@ async function bootstrap() {
 
   initPwaManager({
     appName: getStoreAccessCfg().utilitiesBrandName || 'Manifestudio',
-    appDesc: 'Akses 18 fitur utilitas gratis lebih cepat dari layar utama & tetap nyaman dibuka offline.',
+    appDesc: 'Akses 19 fitur utilitas gratis lebih cepat dari layar utama & tetap nyaman dibuka offline.',
   });
 
   bindStudioSectionEvents();

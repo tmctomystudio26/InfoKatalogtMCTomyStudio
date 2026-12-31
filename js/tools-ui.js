@@ -73,6 +73,8 @@ const loadCallerIdMod = () => (_callerIdMod ? Promise.resolve(_callerIdMod) : im
 const loadShortlinkMod = () => (_shortlinkMod ? Promise.resolve(_shortlinkMod) : import('./shortlink-ui.js?v=113').then((m) => (_shortlinkMod = m)));
 const loadDonateMod = () => (_donateMod ? Promise.resolve(_donateMod) : import('./donate-ui.js?v=113').then((m) => (_donateMod = m)));
 const loadTempMailMod = () => (_tempMailMod ? Promise.resolve(_tempMailMod) : import('./tempmail-ui.js?v=158').then((m) => (_tempMailMod = m)));
+let _landropMod = null;
+const loadLandropMod = () => (_landropMod ? Promise.resolve(_landropMod) : import('./landrop-ui.js?v=160').then((m) => (_landropMod = m)));
 
 function renderLazyLoadingCard(label = 'Utilitas') {
   return `
@@ -552,6 +554,7 @@ export function createToolsHubController({
   let shortlinkCtrl = null;
   let donateCtrl = null;
   let tempMailCtrl = null;
+  let lanDropCtrl = null;
   let isHubSeeking = false;
   let tabMountToken = 0;
   let lastUtilitiesSignature = '';
@@ -5854,6 +5857,15 @@ export function createToolsHubController({
     `;
   }
 
+  function renderLanDropPanel() {
+    return `
+      <section class="tool-panel landrop-panel" aria-label="Manifest Drop — Transfer File &amp; Preview Layar P2P Tanpa Server">
+        ${renderSubPanelIntro('landrop')}
+        <div id="landrop-hub-mount"></div>
+      </section>
+    `;
+  }
+
   function bindToolEvents() {
     rootEl.querySelectorAll('[data-tool-subtab]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -7055,6 +7067,27 @@ export function createToolsHubController({
     } else if (tempMailCtrl) {
       tempMailCtrl.unmount();
     }
+    if (toolState.activeSubTab === 'landrop') {
+      const lanDropMount = rootEl.querySelector('#landrop-hub-mount');
+      if (lanDropMount) {
+        if (lanDropCtrl) {
+          lanDropCtrl.mount(lanDropMount);
+        } else {
+          lanDropMount.innerHTML = renderLazyLoadingCard('Manifest Drop');
+          loadLandropMod()
+            .then(({ createLanDropController }) => {
+              if (!mounted || tabMountToken !== currentMountToken || toolState.activeSubTab !== 'landrop') return;
+              const liveMount = rootEl.querySelector('#landrop-hub-mount');
+              if (!liveMount) return;
+              if (!lanDropCtrl) lanDropCtrl = createLanDropController({ onToast });
+              lanDropCtrl.mount(liveMount);
+            })
+            .catch(() => {});
+        }
+      }
+    } else if (lanDropCtrl) {
+      lanDropCtrl.unmount();
+    }
   }
 
   function renderPrayerSearchResultsHtml(subDistrictResults = [], filteredCities = []) {
@@ -7124,6 +7157,8 @@ export function createToolsHubController({
         ? renderDonatePanel()
         : toolState.activeSubTab === 'tempmail'
         ? renderTempMailPanel()
+        : toolState.activeSubTab === 'landrop'
+        ? renderLanDropPanel()
         : renderDownloaderPanel();
 
     const visibleUtilityItems = (toolState.utilities?.items || []).filter((it) => it.enabled !== false);
@@ -7232,7 +7267,8 @@ export function createToolsHubController({
         subTab === 'callerid' ||
         subTab === 'shortlink' ||
         subTab === 'donate' ||
-        subTab === 'tempmail'
+        subTab === 'tempmail' ||
+        subTab === 'landrop'
       ) {
         toolState.activeSubTab = subTab;
       }
@@ -7306,6 +7342,9 @@ export function createToolsHubController({
       if (tempMailCtrl) {
         tempMailCtrl.unmount();
       }
+      if (lanDropCtrl) {
+        lanDropCtrl.unmount();
+      }
       stopLiveTimers();
       if (rootEl) rootEl.innerHTML = '';
     },
@@ -7320,6 +7359,7 @@ export function createToolsHubController({
       shortlinkCtrl?.redrawTheme?.();
       donateCtrl?.redrawTheme?.();
       tempMailCtrl?.redrawTheme?.();
+      lanDropCtrl?.redrawTheme?.();
     },
   };
 }

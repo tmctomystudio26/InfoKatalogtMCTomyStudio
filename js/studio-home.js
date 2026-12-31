@@ -142,6 +142,13 @@ export const STUDIO_FEATURE_META = Object.freeze({
     highlights: 'Custom Prefix · Simpan 2 Minggu · Mode OTP & HTML Aman',
     keywords: 'temp mail tempmail email sementara disposable otp verifikasi inbox kotak masuk myrantau gratis',
   },
+  landrop: {
+    category: 'media-files',
+    categoryLabel: 'Downloader & File',
+    summary: 'Transfer file & teks langsung antar PC dan HP lewat Wi-Fi yang sama tanpa server, lengkap dengan preview layar live dan mode layar penuh fokus.',
+    highlights: 'P2P E2E · QR Pairing & Offline · Preview Layar',
+    keywords: 'manifest drop lan drop transfer file kirim file p2p webrtc lokal wifi pc ke hp hp ke pc mirror preview layar screen share remote view airdrop localsend',
+  },
 });
 
 export const STUDIO_VALUE_PILLARS = Object.freeze([
@@ -149,7 +156,7 @@ export const STUDIO_VALUE_PILLARS = Object.freeze([
     index: '01',
     title: 'Gratis Penuh Tanpa Login',
     description:
-      'Semua 18 alat digital, hiburan, dan AI dapat dipakai langsung tanpa registrasi akun, tanpa paywall, dan tanpa iklan mengganggu.',
+      'Semua 19 alat digital, hiburan, dan AI dapat dipakai langsung tanpa registrasi akun, tanpa paywall, dan tanpa iklan mengganggu.',
   },
   {
     index: '02',
@@ -173,9 +180,9 @@ export const STUDIO_VALUE_PILLARS = Object.freeze([
 
 export const STUDIO_FAQ_ITEMS = Object.freeze([
   {
-    question: 'Apakah seluruh 18 fitur di Manifestudio benar-benar gratis dan tanpa login?',
+    question: 'Apakah seluruh 19 fitur di Manifestudio benar-benar gratis dan tanpa login?',
     answer:
-      'Ya. Seluruh 18 fitur utilitas, hiburan, dan AI di Manifestudio dapat langsung Anda gunakan secara gratis tanpa perlu membuat akun atau masuk terlebih dahulu.',
+      'Ya. Seluruh 19 fitur utilitas, hiburan, dan AI di Manifestudio dapat langsung Anda gunakan secara gratis tanpa perlu membuat akun atau masuk terlebih dahulu.',
   },
   {
     question: 'Apakah file saya aman saat menggunakan Kompresor HD, Konversi File, Audio Editor, atau Cek Plagiarisme?',
@@ -190,7 +197,7 @@ export const STUDIO_FAQ_ITEMS = Object.freeze([
   {
     question: 'Bagaimana cara mencari panduan atau mengatasi kendala pada salah satu fitur?',
     answer:
-      'Gunakan tombol Tanya Fitur di pojok kanan bawah layar kapan saja. Asisten fitur kami siap menjelaskan fungsi, langkah penggunaan, hingga solusi teknis untuk seluruh 18 fitur Manifestudio.',
+      'Gunakan tombol Tanya Fitur di pojok kanan bawah layar kapan saja. Asisten fitur kami siap menjelaskan fungsi, langkah penggunaan, hingga solusi teknis untuk seluruh 19 fitur Manifestudio.',
   },
   {
     question: 'Apakah fitur-fitur di Manifestudio bisa dibuka dengan cepat di HP maupun laptop?',
