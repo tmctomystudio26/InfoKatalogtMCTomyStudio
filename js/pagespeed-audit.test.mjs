@@ -34,9 +34,10 @@ test('Cloudflare Pages _headers and _middleware preserve discovery files, immuta
   assert.match(headers, /\/robots\.txt/);
   assert.match(headers, /\/llms\.txt/);
   assert.match(headers, /\/\.well-known\/ard\.json/);
-  assert.match(headers, /\/css\/\*\.css[\s\S]*max-age=31536000,\s*immutable/);
-  assert.match(headers, /\/js\/\*\.js[\s\S]*max-age=31536000,\s*immutable/);
-  assert.match(headers, /\/assets\/\*[\s\S]*max-age=31536000,\s*immutable/);
+  assert.match(headers, /\/css\/\*\.css[\s\S]*max-age=0,\s*must-revalidate/);
+  assert.match(headers, /\/js\/\*\.js[\s\S]*max-age=0,\s*must-revalidate/);
+  assert.match(headers, /\/assets\/\*[\s\S]*max-age=3600,\s*must-revalidate/);
+  assert.match(headers, /\/js\/vendor\/\*[\s\S]*max-age=31536000,\s*immutable/);
 
   const middleware = fs.readFileSync(path.join(root, 'functions', '_middleware.js'), 'utf8');
   assert.ok(middleware.includes("lowerPath === '/robots.txt'"));
