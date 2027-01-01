@@ -2369,6 +2369,17 @@ export function initMusicPlayer() {
     };
     mseState = state;
 
+    const handleFatalBridgeFailure = (err) => {
+      if (state.destroyed || state.fallbackTriggered || activeAudioSourceUrl !== cleanUrl) return;
+      state.fallbackTriggered = true;
+      mseBypassUrls.add(cleanUrl);
+      destroyChunkedMse();
+      if (typeof console !== 'undefined' && console.debug) {
+        console.debug('[music-mse] fatal bridge extract failure, switching source:', err?.bridgeErrorCode || err?.message);
+      }
+      recoverFromAudioPlaybackError(cleanUrl);
+    };
+
     const fallbackToNative = (reason = 'mse-fallback') => {
       if (state.destroyed || state.fallbackTriggered || activeAudioSourceUrl !== cleanUrl) return;
       state.fallbackTriggered = true;
@@ -2479,6 +2490,24 @@ export function initMusicPlayer() {
             if (res.status === 403 || res.status === 404 || res.status === 410) {
               throw err;
             }
+            if (res.status === 502 || res.status === 503 || res.status === 504) {
+              const errCode = String(res.headers.get('X-Bridge-Error-Code') || '').trim();
+              if (errCode || !state.startRequested) {
+                err.fatalBridgeExtract = true;
+                err.bridgeErrorCode = errCode || `http-${res.status}`;
+                throw err;
+              }
+              try {
+                const errBody = await res.clone().json();
+                if (errBody?.retryable === false || errBody?.code) {
+                  err.fatalBridgeExtract = true;
+                  err.bridgeErrorCode = String(errBody.code || `http-${res.status}`);
+                  throw err;
+                }
+              } catch (parseErr) {
+                if (parseErr?.fatalBridgeExtract) throw parseErr;
+              }
+            }
             lastErr = err;
             continue;
           }
@@ -2499,7 +2528,13 @@ export function initMusicPlayer() {
         } catch (err) {
           clearTimeout(reqTimer);
           if (state.destroyed || seekGen !== state.lastSeekGen) return null;
-          if (err?.nonMp4 || err?.httpStatus === 403 || err?.httpStatus === 404 || err?.httpStatus === 410) {
+          if (
+            err?.nonMp4 ||
+            err?.fatalBridgeExtract ||
+            err?.httpStatus === 403 ||
+            err?.httpStatus === 404 ||
+            err?.httpStatus === 410
+          ) {
             throw err;
           }
           lastErr = err;
@@ -2582,8 +2617,10 @@ export function initMusicPlayer() {
         }
       } catch (err) {
         if (!state.destroyed && seekGen === state.lastSeekGen) {
-          // If nothing has played yet or fatal auth/non-MP4 error, fall back to native <audio src>
-          if (!state.startRequested || err?.nonMp4 || err?.httpStatus === 403 || err?.httpStatus === 410) {
+          if (err?.fatalBridgeExtract) {
+            handleFatalBridgeFailure(err);
+          } else if (!state.startRequested || err?.nonMp4 || err?.httpStatus === 403 || err?.httpStatus === 410) {
+            // If nothing has played yet or fatal auth/non-MP4 error, fall back to native <audio src>
             fallbackToNative(err?.message || 'pump-error');
           } else {
             // If already buffered ahead during mid-track blip, let playback continue and retry on next pump tick
@@ -2734,7 +2771,11 @@ export function initMusicPlayer() {
           }
         } catch (err) {
           if (!state.destroyed && seekGen === state.lastSeekGen) {
-            fallbackToNative(err?.message || 'sourceopen-error');
+            if (err?.fatalBridgeExtract) {
+              handleFatalBridgeFailure(err);
+            } else {
+              fallbackToNative(err?.message || 'sourceopen-error');
+            }
           }
         }
       },
@@ -4127,6 +4168,7 @@ export function initMusicPlayer() {
   function triggerBridgePrefetchQuietly(streamUrl, videoId = '') {
     if (!streamUrl || !isYoutubeBridgeStreamUrl(streamUrl)) return;
     const key = String(videoId || streamUrl).trim();
+    if (failedBridgeYoutubeIds.has(key) || (videoId && failedBridgeYoutubeIds.has(String(videoId).trim()))) return;
     const now = Date.now();
     const prevAt = prefetchedBridgeIds.get(key) || 0;
     if (now - prevAt < BRIDGE_PREFETCH_TTL_MS) return;
@@ -6608,25 +6650,13 @@ export function initMusicPlayer() {
     scheduleLongTrackStallRecovery();
   });
 
-  audio.addEventListener('error', async () => {
+  async function recoverFromAudioPlaybackError(explicitFailedSrc = '') {
     if (isSilentHold || isUnlockingAudio || isSwitchingSource || activeEngine !== 'audio-el' || explicitPaused) return;
-    // If chunked MSE encountered a media error on a YouTube Bridge stream, gracefully fall back to native <audio src> once
-    if (mseState && activeAudioSourceUrl && !mseBypassUrls.has(activeAudioSourceUrl)) {
-      const bridgeUrl = activeAudioSourceUrl;
-      const resumeSec = getResumeSecondsForTrack(currentTrack);
-      mseBypassUrls.add(bridgeUrl);
-      destroyChunkedMse();
-      configureAudioCors(bridgeUrl);
-      audio.src = bridgeUrl;
-      audio.muted = isMuted;
-      audio.volume = isMuted ? 0 : volume;
-      startMountedNativePlayback(bridgeUrl, { startSeek: resumeSec });
-      return;
-    }
     const myEpoch = playbackEpoch;
     const failedTrack = currentTrack;
     const resumeSec = getResumeSecondsForTrack(failedTrack);
-    const failedSrc = failedTrack?.streamUrl || activeAudioSourceUrl || audio.currentSrc || audio.src || '';
+    const failedSrc =
+      explicitFailedSrc || failedTrack?.streamUrl || activeAudioSourceUrl || audio.currentSrc || audio.src || '';
     const failedSource = failedTrack?.streamSource || '';
     recordAudioFailureForTrack(failedTrack, failedSrc, failedSource);
     if (failedTrack?.videoId) {
@@ -6702,6 +6732,24 @@ export function initMusicPlayer() {
       renderWidget();
       notifySubscribers('error');
     }
+  }
+
+  audio.addEventListener('error', async () => {
+    if (isSilentHold || isUnlockingAudio || isSwitchingSource || activeEngine !== 'audio-el' || explicitPaused) return;
+    // If chunked MSE encountered a media error on a YouTube Bridge stream, gracefully fall back to native <audio src> once
+    if (mseState && activeAudioSourceUrl && !mseBypassUrls.has(activeAudioSourceUrl)) {
+      const bridgeUrl = activeAudioSourceUrl;
+      const resumeSec = getResumeSecondsForTrack(currentTrack);
+      mseBypassUrls.add(bridgeUrl);
+      destroyChunkedMse();
+      configureAudioCors(bridgeUrl);
+      audio.src = bridgeUrl;
+      audio.muted = isMuted;
+      audio.volume = isMuted ? 0 : volume;
+      startMountedNativePlayback(bridgeUrl, { startSeek: resumeSec });
+      return;
+    }
+    await recoverFromAudioPlaybackError();
   });
 
   function keepAudioAliveOnLifecycle(reason = 'visibility') {

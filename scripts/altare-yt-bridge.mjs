@@ -13,7 +13,7 @@
  */
 
 import crypto from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -21,9 +21,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
 
 const VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 const DEFAULT_USER_AGENT =
@@ -404,7 +401,7 @@ export function buildBridgeCorsHeaders(origin = '*', extra = {}) {
   const headers = {
     'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Range',
-    'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Content-Type, Accept-Ranges',
+    'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Content-Type, Accept-Ranges, X-Bridge-Error-Code, Retry-After',
     'Cross-Origin-Resource-Policy': 'cross-origin',
     Vary: 'Origin',
     ...extra,
@@ -586,15 +583,165 @@ export function extractYtDlpFailureText(err) {
     .map((line) => line.trim())
     .filter(Boolean);
 
+  const isTimeoutError =
+    Boolean(err?.killed) ||
+    err?.code === 'ETIMEDOUT' ||
+    err?.signal === 'SIGTERM' ||
+    err?.signal === 'SIGKILL' ||
+    /\btimed? ?out\b|\betimedout\b/i.test(String(err?.message || ''));
+
   const priorityLine =
     lines.find((l) => /cookies are no longer valid|likely been rotated|sign in to confirm|not a bot|http error 429/i.test(l)) ||
     lines.find((l) => /^ERROR:/i.test(l)) ||
     lines.find((l) => /^WARNING:/i.test(l)) ||
     lines[lines.length - 1] ||
-    String(err?.message || 'yt-dlp extraction failed').replace(/^Command failed:[^\n]*\n?/i, '').trim() ||
+    (isTimeoutError
+      ? `yt-dlp timed out (${String(err?.signal || err?.code || 'killed')})`
+      : err?.code !== undefined && err?.code !== null && String(err.code).trim()
+        ? `yt-dlp exited with code ${String(err.code).trim()}`
+        : String(err?.message || 'yt-dlp extraction failed').replace(/^Command failed:[^\n]*\n?/i, '').trim()) ||
     'yt-dlp extraction failed';
 
   return sanitizeLogMessage(priorityLine);
+}
+
+export function computeExtractCooldownMs(code = '') {
+  switch (String(code || '').trim()) {
+    case 'unavailable':
+      return 120_000;
+    case 'rate_limited':
+      return 60_000;
+    case 'timeout':
+      return 45_000;
+    case 'cookies_rotated':
+    case 'bot_check':
+    case 'cookies_missing':
+      return 30_000;
+    default:
+      return 35_000;
+  }
+}
+
+/**
+ * Runs yt-dlp in its own POSIX process group so timeouts cleanly terminate
+ * child Python/Node JS-challenge solvers instead of leaving orphan CPU hogs.
+ */
+export function runYtDlpCommand(
+  bin,
+  args = [],
+  { timeoutMs = DEFAULT_YTDLP_TIMEOUT_MS, maxBuffer = 1024 * 1024, env = process.env, killGraceMs = 1200 } = {}
+) {
+  return new Promise((resolve, reject) => {
+    const useDetached = process.platform !== 'win32';
+    let child;
+    try {
+      child = spawn(bin, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+        detached: useDetached,
+      });
+    } catch (spawnErr) {
+      reject(spawnErr);
+      return;
+    }
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let settled = false;
+    let killEscalateTimer = null;
+
+    const killProcessGroup = (sig) => {
+      if (!child?.pid) return;
+      if (useDetached) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // Fallback to direct child kill below
+        }
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // Ignore already-exited process
+      }
+    };
+
+    const appendChunk = (arr, curBytes, chunk) => {
+      if (curBytes >= maxBuffer) return curBytes;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const room = maxBuffer - curBytes;
+      if (buf.length <= room) {
+        arr.push(buf);
+        return curBytes + buf.length;
+      }
+      arr.push(buf.subarray(0, room));
+      return maxBuffer;
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      killProcessGroup('SIGTERM');
+      killEscalateTimer = setTimeout(() => {
+        killProcessGroup('SIGKILL');
+      }, killGraceMs);
+      if (killEscalateTimer && typeof killEscalateTimer.unref === 'function') {
+        killEscalateTimer.unref();
+      }
+    }, Math.max(1000, Number(timeoutMs) || DEFAULT_YTDLP_TIMEOUT_MS));
+    if (timeoutTimer && typeof timeoutTimer.unref === 'function') {
+      timeoutTimer.unref();
+    }
+
+    const finish = (err, exitCode, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killEscalateTimer) clearTimeout(killEscalateTimer);
+
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      if (timedOut) {
+        const timeoutErr = new Error(`yt-dlp timed out after ${timeoutMs}ms`);
+        timeoutErr.code = 'ETIMEDOUT';
+        timeoutErr.killed = true;
+        timeoutErr.signal = signal || 'SIGTERM';
+        timeoutErr.stdout = stdout;
+        timeoutErr.stderr = stderr;
+        reject(timeoutErr);
+        return;
+      }
+      if (exitCode !== 0) {
+        const exitErr = new Error(`yt-dlp exited with code ${exitCode ?? 'unknown'}`);
+        exitErr.code = exitCode;
+        exitErr.signal = signal || null;
+        exitErr.stdout = stdout;
+        exitErr.stderr = stderr;
+        reject(exitErr);
+        return;
+      }
+      resolve({ stdout, stderr });
+    };
+
+    child.stdout?.on('data', (chunk) => {
+      stdoutBytes = appendChunk(stdoutChunks, stdoutBytes, chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderrBytes = appendChunk(stderrChunks, stderrBytes, chunk);
+    });
+    child.once('error', (err) => finish(err));
+    child.once('close', (code, signal) => finish(null, code, signal));
+  });
 }
 
 /**
@@ -963,6 +1110,8 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
   const urlCache = new Map();
   const inflightExtracts = new Map();
+  const failedExtractCooldowns = new Map();
+  const lastStreamErrorLogByKey = new Map();
   const seenAdminNonces = new Map();
   const logs = [];
   const historySamples = [];
@@ -1122,6 +1271,45 @@ export function createAltareYtBridgeServer(customConfig = {}) {
   const WARP_CACHE_TTL_MS = 30_000;
   const fallbackAlertByVideoId = new Map();
   const viaWarpByVideoId = new Map();
+  const extractStrategyByVideoId = new Map();
+  let cookiesPotTimeoutStreak = 0;
+  let preferNoPotUntilMs = 0;
+  let preferWarpUntilMs = 0;
+
+  function pruneExpiredCooldowns(nowMs = Date.now()) {
+    for (const [k, entry] of failedExtractCooldowns.entries()) {
+      if (!entry || entry.untilMs <= nowMs) {
+        failedExtractCooldowns.delete(k);
+      }
+    }
+    while (failedExtractCooldowns.size > 400) {
+      const oldestKey = failedExtractCooldowns.keys().next().value;
+      if (!oldestKey) break;
+      failedExtractCooldowns.delete(oldestKey);
+    }
+  }
+
+  function getActiveExtractCooldown(videoId, nowMs = Date.now()) {
+    const entry = failedExtractCooldowns.get(videoId);
+    if (!entry) return null;
+    if (entry.untilMs <= nowMs) {
+      failedExtractCooldowns.delete(videoId);
+      return null;
+    }
+    return entry;
+  }
+
+  function shouldLogStreamError(videoId, code, nowMs = Date.now()) {
+    const key = `${videoId}:${code || 'err'}`;
+    const last = lastStreamErrorLogByKey.get(key) || 0;
+    if (nowMs - last < 15_000) return false;
+    lastStreamErrorLogByKey.set(key, nowMs);
+    if (lastStreamErrorLogByKey.size > 200) {
+      const oldestKey = lastStreamErrorLogByKey.keys().next().value;
+      if (oldestKey) lastStreamErrorLogByKey.delete(oldestKey);
+    }
+    return true;
+  }
 
   function parseProxyHostPort(rawProxyUrl) {
     try {
@@ -1368,7 +1556,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       ? customConfig.extractAudioUrl
       : async (videoId) => {
           const masterCookiesPath = getCachedCookiesPath();
-          const [usePotAlways, useWarpProxy] = await Promise.all([
+          const [potAvailable, useWarpProxy] = await Promise.all([
             checkPotServerActive(),
             checkWarpProxyActive(),
           ]);
@@ -1382,30 +1570,103 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             15_000,
             Number(customConfig.ytdlpTimeoutMs) || DEFAULT_YTDLP_TIMEOUT_MS
           );
+          const fallbackTimeoutMs = Math.max(15_000, Math.min(ytdlpTimeoutMs, 22_000));
+          const nowMs = Date.now();
+          const skipPotFirst = potAvailable && nowMs < preferNoPotUntilMs;
+          const tryWarpFirst = useWarpProxy && nowMs < preferWarpUntilMs;
+          const primaryUsePot = potAvailable && !skipPotFirst;
+
+          const runWithOptionalCookies = async ({
+            cookies = '',
+            usePotAlways = false,
+            proxyUrl = '',
+            playerClient = '',
+            timeoutMs = ytdlpTimeoutMs,
+          }) => {
+            const args = buildYtDlpExtractArgs(videoId, cookies, {
+              usePotAlways,
+              proxyUrl,
+              playerClient,
+            });
+            const execEnv = proxyUrl
+              ? { ...process.env, NO_PROXY: '127.0.0.1,localhost' }
+              : process.env;
+            if (cookies) {
+              return withReadOnlyCookiesCopy(cookies, async (scratchCookies) => {
+                const ckArgs = buildYtDlpExtractArgs(videoId, scratchCookies, {
+                  usePotAlways,
+                  proxyUrl,
+                  playerClient,
+                });
+                return runYtDlpCommand(ytBin, ckArgs, {
+                  timeoutMs,
+                  maxBuffer: 1024 * 1024,
+                  env: execEnv,
+                });
+              });
+            }
+            return runYtDlpCommand(ytBin, args, {
+              timeoutMs,
+              maxBuffer: 1024 * 1024,
+              env: execEnv,
+            });
+          };
+
+          const finishSuccess = (url, { viaWarp = false, strategy = 'cookies', alert = null } = {}) => {
+            if (alert) {
+              fallbackAlertByVideoId.set(videoId, alert);
+            } else {
+              fallbackAlertByVideoId.delete(videoId);
+            }
+            viaWarpByVideoId.set(videoId, viaWarp);
+            extractStrategyByVideoId.set(videoId, strategy);
+            return url;
+          };
+
+          // Fast path: if WARP/tv_simply recently proved reliable while cookies timed out/stalled, try it first!
+          if (tryWarpFirst) {
+            try {
+              const warpFastRes = await runWithOptionalCookies({
+                usePotAlways: false,
+                proxyUrl: warpProxyUrl,
+                playerClient: 'tv_simply',
+                timeoutMs: fallbackTimeoutMs,
+              });
+              const fastLine = parseUrl(warpFastRes?.stdout);
+              if (fastLine) {
+                return finishSuccess(fastLine, { viaWarp: true, strategy: 'WARP·fast' });
+              }
+            } catch (fastErr) {
+              const rescuedFast = extractRescuedAudioUrlFromError(fastErr);
+              if (rescuedFast) {
+                return finishSuccess(rescuedFast, { viaWarp: true, strategy: 'WARP·rescued' });
+              }
+              preferWarpUntilMs = 0;
+            }
+          }
+
           let primaryErrText = '';
           if (masterCookiesPath) {
             try {
-              const execRes = await withReadOnlyCookiesCopy(masterCookiesPath, async (scratchCookies) => {
-                const args = buildYtDlpExtractArgs(videoId, scratchCookies, { usePotAlways });
-                return execFileAsync(ytBin, args, {
-                  timeout: ytdlpTimeoutMs,
-                  maxBuffer: 1024 * 1024,
-                });
+              const execRes = await runWithOptionalCookies({
+                cookies: masterCookiesPath,
+                usePotAlways: primaryUsePot,
+                timeoutMs: ytdlpTimeoutMs,
               });
               const line = parseUrl(execRes?.stdout);
               if (line) {
-                fallbackAlertByVideoId.delete(videoId);
-                viaWarpByVideoId.set(videoId, false);
-                return line;
+                if (primaryUsePot) cookiesPotTimeoutStreak = 0;
+                return finishSuccess(line, {
+                  viaWarp: false,
+                  strategy: primaryUsePot ? 'cookies+pot' : 'cookies',
+                });
               }
               primaryErrText = 'yt-dlp returned empty audio URL';
             } catch (err) {
               const rescuedUrl = extractRescuedAudioUrlFromError(err);
               if (rescuedUrl) {
-                fallbackAlertByVideoId.delete(videoId);
-                viaWarpByVideoId.set(videoId, false);
                 appendLog('info', 'extract', 'URL audio berhasil diselamatkan dari output yt-dlp', { videoId });
-                return rescuedUrl;
+                return finishSuccess(rescuedUrl, { viaWarp: false, strategy: 'cookies·rescued' });
               }
               primaryErrText = extractYtDlpFailureText(err);
             }
@@ -1413,83 +1674,125 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             primaryErrText = 'Cookies file missing';
           }
 
-          // When cookies are missing/rejected, try anonymous extraction via WARP IPv4 + bgutil-pot
-          // + tv_simply (when wireproxy is active) or direct anonymous fallback so public tracks can still play.
           const primaryClassified = classifyYtDlpError(primaryErrText);
-          if (!masterCookiesPath || primaryClassified.isAuthIssue) {
-            if (useWarpProxy) {
-              try {
-                const warpArgs = buildYtDlpExtractArgs(videoId, '', {
-                  usePotAlways,
-                  proxyUrl: warpProxyUrl,
-                  playerClient: 'tv_simply',
-                });
-                const warpRes = await execFileAsync(ytBin, warpArgs, {
-                  timeout: ytdlpTimeoutMs,
-                  maxBuffer: 1024 * 1024,
-                  env: { ...process.env, NO_PROXY: '127.0.0.1,localhost' },
-                });
-                const warpLine = parseUrl(warpRes?.stdout);
-                if (warpLine) {
-                  fallbackAlertByVideoId.set(videoId, primaryClassified);
-                  viaWarpByVideoId.set(videoId, true);
-                  appendLog(
-                    'warn',
-                    'extract',
-                    `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies via WARP/tv_simply`,
-                    { videoId }
-                  );
-                  return warpLine;
-                }
-              } catch (warpErr) {
-                const rescuedWarpUrl = extractRescuedAudioUrlFromError(warpErr);
-                if (rescuedWarpUrl) {
-                  fallbackAlertByVideoId.set(videoId, primaryClassified);
-                  viaWarpByVideoId.set(videoId, true);
-                  appendLog(
-                    'warn',
-                    'extract',
-                    `Cookies ditolak (${primaryClassified.code}), URL audio WARP berhasil diselamatkan`,
-                    { videoId }
-                  );
-                  return rescuedWarpUrl;
-                }
-                // Continue to direct anonymous fallback or preserve primary cookie error.
-              }
-            }
+          const isTimeout = primaryClassified.code === 'timeout';
 
-            if (masterCookiesPath) {
-              try {
-                const anonRes = await execFileAsync(ytBin, buildYtDlpExtractArgs(videoId, '', { usePotAlways }), {
-                  timeout: ytdlpTimeoutMs,
-                  maxBuffer: 1024 * 1024,
+          // If cookies + bgutil-pot timed out, retry once without fetch_pot=always in case bgutil-pot stalled.
+          if (masterCookiesPath && isTimeout && primaryUsePot) {
+            cookiesPotTimeoutStreak += 1;
+            try {
+              const noPotRes = await runWithOptionalCookies({
+                cookies: masterCookiesPath,
+                usePotAlways: false,
+                timeoutMs: fallbackTimeoutMs,
+              });
+              const noPotLine = parseUrl(noPotRes?.stdout);
+              if (noPotLine) {
+                preferNoPotUntilMs = Date.now() + 10 * 60_000;
+                appendLog('warn', 'extract', 'Primary PoT timeout, berhasil fallback cookies tanpa PoT (10 menit)', {
+                  videoId,
                 });
-                const anonLine = parseUrl(anonRes?.stdout);
-                if (anonLine) {
-                  fallbackAlertByVideoId.set(videoId, primaryClassified);
-                  viaWarpByVideoId.set(videoId, false);
-                  appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies`, {
-                    videoId,
-                  });
-                  return anonLine;
-                }
-              } catch (anonErr) {
-                const rescuedAnonUrl = extractRescuedAudioUrlFromError(anonErr);
-                if (rescuedAnonUrl) {
-                  fallbackAlertByVideoId.set(videoId, primaryClassified);
-                  viaWarpByVideoId.set(videoId, false);
-                  appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), URL fallback berhasil diselamatkan`, {
-                    videoId,
-                  });
-                  return rescuedAnonUrl;
-                }
-                // Preserve the primary cookie-rejection message so admin sees the real cause.
+                return finishSuccess(noPotLine, { viaWarp: false, strategy: 'cookies·no-pot' });
+              }
+            } catch (noPotErr) {
+              const rescuedNoPot = extractRescuedAudioUrlFromError(noPotErr);
+              if (rescuedNoPot) {
+                preferNoPotUntilMs = Date.now() + 10 * 60_000;
+                return finishSuccess(rescuedNoPot, { viaWarp: false, strategy: 'no-pot·rescued' });
               }
             }
           }
 
+          // When cookies are missing/rejected OR timed out, try anonymous extraction via WARP IPv4 + tv_simply
+          // (skipping redundant try if we already tried WARP first) or direct anonymous fallback.
+          if (!masterCookiesPath || primaryClassified.isAuthIssue || isTimeout) {
+            if (useWarpProxy && !tryWarpFirst) {
+              try {
+                const warpRes = await runWithOptionalCookies({
+                  usePotAlways: isTimeout ? false : potAvailable,
+                  proxyUrl: warpProxyUrl,
+                  playerClient: 'tv_simply',
+                  timeoutMs: fallbackTimeoutMs,
+                });
+                const warpLine = parseUrl(warpRes?.stdout);
+                if (warpLine) {
+                  if (isTimeout) {
+                    preferWarpUntilMs = Date.now() + 5 * 60_000;
+                  }
+                  appendLog(
+                    'warn',
+                    'extract',
+                    isTimeout
+                      ? 'Ekstraksi cookies timeout, berhasil fallback via WARP/tv_simply'
+                      : `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies via WARP/tv_simply`,
+                    { videoId }
+                  );
+                  return finishSuccess(warpLine, {
+                    viaWarp: true,
+                    strategy: isTimeout ? 'WARP·timeout-fb' : 'WARP',
+                    alert: primaryClassified.isAuthIssue ? primaryClassified : null,
+                  });
+                }
+              } catch (warpErr) {
+                const rescuedWarpUrl = extractRescuedAudioUrlFromError(warpErr);
+                if (rescuedWarpUrl) {
+                  if (isTimeout) {
+                    preferWarpUntilMs = Date.now() + 5 * 60_000;
+                  }
+                  appendLog(
+                    'warn',
+                    'extract',
+                    `Fallback URL audio WARP berhasil diselamatkan (${primaryClassified.code})`,
+                    { videoId }
+                  );
+                  return finishSuccess(rescuedWarpUrl, {
+                    viaWarp: true,
+                    strategy: 'WARP·rescued',
+                    alert: primaryClassified.isAuthIssue ? primaryClassified : null,
+                  });
+                }
+              }
+            }
+
+            if (masterCookiesPath && primaryClassified.isAuthIssue) {
+              try {
+                const anonRes = await runWithOptionalCookies({
+                  usePotAlways: potAvailable,
+                  timeoutMs: fallbackTimeoutMs,
+                });
+                const anonLine = parseUrl(anonRes?.stdout);
+                if (anonLine) {
+                  appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies`, {
+                    videoId,
+                  });
+                  return finishSuccess(anonLine, {
+                    viaWarp: false,
+                    strategy: 'anon',
+                    alert: primaryClassified,
+                  });
+                }
+              } catch (anonErr) {
+                const rescuedAnonUrl = extractRescuedAudioUrlFromError(anonErr);
+                if (rescuedAnonUrl) {
+                  appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), URL fallback berhasil diselamatkan`, {
+                    videoId,
+                  });
+                  return finishSuccess(rescuedAnonUrl, {
+                    viaWarp: false,
+                    strategy: 'anon·rescued',
+                    alert: primaryClassified,
+                  });
+                }
+              }
+            }
+          }
+
+          if (cookiesPotTimeoutStreak >= 2) {
+            preferNoPotUntilMs = Date.now() + 10 * 60_000;
+          }
           fallbackAlertByVideoId.delete(videoId);
           viaWarpByVideoId.delete(videoId);
+          extractStrategyByVideoId.delete(videoId);
           throw new Error(primaryErrText);
         };
 
@@ -1523,6 +1826,20 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       urlCache.delete(videoId);
     }
 
+    if (!forceRefresh) {
+      const cooldown = getActiveExtractCooldown(videoId);
+      if (cooldown) {
+        const retryAfterSec = Math.max(1, Math.ceil((cooldown.untilMs - Date.now()) / 1000));
+        const cdErr = new Error(cooldown.detail || 'yt-dlp cooldown active');
+        cdErr.isBridgeExtractError = true;
+        cdErr.fromCooldown = true;
+        cdErr.alreadyLogged = true;
+        cdErr.bridgeErrorCode = cooldown.code || 'extract_failed';
+        cdErr.retryAfterSec = retryAfterSec;
+        throw cdErr;
+      }
+    }
+
     stats.cacheMisses += 1;
     if (inflightExtracts.has(videoId)) {
       return inflightExtracts.get(videoId);
@@ -1546,7 +1863,10 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         const maxCacheMs = 3 * 60 * 60 * 1000;
         const expiresAtMs = urlExp > now ? Math.min(urlExp, now + maxCacheMs) : now + maxCacheMs;
         const viaWarp = Boolean(viaWarpByVideoId.get(videoId));
+        const strategy = extractStrategyByVideoId.get(videoId) || (viaWarp ? 'WARP' : '');
         viaWarpByVideoId.delete(videoId);
+        extractStrategyByVideoId.delete(videoId);
+        failedExtractCooldowns.delete(videoId);
         urlCache.set(videoId, { url: directUrl, savedAtMs: now, expiresAtMs, viaWarp });
         if (urlCache.size > 400) {
           const oldestKey = urlCache.keys().next().value;
@@ -1566,7 +1886,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         } else {
           lastAuthAlert = null;
         }
-        appendLog('info', 'extract', `Ekstrak audio berhasil (${latencyMs} ms${viaWarp ? ' · WARP' : ''})`, {
+        appendLog('info', 'extract', `Ekstrak audio berhasil (${latencyMs} ms${strategy ? ` · ${strategy}` : ''})`, {
           videoId,
           latencyMs,
         });
@@ -1575,6 +1895,16 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         stats.ytDlpFailures += 1;
         stats.lastErrorAt = new Date().toISOString();
         const classified = classifyYtDlpError(err?.message || 'error');
+        const cooldownMs = Number(customConfig.extractFailureCooldownMs ?? computeExtractCooldownMs(classified.code));
+        if (cooldownMs > 0) {
+          const nowFail = Date.now();
+          failedExtractCooldowns.set(videoId, {
+            code: classified.code,
+            detail: classified.detail,
+            untilMs: nowFail + cooldownMs,
+          });
+          pruneExpiredCooldowns(nowFail);
+        }
         if (classified.isAuthIssue || classified.code === 'rate_limited') {
           lastAuthAlert = {
             code: classified.code,
@@ -1589,7 +1919,12 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           videoId,
           latencyMs: Date.now() - startedMs,
         });
-        throw err;
+        const wrappedErr = err instanceof Error ? err : new Error(String(err || 'yt-dlp extraction failed'));
+        wrappedErr.isBridgeExtractError = true;
+        wrappedErr.alreadyLogged = true;
+        wrappedErr.bridgeErrorCode = classified.code;
+        wrappedErr.retryAfterSec = Math.max(1, Math.ceil(Math.max(0, cooldownMs) / 1000));
+        throw wrappedErr;
       } finally {
         inflightExtracts.delete(videoId);
       }
@@ -1680,6 +2015,10 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       return { ok: false, error: 'Tidak ada path cookies yang bisa ditulisi di VPS.' };
     }
     urlCache.clear();
+    failedExtractCooldowns.clear();
+    cookiesPotTimeoutStreak = 0;
+    preferNoPotUntilMs = 0;
+    preferWarpUntilMs = 0;
     lastAuthAlert = null;
     cookiesPathCache = { value: savedPaths[0], checkedAtMs: Date.now() };
     appendLog('info', 'cookies', `Cookies diperbarui (${parsed.totalCookies} entri, ${savedPaths[0]})`);
@@ -1726,6 +2065,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       bridge: {
         ...stats,
         cacheSize: urlCache.size,
+        cooldownCount: failedExtractCooldowns.size,
         cacheItems: cacheItems.slice(-25).reverse(),
         secretConfigured: Boolean(secret),
         potServerActive: potHealthCache.active,
@@ -1905,6 +2245,10 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       if (reqUrl.pathname === '/admin/cache/clear' && req.method === 'POST') {
         const cleared = urlCache.size;
         urlCache.clear();
+        failedExtractCooldowns.clear();
+        cookiesPotTimeoutStreak = 0;
+        preferNoPotUntilMs = 0;
+        preferWarpUntilMs = 0;
         appendLog('info', 'system', `Cache audio dibersihkan (${cleared} entri)`);
         sendJson(res, 200, { ok: true, cleared }, corsOrigin);
         return;
@@ -1996,6 +2340,12 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       const cached = urlCache.get(videoId);
       if (cached && cached.url && cached.expiresAtMs - Date.now() > 180_000) {
         sendJson(res, 200, { ok: true, status: 'cached', videoId }, corsOrigin);
+        return;
+      }
+      const cooldown = getActiveExtractCooldown(videoId);
+      if (cooldown) {
+        const retryAfterSec = Math.max(1, Math.ceil((cooldown.untilMs - Date.now()) / 1000));
+        sendJson(res, 200, { ok: false, status: 'cooldown', videoId, code: cooldown.code, retryAfterSec }, corsOrigin);
         return;
       }
       if (inflightExtracts.has(videoId)) {
@@ -2224,8 +2574,31 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       if (!res.writableEnded) res.end();
     } catch (err) {
       if (err?.name === 'AbortError' || res.writableEnded) return;
-      appendLog('error', 'stream', `Gagal stream: ${err?.message || 'error'}`, { videoId });
-      sendJson(res, 502, { ok: false, error: 'Bridge audio extraction/stream error' }, corsOrigin);
+      const errCode = String(err?.bridgeErrorCode || '');
+      const fromCooldown = Boolean(err?.fromCooldown);
+      const retryAfterSec = Number(err?.retryAfterSec) || 0;
+      const shouldLog =
+        !err?.alreadyLogged && shouldLogStreamError(videoId, errCode || 'stream_error');
+      if (shouldLog) {
+        appendLog('error', 'stream', `Gagal stream: ${err?.message || 'error'}`, { videoId });
+      }
+      const status = fromCooldown ? 503 : 502;
+      const extraHeaders = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      };
+      if (errCode) extraHeaders['X-Bridge-Error-Code'] = errCode;
+      if (fromCooldown && retryAfterSec > 0) extraHeaders['Retry-After'] = String(retryAfterSec);
+      res.writeHead(status, buildBridgeCorsHeaders(corsOrigin, extraHeaders));
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: fromCooldown ? 'Bridge audio extraction cooldown' : 'Bridge audio extraction/stream error',
+          ...(errCode ? { code: errCode } : {}),
+          ...(err?.isBridgeExtractError ? { retryable: false } : {}),
+          ...(retryAfterSec > 0 ? { retryAfterSec } : {}),
+        })
+      );
     }
   });
 

@@ -19,11 +19,13 @@ import {
   buildUpstreamRequestHeaders,
   buildYtDlpExtractArgs,
   classifyYtDlpError,
+  computeExtractCooldownMs,
   createAltareYtBridgeServer,
   extractFetchErrorMessage,
   extractYtDlpFailureText,
   parseAndValidateNetscapeCookies,
   parseCurlHeaderBlock,
+  runYtDlpCommand,
   sanitizeLogMessage,
   shouldRetryUpstream403,
   signAdminBridgeRequest,
@@ -1203,6 +1205,137 @@ describe('music-admin-core edge API & subdomain middleware', () => {
       env
     );
     assert.equal((await afterOut.json()).authenticated, false);
+  });
+
+  it('preserves real yt-dlp timeout errors, kills hung subprocesses, and stops retry storms with cooldown + log dedup', async () => {
+    // 1. Timeout masking regression check (empty stderr + killed/SIGTERM must classify as 'timeout', never generic extract_failed)
+    const timeoutText = extractYtDlpFailureText({
+      killed: true,
+      signal: 'SIGTERM',
+      code: 'ETIMEDOUT',
+      stderr: '',
+      stdout: '',
+      message: 'Command failed: /bin/yt --cookies /root/c.txt https://www.youtube.com/watch?v=6cHTZc12345',
+    });
+    assert.match(timeoutText, /timed out/i);
+    assert.equal(timeoutText.includes('/root/c.txt'), false);
+    assert.equal(classifyYtDlpError(timeoutText).code, 'timeout');
+
+    const exitText = extractYtDlpFailureText({
+      code: 1,
+      stderr: '',
+      stdout: '',
+      message: 'Command failed: /bin/yt --cookies /tmp/secret.txt',
+    });
+    assert.equal(exitText, 'yt-dlp exited with code 1');
+    assert.equal(exitText.includes('/tmp/secret.txt'), false);
+
+    assert.equal(computeExtractCooldownMs('unavailable'), 120_000);
+    assert.equal(computeExtractCooldownMs('rate_limited'), 60_000);
+    assert.equal(computeExtractCooldownMs('timeout'), 45_000);
+    assert.equal(computeExtractCooldownMs('extract_failed'), 35_000);
+
+    // 2. runYtDlpCommand kills hung child cleanly and preserves stdout/timeout flags
+    let caughtTimeout = null;
+    try {
+      await runYtDlpCommand(process.execPath, ['-e', 'console.log("partial-out"); setTimeout(() => {}, 10000);'], {
+        timeoutMs: 1000,
+        killGraceMs: 250,
+      });
+    } catch (err) {
+      caughtTimeout = err;
+    }
+    assert.ok(caughtTimeout);
+    assert.equal(caughtTimeout.killed, true);
+    assert.equal(caughtTimeout.code, 'ETIMEDOUT');
+    assert.match(caughtTimeout.stdout, /partial-out/);
+
+    // 3. Bridge cooldown cache + log deduplication + X-Bridge-Error-Code / Retry-After headers
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-cooldown-test-'));
+    const cookiesFile = path.join(tmpDir, 'c.txt');
+    fs.writeFileSync(cookiesFile, buildSampleCookies(), 'utf8');
+    let extractCalls = 0;
+
+    const bridge = createAltareYtBridgeServer({
+      secret: 'cooldown-test-secret-123',
+      port: 0,
+      host: '127.0.0.1',
+      cookiesPath: cookiesFile,
+      disableSampleTimer: true,
+      extractFailureCooldownMs: 30_000,
+      extractAudioUrl: async () => {
+        extractCalls += 1;
+        await new Promise((r) => setTimeout(r, 40));
+        throw new Error('yt-dlp timed out (SIGTERM)');
+      },
+    });
+
+    const { host, port } = await bridge.start();
+    const baseUrl = `http://${host}:${port}`;
+    try {
+      const signedUrl = await buildSignedBridgeStreamUrl({
+        bridgeUrl: baseUrl,
+        videoId: '6cHTZc12345',
+        secret: 'cooldown-test-secret-123',
+      });
+
+      // Concurrent requests share one extraction job
+      const [r1, r2] = await Promise.all([fetch(signedUrl), fetch(signedUrl)]);
+      assert.equal(r1.status, 502);
+      assert.equal(r2.status, 502);
+      assert.equal(extractCalls, 1);
+      assert.equal(r1.headers.get('x-bridge-error-code'), 'timeout');
+      const j1 = await r1.json();
+      assert.equal(j1.retryable, false);
+      assert.equal(j1.code, 'timeout');
+
+      // Subsequent /stream hits cooldown immediately (HTTP 503, Retry-After, 0 extra extracts)
+      const r3 = await fetch(signedUrl);
+      assert.equal(r3.status, 503);
+      assert.equal(r3.headers.get('x-bridge-error-code'), 'timeout');
+      assert.ok(Number(r3.headers.get('retry-after')) >= 1);
+      const j3 = await r3.json();
+      assert.equal(j3.retryable, false);
+      assert.equal(extractCalls, 1);
+
+      // /prefetch respects cooldown too
+      const pf = await fetch(signedUrl.replace('/stream?', '/prefetch?'));
+      assert.equal(pf.status, 200);
+      assert.equal((await pf.json()).status, 'cooldown');
+      assert.equal(extractCalls, 1);
+
+      // Telemetry shows only 1 extraction failure log (no spammy duplicate 'Gagal stream' entries)
+      const hTel = await signAdminBridgeHeaders({
+        method: 'GET',
+        pathname: '/admin/telemetry',
+        secret: 'cooldown-test-secret-123',
+      });
+      const tel = await (await fetch(`${baseUrl}/admin/telemetry`, { headers: hTel })).json();
+      assert.equal(tel.bridge.cooldownCount, 1);
+      const streamFailLogs = tel.logs.filter((l) => l.category === 'stream');
+      const extractFailLogs = tel.logs.filter((l) => l.category === 'extract');
+      assert.equal(extractFailLogs.length, 1);
+      assert.equal(streamFailLogs.length, 0);
+
+      // Clearing cache resets cooldowns cleanly
+      const hClr = await signAdminBridgeHeaders({
+        method: 'POST',
+        pathname: '/admin/cache/clear',
+        bodyText: '{}',
+        secret: 'cooldown-test-secret-123',
+      });
+      await fetch(`${baseUrl}/admin/cache/clear`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...hClr },
+        body: '{}',
+      });
+      const r4 = await fetch(signedUrl);
+      assert.equal(r4.status, 502);
+      assert.equal(extractCalls, 2);
+    } finally {
+      await bridge.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
