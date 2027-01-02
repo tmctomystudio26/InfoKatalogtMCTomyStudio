@@ -3820,6 +3820,28 @@ export function createToolsHubController({
       sourcePill.textContent = sourceBadge.label;
     }
 
+    const bgBadge = card.querySelector('.ytm-bg-badge');
+    if (bgBadge) {
+      bgBadge.title =
+        mState.activeEngine === 'yt-iframe' && mState.isDesktopBrowser === false
+          ? mState.isWarmingBackgroundAudio
+            ? 'Lagu sedang diputar sambil menyiapkan aliran audio latar belakang agar tetap berputar saat layar mati.'
+            : 'Lagu ini hanya tersedia via pemutar YouTube Asli; di Chrome mobile, audio berhenti saat keluar tab atau layar mati.'
+          : 'Tetap memutar otomatis di latar belakang, layar mati & Gambar dalam Gambar';
+      const bgLabelEl = bgBadge.querySelector('span:last-child');
+      if (bgLabelEl) {
+        bgLabelEl.textContent = mState.pipHeadsetMode
+          ? '🎧 Mode Headset (Tanpa PiP)'
+          : mState.activeEngine === 'yt-iframe' && mState.isDesktopBrowser === false
+          ? mState.isWarmingBackgroundAudio
+            ? 'Menyiapkan Audio Latar Belakang...'
+            : 'Mode YouTube (Tab/Layar Harus Aktif)'
+          : mState.activeEngine === 'audio-el' && !mState.isSilentHold
+          ? 'Audio Latar Belakang Aktif'
+          : 'Latar Belakang & PiP Aktif';
+      }
+    }
+
     const playBtn = card.querySelector('#music-hub-play-btn');
     if (playBtn) {
       playBtn.classList.toggle('is-playing', Boolean(mState.isPlaying));

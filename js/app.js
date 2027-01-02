@@ -2188,7 +2188,7 @@ async function bootstrap() {
   const bootMusicLazy = () => {
     if (musicBooted) return;
     musicBooted = true;
-    import('./music.js?v=163')
+    import('./music.js?v=164')
       .then((m) => {
         const ctrl = m.initMusicPlayer?.();
         if (ctrl && typeof window !== 'undefined' && window.__manifestudioMusicSiteConfig?.resolved) {

@@ -2358,6 +2358,11 @@ export function initMusicPlayer() {
         if (isTrulyPlaying) {
           isLoading = false;
           finishLoadingProgress();
+          try {
+            if (ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo();
+          } catch {
+            // Ignore YT pause error
+          }
         }
         lastError = '';
         consecutiveErrors = 0;
@@ -2844,7 +2849,9 @@ export function initMusicPlayer() {
           if (parsed.status === 'need-more') {
             const needEnd = Math.min(2 * 1024 * 1024 - 1, Math.max(parsed.requiredBytes - 1, 262143));
             if (needEnd > leadBytes.byteLength - 1) {
-              const moreBytes = await fetchRangeWithRetry(0, needEnd, seekGen);
+              const moreBytes = await fetchRangeWithRetry(0, needEnd, seekGen, {
+                onProgress: onStartupBytesProgress,
+              });
               if (!moreBytes || state.destroyed || seekGen !== state.lastSeekGen) return;
               leadBytes = moreBytes;
               parsed = parseIsoBmffInitAndSidx(leadBytes);
@@ -2901,6 +2908,7 @@ export function initMusicPlayer() {
               if (!fragOk || state.destroyed || seekGen !== state.lastSeekGen) return;
               state.nextSegIndex = appendedUpTo + 1;
               ensureInitialPlayback();
+              pumpNextBatches({ isFirstAfterSeek: true });
             } else {
               state.nextSegIndex = 0;
               await pumpNextBatches({ isFirstAfterSeek: true });
@@ -2972,14 +2980,25 @@ export function initMusicPlayer() {
           .then(() => {
             if (activeAudioSourceUrl !== cleanUrl || explicitPaused) return;
             applyPendingAudioSeek();
+            const isTrulyPlaying = audio.readyState >= 3 || (audio.currentTime || 0) >= 0.25;
             isPlaying = true;
-            isLoading = false;
+            if (isTrulyPlaying) {
+              isLoading = false;
+              finishLoadingProgress();
+              try {
+                if (ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo();
+              } catch {
+                // Ignore YT pause error
+              }
+            }
             consecutiveErrors = 0;
             startTimeTicker();
             syncMediaPositionState();
             renderWidget();
-            notifySubscribers('play');
-            scheduleStreamPrewarm(600);
+            notifySubscribers(isTrulyPlaying ? 'play' : 'loading');
+            if (isTrulyPlaying) {
+              scheduleStreamPrewarm(600);
+            }
           })
           .catch((err) => {
             if (err?.name === 'AbortError') return;
@@ -3966,16 +3985,37 @@ export function initMusicPlayer() {
       if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== target.id) {
         return false;
       }
-      try {
-        if (ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo();
-      } catch {
-        // Ignore
+      const isAsyncAttach = attachStatus === 'hls-loading' || attachStatus === 'mse-loading';
+      const isHiddenForPause = typeof document !== 'undefined' && Boolean(document.hidden);
+      if (isAsyncAttach || isHiddenForPause) {
+        if (isHiddenForPause) {
+          try {
+            if (ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo();
+          } catch {
+            // Ignore
+          }
+        }
+      } else {
+        try {
+          if (ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo();
+        } catch {
+          // Ignore
+        }
       }
       applyPendingAudioSeek();
       backgroundAttemptDoneForTrackId = '';
+      const isTrulyPlayingNow =
+        !isAsyncAttach && (audio.readyState >= 3 || (audio.currentTime || 0) >= 0.25);
       isPlaying = true;
-      isLoading = false;
-      finishLoadingProgress();
+      if (isTrulyPlayingNow) {
+        isLoading = false;
+        finishLoadingProgress();
+      } else {
+        isLoading = true;
+        if (!isSearching) {
+          beginLoadingProgress('buffering', 'Memuat audio latar belakang...', 40);
+        }
+      }
       lastError = '';
       consecutiveErrors = 0;
       startTimeTicker();
@@ -3989,7 +4029,7 @@ export function initMusicPlayer() {
         trackSelectionSource,
       });
       renderWidget();
-      notifySubscribers('play');
+      notifySubscribers(isTrulyPlayingNow ? 'play' : 'loading');
       return true;
     } catch {
       clearSwitchingSourceSoon(0);
@@ -6838,6 +6878,11 @@ export function initMusicPlayer() {
       markBridgeWarmed(currentTrack.videoId);
     }
     const wasLoadingOrPaused = !isPlaying || isLoading || Boolean(lastError);
+    try {
+      if (ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo();
+    } catch {
+      // Ignore YT pause error
+    }
     isPlaying = true;
     isLoading = false;
     finishLoadingProgress();
@@ -7382,16 +7427,21 @@ export function initMusicPlayer() {
             ytPlayer.seekTo?.(resumeSec, true);
           }
           ytPlayer.playVideo();
-          const wasChanged = !isPlaying || Boolean(lastError) || isLoading;
+          const ytActuallyPlaying = getYtPlayerStateSafe() === 1;
+          const wasChanged = !isPlaying || Boolean(lastError) || isLoading !== !ytActuallyPlaying;
           isPlaying = true;
-          isLoading = false;
-          finishLoadingProgress();
+          if (ytActuallyPlaying) {
+            isLoading = false;
+            finishLoadingProgress();
+          } else {
+            isLoading = true;
+          }
           lastError = '';
           startTimeTicker();
           syncMediaPositionState();
           if (wasChanged) {
             renderWidget();
-            notifySubscribers('play');
+            notifySubscribers(ytActuallyPlaying ? 'play' : 'loading');
           }
         } catch {
           // Ignore YT resume error
