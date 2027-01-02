@@ -2243,6 +2243,10 @@ export function initMusicPlayer() {
     const st = mseState;
     mseState = null;
     st.destroyed = true;
+    if (st.startupWatchdogTimer) {
+      clearTimeout(st.startupWatchdogTimer);
+      st.startupWatchdogTimer = null;
+    }
     if (st.pumpTimer) {
       clearInterval(st.pumpTimer);
       st.pumpTimer = null;
@@ -2359,6 +2363,8 @@ export function initMusicPlayer() {
       ended: false,
       fallbackTriggered: false,
       pumpTimer: null,
+      startupWatchdogTimer: null,
+      startupBytesExtended: false,
       seekingHandler: null,
       startRequested: false,
       pendingStartSeekSec: Math.max(0, Number(startSeconds) || 0),
@@ -2369,6 +2375,44 @@ export function initMusicPlayer() {
       onSeek: null,
     };
     mseState = state;
+
+    const clearStartupWatchdog = () => {
+      if (state.startupWatchdogTimer) {
+        clearTimeout(state.startupWatchdogTimer);
+        state.startupWatchdogTimer = null;
+      }
+    };
+
+    const armStartupWatchdog = (timeoutMs) => {
+      clearStartupWatchdog();
+      if (state.destroyed || state.startRequested || state.fallbackTriggered || !isYoutubeBridgeStreamUrl(cleanUrl)) {
+        return;
+      }
+      state.startupWatchdogTimer = setTimeout(() => {
+        state.startupWatchdogTimer = null;
+        if (state.destroyed || state.startRequested || state.fallbackTriggered || activeAudioSourceUrl !== cleanUrl || explicitPaused) {
+          return;
+        }
+        const track = currentTrack;
+        const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
+        const resumeAt = Math.max(state.pendingStartSeekSec || 0, getResumeSecondsForTrack(track));
+        if ((isDesktopBrowser || !isHiddenNow) && track?.videoId && !failedYtIframeVideoIds.has(track.videoId)) {
+          state.fallbackTriggered = true;
+          destroyChunkedMse();
+          if (typeof console !== 'undefined' && console.debug) {
+            console.debug('[music-mse] bridge cold-start timeout, switching immediately to YouTube Asli');
+          }
+          startYoutubePlaybackForTrack(track, resumeAt, { quietSwap: true });
+          return;
+        }
+        if (isHiddenNow && track) {
+          state.fallbackTriggered = true;
+          destroyChunkedMse();
+          recoverFromAudioPlaybackError(cleanUrl);
+        }
+      }, timeoutMs);
+    };
+    armStartupWatchdog(7500);
 
     const handleFatalBridgeFailure = (err) => {
       if (state.destroyed || state.fallbackTriggered || activeAudioSourceUrl !== cleanUrl) return;
@@ -2579,6 +2623,7 @@ export function initMusicPlayer() {
     const ensureInitialPlayback = () => {
       if (state.startRequested || state.destroyed || activeAudioSourceUrl !== cleanUrl) return;
       state.startRequested = true;
+      clearStartupWatchdog();
       startMountedNativePlayback(cleanUrl, { startSeek: state.pendingStartSeekSec });
       state.pendingStartSeekSec = 0;
     };
@@ -2724,6 +2769,10 @@ export function initMusicPlayer() {
           const initialEndByte = startAt > 2 ? 65535 : MSE_STARTUP_BYTES - 1;
           let lastUiProgressAt = 0;
           const onStartupBytesProgress = (received, total) => {
+            if (!state.startupBytesExtended && received >= 16 * 1024) {
+              state.startupBytesExtended = true;
+              armStartupWatchdog(12000);
+            }
             if (!isLoading || state.destroyed || seekGen !== state.lastSeekGen) return;
             const now = Date.now();
             if (received < total && now - lastUiProgressAt < 220) return;
@@ -4481,11 +4530,20 @@ export function initMusicPlayer() {
           }
           const isTabHidden = typeof document !== 'undefined' && document.hidden;
           const tryFreshFallbackThenYt = () => {
-            resolveBackgroundStreamForTrack(track, {
+            const canYtFast =
+              Boolean(track.videoId) && !failedYtIframeVideoIds.has(track.videoId) && (isDesktopBrowser || !isTabHidden);
+            const bgRetryPromise = resolveBackgroundStreamForTrack(track, {
               allowAltYt: true,
               bypassCache: true,
               priority: true,
-            })
+            });
+            const racedRetry = canYtFast
+              ? Promise.race([
+                  bgRetryPromise,
+                  new Promise((resolve) => setTimeout(() => resolve(''), 4000)),
+                ])
+              : bgRetryPromise;
+            racedRetry
               .then((freshUrl) => {
                 if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
                 if (
@@ -6720,13 +6778,21 @@ export function initMusicPlayer() {
     const retriesSoFar = failedTrack?.id ? (audioRetryCountByTrackId.get(failedTrack.id) || 0) : 99;
     if (failedTrack && retriesSoFar < 2 && !explicitPaused) {
       const queuedFallback = consumeNextFallbackStream(failedTrack);
-      const altResolved =
-        queuedFallback ||
-        (await resolveBackgroundStreamForTrack(failedTrack, {
+      const canFastYtFallback =
+        Boolean(failedTrack.videoId) &&
+        !failedYtIframeVideoIds.has(failedTrack.videoId) &&
+        (isDesktopBrowser || typeof document === 'undefined' || !document.hidden);
+      const resolveFallback = () => {
+        const p = resolveBackgroundStreamForTrack(failedTrack, {
           allowAltYt: true,
           bypassCache: true,
           priority: true,
-        }).catch(() => ''));
+        }).catch(() => '');
+        return canFastYtFallback
+          ? Promise.race([p, new Promise((resolve) => setTimeout(() => resolve(''), 4000))])
+          : p;
+      };
+      const altResolved = queuedFallback || (await resolveFallback());
       if (
         myEpoch === playbackEpoch &&
         altResolved &&
