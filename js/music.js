@@ -2053,6 +2053,12 @@ export function initMusicPlayer() {
     }
   }
 
+  function isSilentHoldAudioSource() {
+    if (isSilentHold) return true;
+    if (!silentWavUrl) return false;
+    return audio.src === silentWavUrl || audio.currentSrc === silentWavUrl;
+  }
+
   function saveEqState() {
     try {
       localStorage.setItem(MUSIC_EQ_STORAGE_KEY, JSON.stringify(eqState));
@@ -3213,8 +3219,9 @@ export function initMusicPlayer() {
       if (audio.paused) {
         const p = audio.play();
         if (p && typeof p.catch === 'function') {
-          p.catch(() => {
-            if (isSilentHold) {
+          p.catch((err) => {
+            if (err?.name === 'AbortError') return;
+            if (isSilentHold && (err?.name === 'NotAllowedError' || err?.name === 'NotSupportedError')) {
               isSilentHold = false;
               audioElUnlocked = false;
             }
@@ -3287,7 +3294,14 @@ export function initMusicPlayer() {
       notifySubscribers('play');
       return;
     }
-    const resumeSec = getResumeSecondsForTrack(currentTrack);
+    if (currentTrack?.duration >= MIN_FULL_TRACK_SECONDS && duration < MIN_FULL_TRACK_SECONDS) {
+      duration = Number(currentTrack.duration);
+    }
+    const rawResumeSec = getResumeSecondsForTrack(currentTrack);
+    const resumeSec =
+      isSilentHoldAudioSource() && rawResumeSec <= 12 && (currentTrack?.duration || 0) >= MIN_FULL_TRACK_SECONDS
+        ? 0
+        : rawResumeSec;
     currentTime = resumeSec;
     recordGoodPosition(currentTrack, resumeSec);
     if (currentTrack?.id) {
@@ -3399,7 +3413,7 @@ export function initMusicPlayer() {
       queueTotal: activeList.length,
       activeEngine,
       isDesktopBrowser,
-      isSilentHold,
+      isSilentHold: isSilentHoldAudioSource(),
       isWarmingBackgroundAudio: Boolean(bridgeWarmWaitTrackId && currentTrack?.id === bridgeWarmWaitTrackId),
       isPipOpen,
       pipHeadsetMode,
@@ -3651,6 +3665,7 @@ export function initMusicPlayer() {
           if (
             !isDesktopBrowser &&
             isSilentHold &&
+            !bridgeWarmPollActive &&
             !backgroundHandoffInFlight &&
             ytState !== 1 &&
             ytState !== 3 &&
@@ -3661,6 +3676,7 @@ export function initMusicPlayer() {
           }
           if (
             currentTrack &&
+            !bridgeWarmPollActive &&
             backgroundAttemptDoneForTrackId !== currentTrack.id &&
             canHandoffCurrentTrack('bg-watchdog-upgrade')
           ) {
@@ -3669,7 +3685,7 @@ export function initMusicPlayer() {
         }
         return;
       }
-      if (activeEngine === 'audio-el' && !isSilentHold) {
+      if (activeEngine === 'audio-el' && !isSilentHoldAudioSource()) {
         const dur =
           Number.isFinite(audio.duration) && audio.duration > 0
             ? audio.duration
@@ -4459,7 +4475,16 @@ export function initMusicPlayer() {
           return;
         }
         const elapsedMs = Date.now() - startedAtMs;
-        if (status === 'cooldown' || elapsedMs >= 48000) {
+        if (status === 'cooldown' || elapsedMs >= 75000) {
+          const fastFb = findVerifiedInstantBackgroundFallback(track);
+          if (fastFb?.streamUrl) {
+            track.streamUrl = fastFb.streamUrl;
+            track.streamSource = String(fastFb.source || '');
+            track.verifiedMatch = true;
+            clearBridgeWarmWaitState(track.id, { rerender: false });
+            handoffToBackgroundSafeAudio('bridge-warm-ready', resumeSec);
+            return;
+          }
           clearBridgeWarmWaitState(track.id);
           const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
           if (isHiddenNow && !isDesktopBrowser) {
@@ -4477,7 +4502,7 @@ export function initMusicPlayer() {
           clearBridgeWarmWaitState(track.id);
           return;
         }
-        if (Date.now() - startedAtMs >= 48000) {
+        if (Date.now() - startedAtMs >= 75000) {
           clearBridgeWarmWaitState(track.id);
           const isHiddenNow = typeof document !== 'undefined' && Boolean(document.hidden);
           if (isHiddenNow && !isDesktopBrowser) {
@@ -4972,7 +4997,26 @@ export function initMusicPlayer() {
                 propagateResolvedStreamToPools(track, lateUrl);
                 executePlaybackNow(track, { startSeconds: getResumeSecondsForTrack(track) });
               } else {
-                pauseSilentHoldOnBackgroundFailure('bg-unavailable');
+                // Retry once in background before giving up on a locked screen
+                resolveBackgroundStreamForTrack(track, {
+                  allowAltYt: true,
+                  bypassCache: true,
+                  priority: true,
+                })
+                  .then((retryUrl) => {
+                    if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
+                    if (retryUrl && !failedStreamUrls.has(retryUrl) && !isBlockedAudioWrapperUrl(retryUrl)) {
+                      propagateResolvedStreamToPools(track, retryUrl);
+                      executePlaybackNow(track, { startSeconds: getResumeSecondsForTrack(track) });
+                    } else {
+                      pauseSilentHoldOnBackgroundFailure('bg-unavailable');
+                    }
+                  })
+                  .catch(() => {
+                    if (myEpoch === playbackEpoch && !explicitPaused && currentTrack?.id === track.id) {
+                      pauseSilentHoldOnBackgroundFailure('bg-unavailable');
+                    }
+                  });
               }
             })
             .catch(() => {
@@ -6831,7 +6875,7 @@ export function initMusicPlayer() {
   // Native HTML5 <audio> lifecycle listeners (continues playing & auto-advancing when screen is off or tab is hidden!)
   ['loadedmetadata', 'durationchange', 'canplay'].forEach((evName) => {
     audio.addEventListener(evName, () => {
-      if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el') return;
+      if (isSilentHoldAudioSource() || isUnlockingAudio || activeEngine !== 'audio-el') return;
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         // Runtime guard: reject any short preview stream (< 75s) and switch to full-length track
         if (audio.duration < MIN_FULL_TRACK_SECONDS && currentTrack) {
@@ -6854,7 +6898,7 @@ export function initMusicPlayer() {
   });
 
   audio.addEventListener('play', () => {
-    if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el') return;
+    if (isSilentHoldAudioSource() || isUnlockingAudio || activeEngine !== 'audio-el') return;
     audioElUnlocked = true;
     autoResumeAttempts = 0;
     const isTrulyPlaying = audio.readyState >= 3 || (audio.currentTime || 0) >= 0.25;
@@ -6873,7 +6917,7 @@ export function initMusicPlayer() {
   });
 
   audio.addEventListener('playing', () => {
-    if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el') return;
+    if (isSilentHoldAudioSource() || isUnlockingAudio || activeEngine !== 'audio-el') return;
     if (isYoutubeBridgeStreamUrl(activeAudioSourceUrl) && currentTrack?.videoId) {
       markBridgeWarmed(currentTrack.videoId);
     }
@@ -6902,7 +6946,7 @@ export function initMusicPlayer() {
   // Native timeupdate fires even when setInterval is throttled in background tabs or locked screens!
   // We also trigger auto-next 0.8s before track end so mobile OS audio focus never drops between tracks.
   audio.addEventListener('timeupdate', () => {
-    if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el' || isSeeking || isSwitchingSource) {
+    if (isSilentHoldAudioSource() || isUnlockingAudio || activeEngine !== 'audio-el' || isSeeking || isSwitchingSource) {
       return;
     }
     const cur = Number.isFinite(audio.currentTime) ? audio.currentTime : currentTime;
@@ -6956,7 +7000,7 @@ export function initMusicPlayer() {
 
   audio.addEventListener('pause', () => {
     if (isUnlockingAudio || isSwitchingSource) return;
-    if (isSilentHold) {
+    if (isSilentHoldAudioSource()) {
       if (!explicitPaused && (isPlaying || isLoading)) {
         ensureBackgroundAudioKeepAlive();
         audio.play().catch(() => {});
@@ -7004,7 +7048,7 @@ export function initMusicPlayer() {
   });
 
   audio.addEventListener('ended', () => {
-    if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el') return;
+    if (isSilentHoldAudioSource() || isUnlockingAudio || activeEngine !== 'audio-el') return;
     triggerSeamlessAutoNext('ended');
   });
 
