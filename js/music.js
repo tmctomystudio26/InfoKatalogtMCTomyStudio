@@ -87,7 +87,7 @@ import {
   shouldUseChunkedMseStream,
   shuffleTracksFisherYates,
   toggleTrackInWatchLater,
-} from './music-logic.js?v=157';
+} from './music-logic.js?v=158';
 
 const MUSIC_POS_KEY = 'manifestudio_music_pos_v2';
 const MUSIC_VOL_KEY = 'manifestudio_music_vol_v2';
@@ -118,7 +118,38 @@ const failedStreamUrls = new Set();
 const failedEdgeYoutubeIds = new Set();
 const failedBridgeYoutubeIds = new Set();
 const failedYtIframeVideoIds = new Set();
+const warmedBridgeIds = new Map();
+const BRIDGE_WARMED_TTL_MS = 2 * 60 * 60 * 1000;
 let activeUserResolveCount = 0;
+
+function markBridgeWarmed(key) {
+  const cleanKey = String(key || '').trim();
+  if (!cleanKey) return;
+  warmedBridgeIds.set(cleanKey, Date.now());
+  if (warmedBridgeIds.size > 80) {
+    const oldest = warmedBridgeIds.keys().next().value;
+    if (oldest) warmedBridgeIds.delete(oldest);
+  }
+}
+
+function isBridgeWarmed(key) {
+  const cleanKey = String(key || '').trim();
+  if (!cleanKey) return false;
+  const savedAt = warmedBridgeIds.get(cleanKey) || 0;
+  if (!savedAt) return false;
+  if (Date.now() - savedAt > BRIDGE_WARMED_TTL_MS) {
+    warmedBridgeIds.delete(cleanKey);
+    return false;
+  }
+  return true;
+}
+
+function forgetWarmedBridgeId(...keys) {
+  for (const k of keys) {
+    const cleanKey = String(k || '').trim();
+    if (cleanKey) warmedBridgeIds.delete(cleanKey);
+  }
+}
 
 function readPersistedStreamCacheMap() {
   try {
@@ -1774,6 +1805,7 @@ export function initMusicPlayer() {
     ) {
       if (tid) failedBridgeYoutubeIds.add(tid);
       if (vid) failedBridgeYoutubeIds.add(vid);
+      forgetWarmedBridgeId(tid, vid, failedUrl);
     }
     if (
       String(failedSource || '').toLowerCase() === 'youtube-edge' ||
@@ -2307,16 +2339,21 @@ export function initMusicPlayer() {
         clearSwitchingSourceSoon(250);
         if (activeAudioSourceUrl !== cleanUrl || explicitPaused) return;
         applyPendingAudioSeek();
+        const isTrulyPlaying = audio.readyState >= 3 || (audio.currentTime || 0) >= 0.25;
         isPlaying = true;
-        isLoading = false;
-        finishLoadingProgress();
+        if (isTrulyPlaying) {
+          isLoading = false;
+          finishLoadingProgress();
+        }
         lastError = '';
         consecutiveErrors = 0;
         startTimeTicker();
         syncMediaPositionState();
         renderWidget();
-        notifySubscribers('play');
-        scheduleStreamPrewarm(600);
+        notifySubscribers(isTrulyPlaying ? 'play' : 'loading');
+        if (isTrulyPlaying) {
+          scheduleStreamPrewarm(600);
+        }
       })
       .catch((err) => {
         clearSwitchingSourceSoon(0);
@@ -3565,6 +3602,8 @@ export function initMusicPlayer() {
           !failedStreamUrls.has(currentTrack.streamUrl) &&
           !isTrackEdgePoisoned(currentTrack, currentTrack.streamUrl) &&
           !isTrackBridgePoisoned(currentTrack, currentTrack.streamUrl) &&
+          (!isYoutubeBridgeStreamUrl(currentTrack.streamUrl) ||
+            isBridgeWarmed(currentTrack.videoId || currentTrack.streamUrl)) &&
           canHandoffCurrentTrack('fg-watchdog-upgrade')
         ) {
           handoffToBackgroundSafeAudio('fg-watchdog-upgrade');
@@ -4006,6 +4045,7 @@ export function initMusicPlayer() {
                 const wasChanged = !isPlaying || isLoading || Boolean(lastError);
                 isPlaying = true;
                 isLoading = false;
+                finishLoadingProgress();
                 lastError = '';
                 consecutiveErrors = 0;
                 try {
@@ -4214,21 +4254,13 @@ export function initMusicPlayer() {
     if (ytReady && ytPlayer?.loadVideoById) {
       pendingPlayTrack = null;
       pendingPlayStartSeconds = 0;
-      if (quietSwap) {
-        // Avoid bouncing the buffer bar height (54%) on quiet fallback swaps from failed <audio>
-        isLoading = false;
-        isPlaying = true;
-        finishLoadingProgress();
-        renderWidget();
-        notifySubscribers('play');
-      } else {
-        isLoading = true;
-        if (!isSearching) {
-          beginLoadingProgress('buffering', 'Menyiapkan pemutar YouTube...', 36);
-        }
-        renderWidget();
-        notifySubscribers('loading');
+      isLoading = true;
+      isPlaying = true;
+      if (!quietSwap && !isSearching) {
+        beginLoadingProgress('buffering', 'Memutar YouTube...', 36);
       }
+      renderWidget();
+      notifySubscribers('loading');
       try {
         if (isMuted) ytPlayer.mute?.();
         else ytPlayer.unMute?.();
@@ -4258,13 +4290,17 @@ export function initMusicPlayer() {
   const prefetchedBridgeIds = new Map();
   const BRIDGE_PREFETCH_TTL_MS = 12 * 60 * 1000;
 
-  function triggerBridgePrefetchQuietly(streamUrl, videoId = '') {
-    if (!streamUrl || !isYoutubeBridgeStreamUrl(streamUrl)) return;
+  function triggerBridgePrefetchQuietly(streamUrl, videoId = '', { bypassTtl = false } = {}) {
+    if (!streamUrl || !isYoutubeBridgeStreamUrl(streamUrl)) return Promise.resolve({ status: 'skip' });
     const key = String(videoId || streamUrl).trim();
-    if (failedBridgeYoutubeIds.has(key) || (videoId && failedBridgeYoutubeIds.has(String(videoId).trim()))) return;
+    if (failedBridgeYoutubeIds.has(key) || (videoId && failedBridgeYoutubeIds.has(String(videoId).trim()))) {
+      return Promise.resolve({ status: 'failed' });
+    }
     const now = Date.now();
     const prevAt = prefetchedBridgeIds.get(key) || 0;
-    if (now - prevAt < BRIDGE_PREFETCH_TTL_MS) return;
+    if (!bypassTtl && now - prevAt < BRIDGE_PREFETCH_TTL_MS) {
+      return Promise.resolve({ status: isBridgeWarmed(key) ? 'cached' : 'skipped-ttl' });
+    }
     prefetchedBridgeIds.set(key, now);
     if (prefetchedBridgeIds.size > 60) {
       const oldest = prefetchedBridgeIds.keys().next().value;
@@ -4273,10 +4309,58 @@ export function initMusicPlayer() {
     try {
       const parsed = new URL(streamUrl);
       parsed.pathname = parsed.pathname.replace(/\/stream\/?$/, '/prefetch');
-      fetch(parsed.toString(), { method: 'GET', mode: 'cors', credentials: 'omit' }).catch(() => {});
+      return fetch(parsed.toString(), { method: 'GET', mode: 'cors', credentials: 'omit' })
+        .then((res) => res.json().catch(() => ({})))
+        .then((data) => {
+          const status = String(data?.status || '').toLowerCase();
+          if (status === 'cached') {
+            markBridgeWarmed(key);
+            if (videoId) markBridgeWarmed(videoId);
+          } else if (status === 'cooldown' || status === 'error') {
+            forgetWarmedBridgeId(key, videoId);
+          }
+          return { status: status || 'unknown', data };
+        })
+        .catch(() => ({ status: 'error' }));
     } catch {
-      // Ignore malformed URL
+      return Promise.resolve({ status: 'error' });
     }
+  }
+
+  function warmAndUpgradeColdBridgeTrack(bridgeUrl, track, myEpoch, attempt = 0) {
+    if (!bridgeUrl || !track?.id) return;
+    if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
+    const warmKey = track.videoId || bridgeUrl;
+    triggerBridgePrefetchQuietly(bridgeUrl, track.videoId, { bypassTtl: attempt > 0 })
+      .then((res) => {
+        if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
+        const status = res?.status || '';
+        if (status === 'cached') {
+          markBridgeWarmed(warmKey);
+          if (activeEngine === 'yt-iframe' && canHandoffCurrentTrack('instant-warm-upgrade')) {
+            handoffToBackgroundSafeAudio('instant-warm-upgrade');
+          } else if (!isLoading && isPlaying) {
+            scheduleStreamPrewarm(900);
+          }
+          return;
+        }
+        if (status === 'warming' && attempt < 3) {
+          setTimeout(() => warmAndUpgradeColdBridgeTrack(bridgeUrl, track, myEpoch, attempt + 1), 23000);
+          return;
+        }
+        if (status === 'inflight' && attempt < 4) {
+          setTimeout(() => warmAndUpgradeColdBridgeTrack(bridgeUrl, track, myEpoch, attempt + 1), 10000);
+          return;
+        }
+        if (status === 'busy' && attempt < 3) {
+          setTimeout(() => warmAndUpgradeColdBridgeTrack(bridgeUrl, track, myEpoch, attempt + 1), 8000);
+          return;
+        }
+        if (status === 'cooldown' && !isLoading && isPlaying) {
+          scheduleStreamPrewarm(2000);
+        }
+      })
+      .catch(() => {});
   }
 
   function propagateResolvedStreamToPools(targetTrack, resolvedUrl) {
@@ -4339,7 +4423,16 @@ export function initMusicPlayer() {
             if (cand.streamUrl && !failedStreamUrls.has(cand.streamUrl)) {
               propagateResolvedStreamToPools(cand, cand.streamUrl);
               if (canTriggerBridgePrefetch() && isYoutubeBridgeStreamUrl(cand.streamUrl)) {
-                triggerBridgePrefetchQuietly(cand.streamUrl, cand.videoId || cand.id);
+                const candKey = cand.videoId || cand.id;
+                triggerBridgePrefetchQuietly(cand.streamUrl, candKey).then((res) => {
+                  if (res?.status === 'warming') {
+                    setTimeout(() => {
+                      if (!isLoading && isPlaying && !isBridgeWarmed(candKey)) {
+                        triggerBridgePrefetchQuietly(cand.streamUrl, candKey, { bypassTtl: true });
+                      }
+                    }, 25000);
+                  }
+                });
                 bridgePrefetchBudget -= 1;
               }
               continue;
@@ -4351,7 +4444,16 @@ export function initMusicPlayer() {
             if (resolved) {
               propagateResolvedStreamToPools(cand, resolved);
               if (canTriggerBridgePrefetch() && isYoutubeBridgeStreamUrl(resolved)) {
-                triggerBridgePrefetchQuietly(resolved, cand.videoId || cand.id);
+                const candKey = cand.videoId || cand.id;
+                triggerBridgePrefetchQuietly(resolved, candKey).then((res) => {
+                  if (res?.status === 'warming') {
+                    setTimeout(() => {
+                      if (!isLoading && isPlaying && !isBridgeWarmed(candKey)) {
+                        triggerBridgePrefetchQuietly(resolved, candKey, { bypassTtl: true });
+                      }
+                    }, 25000);
+                  }
+                });
                 bridgePrefetchBudget -= 1;
               }
             }
@@ -4418,7 +4520,25 @@ export function initMusicPlayer() {
     }
     // Always prefer native HTML5 <audio> whenever a valid direct streamUrl exists so playback
     // NEVER stops when locking the screen, minimizing the browser, or switching tabs!
+    // For COLD foreground YouTube Bridge tracks (not yet warm in VPS cache), start YouTube Asli
+    // instantaneously at t=0ms while warming the VPS in parallel, then upgrade quietly once ready.
     if (track.streamUrl && !failedStreamUrls.has(track.streamUrl)) {
+      const isForegroundForInstantYt =
+        isDesktopBrowser || typeof document === 'undefined' || !document.hidden;
+      const isBridgeTrack = isYoutubeBridgeStreamUrl(track.streamUrl);
+      if (
+        !isRetry &&
+        isBridgeTrack &&
+        !isBridgeWarmed(track.videoId || track.streamUrl) &&
+        isForegroundForInstantYt &&
+        track.videoId &&
+        !failedYtIframeVideoIds.has(track.videoId)
+      ) {
+        const bridgeUrlToWarm = track.streamUrl;
+        startYoutubePlaybackForTrack(track, targetStart, { quietSwap: false });
+        warmAndUpgradeColdBridgeTrack(bridgeUrlToWarm, track, myEpoch);
+        return;
+      }
       activeEngine = 'audio-el';
       pendingPlayTrack = null;
       pendingPlayStartSeconds = 0;
@@ -4459,17 +4579,22 @@ export function initMusicPlayer() {
           clearSwitchingSourceSoon(250);
           if (myEpoch !== playbackEpoch || explicitPaused || currentTrack?.id !== track.id) return;
           applyPendingAudioSeek();
+          const isTrulyPlaying = audio.readyState >= 3 || (audio.currentTime || 0) >= 0.25;
           isPlaying = true;
-          isLoading = false;
-          finishLoadingProgress();
+          if (isTrulyPlaying) {
+            isLoading = false;
+            finishLoadingProgress();
+          }
           lastError = '';
           consecutiveErrors = 0;
           startTimeTicker();
           syncMediaPositionState();
           renderWidget();
-          notifySubscribers('play');
+          notifySubscribers(isTrulyPlaying ? 'play' : 'loading');
           // Pre-warm upcoming queue + playlist tracks cleanly in background
-          scheduleStreamPrewarm(600);
+          if (isTrulyPlaying) {
+            scheduleStreamPrewarm(600);
+          }
         })
         .catch((err) => {
           clearSwitchingSourceSoon(0);
@@ -4623,7 +4748,7 @@ export function initMusicPlayer() {
       (isDesktopBrowser || !isHiddenAtStart) && track.videoId && !failedYtIframeVideoIds.has(track.videoId)
         ? Promise.race([
             bgPromise,
-            new Promise((resolve) => setTimeout(() => resolve('__YT_FAST_FALLBACK__'), 4800)),
+            new Promise((resolve) => setTimeout(() => resolve('__YT_FAST_FALLBACK__'), 1600)),
           ])
         : bgPromise;
 
@@ -4662,13 +4787,15 @@ export function initMusicPlayer() {
         }
         // Start full-length YouTube IFrame (always allowed on desktop/laptop even in background tab, or foreground on mobile)
         if ((isDesktopBrowser || !isHiddenNow) && track.videoId && !failedYtIframeVideoIds.has(track.videoId)) {
-          startYoutubePlaybackForTrack(track, getResumeSecondsForTrack(track), { quietSwap: true });
+          startYoutubePlaybackForTrack(track, getResumeSecondsForTrack(track), { quietSwap: false });
           bgPromise
             .then((lateUrl) => {
               if (myEpoch !== playbackEpoch) return;
               if (lateUrl && !failedStreamUrls.has(lateUrl) && !isBlockedAudioWrapperUrl(lateUrl)) {
                 propagateResolvedStreamToPools(track, lateUrl);
-                if (canHandoffCurrentTrack('late-resolved-upgrade')) {
+                if (isYoutubeBridgeStreamUrl(lateUrl) && !isBridgeWarmed(track.videoId || lateUrl)) {
+                  warmAndUpgradeColdBridgeTrack(lateUrl, track, myEpoch);
+                } else if (canHandoffCurrentTrack('late-resolved-upgrade')) {
                   handoffToBackgroundSafeAudio('late-resolved-upgrade');
                 }
               } else if (
@@ -4688,7 +4815,9 @@ export function initMusicPlayer() {
                       if (myEpoch !== playbackEpoch) return;
                       if (retryUrl && !failedStreamUrls.has(retryUrl) && !isBlockedAudioWrapperUrl(retryUrl)) {
                         propagateResolvedStreamToPools(track, retryUrl);
-                        if (canHandoffCurrentTrack('retry-resolved-upgrade')) {
+                        if (isYoutubeBridgeStreamUrl(retryUrl) && !isBridgeWarmed(track.videoId || retryUrl)) {
+                          warmAndUpgradeColdBridgeTrack(retryUrl, track, myEpoch);
+                        } else if (canHandoffCurrentTrack('retry-resolved-upgrade')) {
                           handoffToBackgroundSafeAudio('retry-resolved-upgrade');
                         }
                       }
@@ -6511,23 +6640,41 @@ export function initMusicPlayer() {
     if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el') return;
     audioElUnlocked = true;
     autoResumeAttempts = 0;
+    const isTrulyPlaying = audio.readyState >= 3 || (audio.currentTime || 0) >= 0.25;
     isPlaying = true;
-    isLoading = false;
-    finishLoadingProgress();
+    if (isTrulyPlaying) {
+      isLoading = false;
+      finishLoadingProgress();
+    }
     lastError = '';
     applyPendingAudioSeek();
     startTimeTicker();
     syncMediaSession(currentTrack);
     syncMediaPositionState();
     renderWidget();
-    notifySubscribers('play');
+    notifySubscribers(isTrulyPlaying ? 'play' : 'loading');
   });
 
   audio.addEventListener('playing', () => {
     if (isSilentHold || isUnlockingAudio || activeEngine !== 'audio-el') return;
+    if (isYoutubeBridgeStreamUrl(activeAudioSourceUrl) && currentTrack?.videoId) {
+      markBridgeWarmed(currentTrack.videoId);
+    }
+    const wasLoadingOrPaused = !isPlaying || isLoading || Boolean(lastError);
+    isPlaying = true;
+    isLoading = false;
+    finishLoadingProgress();
+    lastError = '';
+    consecutiveErrors = 0;
     applyPendingAudioSeek();
+    startTimeTicker();
     syncMediaSession(currentTrack);
     syncMediaPositionState();
+    if (wasLoadingOrPaused) {
+      renderWidget();
+      notifySubscribers('play');
+      scheduleStreamPrewarm(600);
+    }
   });
 
   // Native timeupdate fires even when setInterval is throttled in background tabs or locked screens!
@@ -6553,6 +6700,13 @@ export function initMusicPlayer() {
     if (dur > 10 && cur >= dur - 0.8 && !explicitPaused) {
       triggerSeamlessAutoNext('ended');
       return;
+    }
+
+    if (isLoading && cur >= 0.15 && !audio.paused && activeEngine === 'audio-el') {
+      isLoading = false;
+      finishLoadingProgress();
+      renderWidget();
+      notifySubscribers('play');
     }
 
     if (Math.abs(cur - currentTime) >= 0.2 || Math.abs(dur - duration) >= 1) {

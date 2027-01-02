@@ -2306,6 +2306,7 @@ export function isYoutubeEdgeProxyStreamUrl(url = '') {
 
 const PROACTIVE_HANDOFF_REASONS = new Set([
   'fg-watchdog-upgrade',
+  'instant-warm-upgrade',
   'late-resolved-upgrade',
   'retry-resolved-upgrade',
   'error-recovery-upgrade',
