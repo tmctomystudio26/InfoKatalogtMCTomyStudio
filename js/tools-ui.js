@@ -4422,14 +4422,18 @@ export function createToolsHubController({
 
           <span class="ytm-bg-badge" title="${
             mState.activeEngine === 'yt-iframe' && mState.isDesktopBrowser === false
-              ? 'Lagu ini hanya tersedia via pemutar YouTube Asli; di Chrome mobile, audio berhenti saat keluar tab atau layar mati.'
+              ? mState.isWarmingBackgroundAudio
+                ? 'Lagu sedang diputar sambil menyiapkan aliran audio latar belakang agar tetap berputar saat layar mati.'
+                : 'Lagu ini hanya tersedia via pemutar YouTube Asli; di Chrome mobile, audio berhenti saat keluar tab atau layar mati.'
               : 'Tetap memutar otomatis di latar belakang, layar mati & Gambar dalam Gambar'
           }">
             <span class="ytm-bg-dot"></span><span>${
               mState.pipHeadsetMode
                 ? '🎧 Mode Headset (Tanpa PiP)'
                 : mState.activeEngine === 'yt-iframe' && mState.isDesktopBrowser === false
-                ? 'Mode YouTube (Tab/Layar Harus Aktif)'
+                ? mState.isWarmingBackgroundAudio
+                  ? 'Menyiapkan Audio Latar Belakang...'
+                  : 'Mode YouTube (Tab/Layar Harus Aktif)'
                 : mState.activeEngine === 'audio-el' && !mState.isSilentHold
                 ? 'Audio Latar Belakang Aktif'
                 : 'Latar Belakang &amp; PiP Aktif'
