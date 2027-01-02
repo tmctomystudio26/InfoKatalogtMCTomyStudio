@@ -1110,6 +1110,16 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
   const urlCache = new Map();
   const inflightExtracts = new Map();
+  const queuedExtractEntries = new Map();
+  const highPriorityExtractQueue = [];
+  const lowPriorityExtractQueue = [];
+  let activeYtDlpExtracts = 0;
+  let lastHighPriorityStreamAtMs = 0;
+  const maxConcurrentExtracts = Math.max(1, Number(customConfig.maxConcurrentExtracts) || 1);
+  const prefetchQuietAfterStreamMs = Math.max(
+    0,
+    Number(customConfig.prefetchQuietAfterStreamMs ?? 5_000)
+  );
   const failedExtractCooldowns = new Map();
   const lastStreamErrorLogByKey = new Map();
   const seenAdminNonces = new Map();
@@ -1627,11 +1637,23 @@ export function createAltareYtBridgeServer(customConfig = {}) {
             15_000,
             Number(customConfig.ytdlpTimeoutMs) || DEFAULT_YTDLP_TIMEOUT_MS
           );
-          const fallbackTimeoutMs = Math.max(15_000, Math.min(ytdlpTimeoutMs, 22_000));
+          // Hard total deadline across primary + fallbacks so a single song never stalls for 70+ seconds.
+          const totalBudgetMs = Math.max(20_000, Math.min(ytdlpTimeoutMs + 4_000, 34_000));
+          const deadlineMs = Date.now() + totalBudgetMs;
+          const capAttemptTimeout = (desiredMs) => {
+            const remainingMs = deadlineMs - Date.now();
+            if (remainingMs < 6_000) return 0;
+            return Math.min(desiredMs, remainingMs);
+          };
+          const fallbackTimeoutMs = Math.min(ytdlpTimeoutMs, 15_000);
           const nowMs = Date.now();
           const skipPotFirst = potAvailable && nowMs < preferNoPotUntilMs;
           const tryWarpFirst = useWarpProxy && nowMs < preferWarpUntilMs;
           const primaryUsePot = potAvailable && !skipPotFirst;
+          // Fail fast if bgutil-pot hangs so direct cookies fallback still has ~16s inside the 34s budget.
+          const primaryTimeoutMs = primaryUsePot
+            ? Math.min(ytdlpTimeoutMs, 18_000)
+            : Math.min(ytdlpTimeoutMs, 22_000);
 
           const runWithOptionalCookies = async ({
             cookies = '',
@@ -1682,33 +1704,37 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
           // Fast path: if WARP/tv_simply recently proved reliable while cookies timed out/stalled, try it first!
           if (tryWarpFirst) {
-            try {
-              const warpFastRes = await runWithOptionalCookies({
-                usePotAlways: false,
-                proxyUrl: warpProxyUrl,
-                playerClient: 'tv_simply',
-                timeoutMs: fallbackTimeoutMs,
-              });
-              const fastLine = parseUrl(warpFastRes?.stdout);
-              if (fastLine) {
-                return finishSuccess(fastLine, { viaWarp: true, strategy: 'WARP·fast' });
+            const warpFastTimeoutMs = capAttemptTimeout(fallbackTimeoutMs);
+            if (warpFastTimeoutMs > 0) {
+              try {
+                const warpFastRes = await runWithOptionalCookies({
+                  usePotAlways: false,
+                  proxyUrl: warpProxyUrl,
+                  playerClient: 'tv_simply',
+                  timeoutMs: warpFastTimeoutMs,
+                });
+                const fastLine = parseUrl(warpFastRes?.stdout);
+                if (fastLine) {
+                  return finishSuccess(fastLine, { viaWarp: true, strategy: 'WARP·fast' });
+                }
+              } catch (fastErr) {
+                const rescuedFast = extractRescuedAudioUrlFromError(fastErr);
+                if (rescuedFast) {
+                  return finishSuccess(rescuedFast, { viaWarp: true, strategy: 'WARP·rescued' });
+                }
+                preferWarpUntilMs = 0;
               }
-            } catch (fastErr) {
-              const rescuedFast = extractRescuedAudioUrlFromError(fastErr);
-              if (rescuedFast) {
-                return finishSuccess(rescuedFast, { viaWarp: true, strategy: 'WARP·rescued' });
-              }
-              preferWarpUntilMs = 0;
             }
           }
 
           let primaryErrText = '';
           if (masterCookiesPath) {
+            const effPrimaryTimeoutMs = capAttemptTimeout(primaryTimeoutMs) || Math.min(primaryTimeoutMs, 15_000);
             try {
               const execRes = await runWithOptionalCookies({
                 cookies: masterCookiesPath,
                 usePotAlways: primaryUsePot,
-                timeoutMs: ytdlpTimeoutMs,
+                timeoutMs: effPrimaryTimeoutMs,
               });
               const line = parseUrl(execRes?.stdout);
               if (line) {
@@ -1737,25 +1763,28 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           // If cookies + bgutil-pot timed out, retry once without fetch_pot=always in case bgutil-pot stalled.
           if (masterCookiesPath && isTimeout && primaryUsePot) {
             cookiesPotTimeoutStreak += 1;
-            try {
-              const noPotRes = await runWithOptionalCookies({
-                cookies: masterCookiesPath,
-                usePotAlways: false,
-                timeoutMs: fallbackTimeoutMs,
-              });
-              const noPotLine = parseUrl(noPotRes?.stdout);
-              if (noPotLine) {
-                preferNoPotUntilMs = Date.now() + 10 * 60_000;
-                appendLog('warn', 'extract', 'Primary PoT timeout, berhasil fallback cookies tanpa PoT (10 menit)', {
-                  videoId,
+            const noPotTimeoutMs = capAttemptTimeout(fallbackTimeoutMs);
+            if (noPotTimeoutMs > 0) {
+              try {
+                const noPotRes = await runWithOptionalCookies({
+                  cookies: masterCookiesPath,
+                  usePotAlways: false,
+                  timeoutMs: noPotTimeoutMs,
                 });
-                return finishSuccess(noPotLine, { viaWarp: false, strategy: 'cookies·no-pot' });
-              }
-            } catch (noPotErr) {
-              const rescuedNoPot = extractRescuedAudioUrlFromError(noPotErr);
-              if (rescuedNoPot) {
-                preferNoPotUntilMs = Date.now() + 10 * 60_000;
-                return finishSuccess(rescuedNoPot, { viaWarp: false, strategy: 'no-pot·rescued' });
+                const noPotLine = parseUrl(noPotRes?.stdout);
+                if (noPotLine) {
+                  preferNoPotUntilMs = Date.now() + 10 * 60_000;
+                  appendLog('warn', 'extract', 'Primary PoT timeout, berhasil fallback cookies tanpa PoT (10 menit)', {
+                    videoId,
+                  });
+                  return finishSuccess(noPotLine, { viaWarp: false, strategy: 'cookies·no-pot' });
+                }
+              } catch (noPotErr) {
+                const rescuedNoPot = extractRescuedAudioUrlFromError(noPotErr);
+                if (rescuedNoPot) {
+                  preferNoPotUntilMs = Date.now() + 10 * 60_000;
+                  return finishSuccess(rescuedNoPot, { viaWarp: false, strategy: 'no-pot·rescued' });
+                }
               }
             }
           }
@@ -1764,81 +1793,87 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           // (skipping redundant try if we already tried WARP first) or direct anonymous fallback.
           if (!masterCookiesPath || primaryClassified.isAuthIssue || isTimeout) {
             if (useWarpProxy && !tryWarpFirst) {
-              try {
-                const warpRes = await runWithOptionalCookies({
-                  usePotAlways: isTimeout ? false : potAvailable,
-                  proxyUrl: warpProxyUrl,
-                  playerClient: 'tv_simply',
-                  timeoutMs: fallbackTimeoutMs,
-                });
-                const warpLine = parseUrl(warpRes?.stdout);
-                if (warpLine) {
-                  if (isTimeout) {
-                    preferWarpUntilMs = Date.now() + 5 * 60_000;
-                  }
-                  appendLog(
-                    'warn',
-                    'extract',
-                    isTimeout
-                      ? 'Ekstraksi cookies timeout, berhasil fallback via WARP/tv_simply'
-                      : `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies via WARP/tv_simply`,
-                    { videoId }
-                  );
-                  return finishSuccess(warpLine, {
-                    viaWarp: true,
-                    strategy: isTimeout ? 'WARP·timeout-fb' : 'WARP',
-                    alert: primaryClassified.isAuthIssue ? primaryClassified : null,
+              const warpTimeoutMs = capAttemptTimeout(fallbackTimeoutMs);
+              if (warpTimeoutMs > 0) {
+                try {
+                  const warpRes = await runWithOptionalCookies({
+                    usePotAlways: isTimeout ? false : potAvailable,
+                    proxyUrl: warpProxyUrl,
+                    playerClient: 'tv_simply',
+                    timeoutMs: warpTimeoutMs,
                   });
-                }
-              } catch (warpErr) {
-                const rescuedWarpUrl = extractRescuedAudioUrlFromError(warpErr);
-                if (rescuedWarpUrl) {
-                  if (isTimeout) {
-                    preferWarpUntilMs = Date.now() + 5 * 60_000;
+                  const warpLine = parseUrl(warpRes?.stdout);
+                  if (warpLine) {
+                    if (isTimeout) {
+                      preferWarpUntilMs = Date.now() + 5 * 60_000;
+                    }
+                    appendLog(
+                      'warn',
+                      'extract',
+                      isTimeout
+                        ? 'Ekstraksi cookies timeout, berhasil fallback via WARP/tv_simply'
+                        : `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies via WARP/tv_simply`,
+                      { videoId }
+                    );
+                    return finishSuccess(warpLine, {
+                      viaWarp: true,
+                      strategy: isTimeout ? 'WARP·timeout-fb' : 'WARP',
+                      alert: primaryClassified.isAuthIssue ? primaryClassified : null,
+                    });
                   }
-                  appendLog(
-                    'warn',
-                    'extract',
-                    `Fallback URL audio WARP berhasil diselamatkan (${primaryClassified.code})`,
-                    { videoId }
-                  );
-                  return finishSuccess(rescuedWarpUrl, {
-                    viaWarp: true,
-                    strategy: 'WARP·rescued',
-                    alert: primaryClassified.isAuthIssue ? primaryClassified : null,
-                  });
+                } catch (warpErr) {
+                  const rescuedWarpUrl = extractRescuedAudioUrlFromError(warpErr);
+                  if (rescuedWarpUrl) {
+                    if (isTimeout) {
+                      preferWarpUntilMs = Date.now() + 5 * 60_000;
+                    }
+                    appendLog(
+                      'warn',
+                      'extract',
+                      `Fallback URL audio WARP berhasil diselamatkan (${primaryClassified.code})`,
+                      { videoId }
+                    );
+                    return finishSuccess(rescuedWarpUrl, {
+                      viaWarp: true,
+                      strategy: 'WARP·rescued',
+                      alert: primaryClassified.isAuthIssue ? primaryClassified : null,
+                    });
+                  }
                 }
               }
             }
 
             if (masterCookiesPath && primaryClassified.isAuthIssue) {
-              try {
-                const anonRes = await runWithOptionalCookies({
-                  usePotAlways: potAvailable,
-                  timeoutMs: fallbackTimeoutMs,
-                });
-                const anonLine = parseUrl(anonRes?.stdout);
-                if (anonLine) {
-                  appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies`, {
-                    videoId,
+              const anonTimeoutMs = capAttemptTimeout(fallbackTimeoutMs);
+              if (anonTimeoutMs > 0) {
+                try {
+                  const anonRes = await runWithOptionalCookies({
+                    usePotAlways: potAvailable,
+                    timeoutMs: anonTimeoutMs,
                   });
-                  return finishSuccess(anonLine, {
-                    viaWarp: false,
-                    strategy: 'anon',
-                    alert: primaryClassified,
-                  });
-                }
-              } catch (anonErr) {
-                const rescuedAnonUrl = extractRescuedAudioUrlFromError(anonErr);
-                if (rescuedAnonUrl) {
-                  appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), URL fallback berhasil diselamatkan`, {
-                    videoId,
-                  });
-                  return finishSuccess(rescuedAnonUrl, {
-                    viaWarp: false,
-                    strategy: 'anon·rescued',
-                    alert: primaryClassified,
-                  });
+                  const anonLine = parseUrl(anonRes?.stdout);
+                  if (anonLine) {
+                    appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), berhasil fallback tanpa cookies`, {
+                      videoId,
+                    });
+                    return finishSuccess(anonLine, {
+                      viaWarp: false,
+                      strategy: 'anon',
+                      alert: primaryClassified,
+                    });
+                  }
+                } catch (anonErr) {
+                  const rescuedAnonUrl = extractRescuedAudioUrlFromError(anonErr);
+                  if (rescuedAnonUrl) {
+                    appendLog('warn', 'extract', `Cookies ditolak (${primaryClassified.code}), URL fallback berhasil diselamatkan`, {
+                      videoId,
+                    });
+                    return finishSuccess(rescuedAnonUrl, {
+                      viaWarp: false,
+                      strategy: 'anon·rescued',
+                      alert: primaryClassified,
+                    });
+                  }
                 }
               }
             }
@@ -1872,7 +1907,62 @@ export function createAltareYtBridgeServer(customConfig = {}) {
     }
   }
 
-  async function getCachedOrExtractAudioUrl(videoId, { forceRefresh = false } = {}) {
+  function drainExtractQueue() {
+    while (activeYtDlpExtracts < maxConcurrentExtracts) {
+      const next = highPriorityExtractQueue.shift() || lowPriorityExtractQueue.shift();
+      if (!next) break;
+      queuedExtractEntries.delete(next.videoId);
+      activeYtDlpExtracts += 1;
+      next.start();
+    }
+  }
+
+  function promoteQueuedExtract(videoId) {
+    const entry = queuedExtractEntries.get(videoId);
+    if (!entry || entry.priority === 'high') return;
+    const idx = lowPriorityExtractQueue.indexOf(entry);
+    if (idx !== -1) {
+      lowPriorityExtractQueue.splice(idx, 1);
+      entry.priority = 'high';
+      highPriorityExtractQueue.push(entry);
+    }
+  }
+
+  function acquireExtractSlot(videoId, priority = 'high') {
+    const normalizedPriority = priority === 'low' ? 'low' : 'high';
+    if (activeYtDlpExtracts < maxConcurrentExtracts && highPriorityExtractQueue.length === 0) {
+      activeYtDlpExtracts += 1;
+      return Promise.resolve({ waitMs: 0 });
+    }
+    const queuedAtMs = Date.now();
+    return new Promise((resolve) => {
+      const entry = {
+        videoId,
+        priority: normalizedPriority,
+        start: () => resolve({ waitMs: Date.now() - queuedAtMs }),
+      };
+      queuedExtractEntries.set(videoId, entry);
+      if (normalizedPriority === 'high') {
+        highPriorityExtractQueue.push(entry);
+      } else {
+        lowPriorityExtractQueue.push(entry);
+      }
+      drainExtractQueue();
+    });
+  }
+
+  function releaseExtractSlot() {
+    activeYtDlpExtracts = Math.max(0, activeYtDlpExtracts - 1);
+    drainExtractQueue();
+  }
+
+  async function getCachedOrExtractAudioUrl(
+    videoId,
+    { forceRefresh = false, priority = 'high', markStreamActivity = false } = {}
+  ) {
+    if (markStreamActivity) {
+      lastHighPriorityStreamAtMs = Date.now();
+    }
     if (!forceRefresh && urlCache.has(videoId)) {
       const cached = urlCache.get(videoId);
       const now = Date.now();
@@ -1899,11 +1989,15 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
     stats.cacheMisses += 1;
     if (inflightExtracts.has(videoId)) {
+      if (priority === 'high') {
+        promoteQueuedExtract(videoId);
+      }
       return inflightExtracts.get(videoId);
     }
 
-    const startedMs = Date.now();
     const job = (async () => {
+      const { waitMs } = await acquireExtractSlot(videoId, priority);
+      const startedMs = Date.now();
       try {
         stats.ytDlpExtracts += 1;
         const directUrl = await extractFn(videoId);
@@ -1943,7 +2037,10 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         } else {
           lastAuthAlert = null;
         }
-        appendLog('info', 'extract', `Ekstrak audio berhasil (${latencyMs} ms${strategy ? ` · ${strategy}` : ''})`, {
+        const metaParts = [`${latencyMs} ms`];
+        if (waitMs >= 100) metaParts.push(`antre ${waitMs} ms`);
+        if (strategy) metaParts.push(strategy);
+        appendLog('info', 'extract', `Ekstrak audio berhasil (${metaParts.join(' · ')})`, {
           videoId,
           latencyMs,
         });
@@ -1984,6 +2081,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         throw wrappedErr;
       } finally {
         inflightExtracts.delete(videoId);
+        releaseExtractSlot();
       }
     })();
 
@@ -2123,6 +2221,9 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         ...stats,
         cacheSize: urlCache.size,
         cooldownCount: failedExtractCooldowns.size,
+        ytDlpActive: activeYtDlpExtracts,
+        ytDlpQueueDepth: highPriorityExtractQueue.length + lowPriorityExtractQueue.length,
+        maxConcurrentExtracts,
         cacheItems: cacheItems.slice(-25).reverse(),
         secretConfigured: Boolean(secret),
         potServerActive: potHealthCache.active,
@@ -2409,11 +2510,20 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         sendJson(res, 202, { ok: true, status: 'inflight', videoId }, corsOrigin);
         return;
       }
-      if (inflightExtracts.size >= 2) {
+      const hasBusyExtract =
+        activeYtDlpExtracts > 0 ||
+        highPriorityExtractQueue.length > 0 ||
+        lowPriorityExtractQueue.length > 0 ||
+        inflightExtracts.size >= 1;
+      const inStreamQuietWindow =
+        prefetchQuietAfterStreamMs > 0 &&
+        lastHighPriorityStreamAtMs > 0 &&
+        Date.now() - lastHighPriorityStreamAtMs < prefetchQuietAfterStreamMs;
+      if (hasBusyExtract || inStreamQuietWindow) {
         sendJson(res, 202, { ok: true, status: 'busy', videoId }, corsOrigin);
         return;
       }
-      getCachedOrExtractAudioUrl(videoId).catch(() => {});
+      getCachedOrExtractAudioUrl(videoId, { priority: 'low' }).catch(() => {});
       sendJson(res, 202, { ok: true, status: 'warming', videoId }, corsOrigin);
       return;
     }
@@ -2464,7 +2574,10 @@ export function createAltareYtBridgeServer(customConfig = {}) {
     }
 
     const fetchRangeWithRetry = async (targetRangeHeader, { method = 'GET' } = {}) => {
-      let mediaUrl = await getCachedOrExtractAudioUrl(videoId);
+      let mediaUrl = await getCachedOrExtractAudioUrl(videoId, {
+        priority: 'high',
+        markStreamActivity: true,
+      });
       const doFetch = async (targetUrl, viaWarp = false) => {
         const ac = new AbortController();
         const abortUpstream = () => ac.abort();
@@ -2498,7 +2611,11 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         }
         res.off('close', attempt.abortUpstream);
         urlCache.delete(videoId);
-        mediaUrl = await getCachedOrExtractAudioUrl(videoId, { forceRefresh: true });
+        mediaUrl = await getCachedOrExtractAudioUrl(videoId, {
+          forceRefresh: true,
+          priority: 'high',
+          markStreamActivity: true,
+        });
         attempt = await doFetch(mediaUrl, Boolean(urlCache.get(videoId)?.viaWarp));
       } else if (attempt.viaWarp && (attempt.upstream.status === 403 || attempt.upstream.status === 410)) {
         urlCache.delete(videoId);

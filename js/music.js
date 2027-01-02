@@ -4230,11 +4230,14 @@ export function initMusicPlayer() {
             limit: 6,
           });
           // Serialized spaced prewarm (1 worker) so Audius never throws 429 rate-limit spikes
-          // Only trigger VPS yt-dlp /prefetch for the top 2 upcoming youtube-bridge tracks to avoid bot pressure.
-          let bridgePrefetchBudget = 2;
+          // Only trigger VPS yt-dlp /prefetch for the single next upcoming track, and only after
+          // the active track has finished loading and is actively playing so CPU is never starved.
+          let bridgePrefetchBudget = 1;
+          const canTriggerBridgePrefetch = () =>
+            bridgePrefetchBudget > 0 && !isLoading && isPlaying && activeUserResolveCount === 0;
           for (const cand of candidates) {
             if (!cand) continue;
-            if (activeUserResolveCount > 0) {
+            if (activeUserResolveCount > 0 || isLoading) {
               prewarmPendingTrigger = true;
               await new Promise((r) => setTimeout(r, 950));
               continue;
@@ -4242,7 +4245,7 @@ export function initMusicPlayer() {
             hydrateTrackStreamFromCache(cand);
             if (cand.streamUrl && !failedStreamUrls.has(cand.streamUrl)) {
               propagateResolvedStreamToPools(cand, cand.streamUrl);
-              if (bridgePrefetchBudget > 0 && isYoutubeBridgeStreamUrl(cand.streamUrl)) {
+              if (canTriggerBridgePrefetch() && isYoutubeBridgeStreamUrl(cand.streamUrl)) {
                 triggerBridgePrefetchQuietly(cand.streamUrl, cand.videoId || cand.id);
                 bridgePrefetchBudget -= 1;
               }
@@ -4254,7 +4257,7 @@ export function initMusicPlayer() {
             }).catch(() => '');
             if (resolved) {
               propagateResolvedStreamToPools(cand, resolved);
-              if (bridgePrefetchBudget > 0 && isYoutubeBridgeStreamUrl(resolved)) {
+              if (canTriggerBridgePrefetch() && isYoutubeBridgeStreamUrl(resolved)) {
                 triggerBridgePrefetchQuietly(resolved, cand.videoId || cand.id);
                 bridgePrefetchBudget -= 1;
               }

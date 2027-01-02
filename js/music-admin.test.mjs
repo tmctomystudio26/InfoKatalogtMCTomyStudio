@@ -1337,5 +1337,101 @@ describe('music-admin-core edge API & subdomain middleware', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('serializes yt-dlp extractions to 1 active slot and blocks /prefetch during active or recent /stream requests', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-serial-queue-'));
+    const cookiesFile = path.join(tmpDir, 'c.txt');
+    fs.writeFileSync(cookiesFile, buildSampleCookies(), 'utf8');
+
+    let currentActive = 0;
+    let maxActive = 0;
+    const extractOrder = [];
+
+    const bridge = createAltareYtBridgeServer({
+      secret: 'queue-test-secret-123',
+      port: 0,
+      host: '127.0.0.1',
+      cookiesPath: cookiesFile,
+      disableSampleTimer: true,
+      prefetchQuietAfterStreamMs: 400,
+      extractAudioUrl: async (videoId) => {
+        currentActive += 1;
+        maxActive = Math.max(maxActive, currentActive);
+        extractOrder.push(videoId);
+        try {
+          await new Promise((r) => setTimeout(r, 90));
+          return `https://rr1---sn.googlevideo.com/videoplayback?id=${videoId}&mime=audio/mp4`;
+        } finally {
+          currentActive -= 1;
+        }
+      },
+      fetchUpstream: async () => new Response('audio', { status: 206, headers: { 'content-type': 'audio/mp4' } }),
+    });
+
+    const { host, port } = await bridge.start();
+    const baseUrl = `http://${host}:${port}`;
+    try {
+      const signFor = (videoId) =>
+        buildSignedBridgeStreamUrl({
+          bridgeUrl: baseUrl,
+          videoId,
+          secret: 'queue-test-secret-123',
+        });
+
+      const [u1, u2, u3, uPf] = await Promise.all([
+        signFor('vidOne00001'),
+        signFor('vidTwo00002'),
+        signFor('vidThr00003'),
+        signFor('vidPrf00004'),
+      ]);
+
+      // Start 3 distinct /stream requests simultaneously and fire /prefetch 15ms later
+      const p1 = fetch(u1);
+      const p2 = fetch(u2);
+      const p3 = fetch(u3);
+      await new Promise((r) => setTimeout(r, 15));
+      const pfDuringStream = await fetch(uPf.replace('/stream?', '/prefetch?'));
+      assert.equal(pfDuringStream.status, 202);
+      assert.equal((await pfDuringStream.json()).status, 'busy');
+
+      const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+      assert.equal(r1.status, 206);
+      assert.equal(r2.status, 206);
+      assert.equal(r3.status, 206);
+      await Promise.all([r1.arrayBuffer(), r2.arrayBuffer(), r3.arrayBuffer()]);
+
+      assert.equal(maxActive, 1);
+      assert.deepEqual(extractOrder.sort(), ['vidOne00001', 'vidThr00003', 'vidTwo00002']);
+
+      // Immediately after /stream finished, quiet window keeps /prefetch busy
+      const pfDuringQuiet = await fetch(uPf.replace('/stream?', '/prefetch?'));
+      assert.equal(pfDuringQuiet.status, 202);
+      assert.equal((await pfDuringQuiet.json()).status, 'busy');
+      assert.equal(extractOrder.includes('vidPrf00004'), false);
+
+      // Telemetry exposes queue state
+      const hTel = await signAdminBridgeHeaders({
+        method: 'GET',
+        pathname: '/admin/telemetry',
+        secret: 'queue-test-secret-123',
+      });
+      const tel = await (await fetch(`${baseUrl}/admin/telemetry`, { headers: hTel })).json();
+      assert.equal(tel.bridge.maxConcurrentExtracts, 1);
+      assert.equal(tel.bridge.ytDlpActive, 0);
+      assert.equal(tel.bridge.ytDlpQueueDepth, 0);
+
+      // Once quiet window passes, /prefetch is allowed to warm the upcoming track
+      await new Promise((r) => setTimeout(r, 450));
+      const pfAfterQuiet = await fetch(uPf.replace('/stream?', '/prefetch?'));
+      assert.equal(pfAfterQuiet.status, 202);
+      assert.equal((await pfAfterQuiet.json()).status, 'warming');
+      await new Promise((r) => setTimeout(r, 140));
+      assert.equal(extractOrder.includes('vidPrf00004'), true);
+      assert.equal(maxActive, 1);
+    } finally {
+      await bridge.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
