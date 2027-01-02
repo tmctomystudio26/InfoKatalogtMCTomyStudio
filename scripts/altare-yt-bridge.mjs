@@ -1401,20 +1401,52 @@ export function createAltareYtBridgeServer(customConfig = {}) {
         }
       };
 
+      let webController = null;
+      let webStreamClosed = false;
+      const closeWebStream = () => {
+        if (webStreamClosed || !webController) return;
+        webStreamClosed = true;
+        try {
+          webController.close();
+        } catch {
+          // Ignore ERR_INVALID_STATE when consumer already cancelled
+        }
+      };
+      const errorWebStream = (err) => {
+        if (webStreamClosed || !webController) return;
+        webStreamClosed = true;
+        try {
+          webController.error(err);
+        } catch {
+          // Ignore ERR_INVALID_STATE when consumer already cancelled
+        }
+      };
+
       const safeWriteBody = (data) => {
-        if (bodyClosed || bodyPass.destroyed || bodyPass.writableEnded || bodyPass.writableFinished) {
+        if (bodyClosed || webStreamClosed || bodyPass.destroyed || bodyPass.writableEnded || bodyPass.writableFinished) {
           return false;
         }
         try {
-          bodyPass.write(data);
+          if (webController) {
+            webController.enqueue(data instanceof Uint8Array ? data : new Uint8Array(data));
+            if (typeof webController.desiredSize === 'number' && webController.desiredSize <= 0) {
+              child.stdout?.pause?.();
+            }
+          } else {
+            bodyPass.write(data);
+          }
           return true;
         } catch {
           bodyClosed = true;
+          webStreamClosed = true;
           return false;
         }
       };
 
       const safeEndBody = () => {
+        if (webController) {
+          closeWebStream();
+        }
         if (bodyClosed || bodyPass.destroyed || bodyPass.writableEnded || bodyPass.writableFinished) {
           return;
         }
@@ -1426,6 +1458,10 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       };
 
       const safeDestroyBody = (err) => {
+        if (webController) {
+          if (err) errorWebStream(err);
+          else closeWebStream();
+        }
         if (bodyClosed || bodyPass.destroyed) return;
         bodyClosed = true;
         try {
@@ -1509,7 +1545,28 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
           headerDone = true;
           settled = true;
-          const webBody = method === 'HEAD' ? null : Readable.toWeb(bodyPass);
+          const webBody =
+            method === 'HEAD'
+              ? null
+              : new ReadableStream(
+                  {
+                    start(controller) {
+                      webController = controller;
+                    },
+                    pull() {
+                      if (!webStreamClosed && !bodyClosed) {
+                        child.stdout?.resume?.();
+                      }
+                    },
+                    cancel() {
+                      webStreamClosed = true;
+                      bodyClosed = true;
+                      safeKillChild();
+                      safeDestroyBody();
+                    },
+                  },
+                  { highWaterMark: 4 }
+                );
           if (method !== 'HEAD' && headerBuf.length > 0) {
             if (!safeWriteBody(headerBuf)) {
               safeKillChild();
@@ -2527,21 +2584,34 @@ export function createAltareYtBridgeServer(customConfig = {}) {
 
       const pipeChunkStream = (bodyStream, cleanupAbort) =>
         new Promise((resolve, reject) => {
-          const nodeStream = Readable.fromWeb(bodyStream);
+          let done = false;
           let bytesRead = 0;
+          const nodeStream = Readable.fromWeb(bodyStream);
+          const onResClose = () => {
+            try {
+              nodeStream.destroy();
+            } catch {
+              // Ignore
+            }
+            settle();
+          };
+          const settle = (err) => {
+            if (done) return;
+            done = true;
+            res.off('close', cleanupAbort);
+            res.off('close', onResClose);
+            if (err) reject(err);
+            else resolve(bytesRead);
+          };
           nodeStream.on('data', (chunk) => {
             const len = chunk.length || 0;
             bytesRead += len;
             stats.bytesServedTotal += len;
           });
-          nodeStream.on('error', (err) => {
-            res.off('close', cleanupAbort);
-            reject(err);
-          });
-          nodeStream.on('end', () => {
-            res.off('close', cleanupAbort);
-            resolve(bytesRead);
-          });
+          nodeStream.once('error', (err) => settle(err));
+          nodeStream.once('end', () => settle());
+          nodeStream.once('close', () => settle());
+          res.once('close', onResClose);
           nodeStream.pipe(res, { end: false });
         });
 
@@ -2573,7 +2643,15 @@ export function createAltareYtBridgeServer(customConfig = {}) {
       res.off('close', onClientClose);
       if (!res.writableEnded) res.end();
     } catch (err) {
-      if (err?.name === 'AbortError' || res.writableEnded) return;
+      if (err?.name === 'AbortError' || res.writableEnded || res.destroyed) return;
+      if (res.headersSent) {
+        try {
+          res.end();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
       const errCode = String(err?.bridgeErrorCode || '');
       const fromCooldown = Boolean(err?.fromCooldown);
       const retryAfterSec = Number(err?.retryAfterSec) || 0;
