@@ -1650,9 +1650,9 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           const skipPotFirst = potAvailable && nowMs < preferNoPotUntilMs;
           const tryWarpFirst = useWarpProxy && nowMs < preferWarpUntilMs;
           const primaryUsePot = potAvailable && !skipPotFirst;
-          // Fail fast if bgutil-pot hangs so direct cookies fallback still has ~16s inside the 34s budget.
+          // Fail fast if bgutil-pot hangs so direct cookies fallback (~2s) takes over immediately.
           const primaryTimeoutMs = primaryUsePot
-            ? Math.min(ytdlpTimeoutMs, 18_000)
+            ? Math.min(ytdlpTimeoutMs, 12_000)
             : Math.min(ytdlpTimeoutMs, 22_000);
 
           const runWithOptionalCookies = async ({

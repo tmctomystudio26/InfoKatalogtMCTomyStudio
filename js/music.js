@@ -2336,8 +2336,9 @@ export function initMusicPlayer() {
    * and per-chunk retry with seamless fallback to native `<audio src>` if needed.
    */
   function attachChunkedMseSource(cleanUrl, { startSeconds = 0 } = {}) {
-    const MSE_FIRST_BATCH_BYTES = 2 * 1024 * 1024;
-    const MSE_BATCH_BYTES = 4 * 1024 * 1024;
+    const MSE_STARTUP_BYTES = 384 * 1024;
+    const MSE_FIRST_BATCH_BYTES = 512 * 1024;
+    const MSE_BATCH_BYTES = 2 * 1024 * 1024;
     const MSE_BUFFER_AHEAD_TARGET_SEC = 180;
     const MSE_EVICT_BEHIND_SEC = 90;
     const MSE_EVICT_TRIGGER_TIME_SEC = 120;
@@ -2461,8 +2462,9 @@ export function initMusicPlayer() {
       }
     };
 
-    const fetchRangeWithRetry = async (startByte, endByte, seekGen) => {
+    const fetchRangeWithRetry = async (startByte, endByte, seekGen, { onProgress = null } = {}) => {
       const delays = [0, 450, 1100, 2400];
+      const expectedBytes = Math.max(0, endByte - startByte + 1);
       let lastErr = null;
       for (let attempt = 0; attempt <= MSE_MAX_CHUNKS_PER_RETRY; attempt += 1) {
         if (state.destroyed || seekGen !== state.lastSeekGen) return null;
@@ -2472,7 +2474,7 @@ export function initMusicPlayer() {
         }
         const ac = new AbortController();
         state.abortController = ac;
-        const reqTimer = setTimeout(() => ac.abort(), 35000);
+        const reqTimer = setTimeout(() => ac.abort(), 30000);
         try {
           const res = await fetch(cleanUrl, {
             method: 'GET',
@@ -2481,7 +2483,6 @@ export function initMusicPlayer() {
             headers: { Range: `bytes=${startByte}-${endByte}` },
             signal: ac.signal,
           });
-          clearTimeout(reqTimer);
           if (state.destroyed || seekGen !== state.lastSeekGen) return null;
           if (!res.ok && res.status !== 206) {
             const err = new Error(`http-${res.status}`);
@@ -2522,11 +2523,40 @@ export function initMusicPlayer() {
           if (totalMatch) {
             state.totalFileBytes = Number.parseInt(totalMatch[1], 10) || state.totalFileBytes;
           }
+          if (onProgress && res.body && typeof res.body.getReader === 'function') {
+            const contentLen = Number.parseInt(res.headers.get('content-length') || '0', 10) || expectedBytes;
+            const reader = res.body.getReader();
+            const chunks = [];
+            let received = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (state.destroyed || seekGen !== state.lastSeekGen) {
+                try {
+                  reader.cancel();
+                } catch {
+                  // Ignore cancel error
+                }
+                return null;
+              }
+              if (value && value.byteLength > 0) {
+                chunks.push(value);
+                received += value.byteLength;
+                onProgress(received, contentLen);
+              }
+            }
+            const merged = new Uint8Array(received);
+            let offset = 0;
+            for (const c of chunks) {
+              merged.set(c, offset);
+              offset += c.byteLength;
+            }
+            return merged;
+          }
           const ab = await res.arrayBuffer();
           if (state.destroyed || seekGen !== state.lastSeekGen) return null;
           return new Uint8Array(ab);
         } catch (err) {
-          clearTimeout(reqTimer);
           if (state.destroyed || seekGen !== state.lastSeekGen) return null;
           if (
             err?.nonMp4 ||
@@ -2539,6 +2569,7 @@ export function initMusicPlayer() {
           }
           lastErr = err;
         } finally {
+          clearTimeout(reqTimer);
           if (state.abortController === ac) state.abortController = null;
         }
       }
@@ -2690,8 +2721,21 @@ export function initMusicPlayer() {
         const seekGen = state.lastSeekGen;
         try {
           const startAt = state.pendingStartSeekSec;
-          const initialEndByte = startAt > 2 ? 65535 : MSE_FIRST_BATCH_BYTES - 1;
-          let leadBytes = await fetchRangeWithRetry(0, initialEndByte, seekGen);
+          const initialEndByte = startAt > 2 ? 65535 : MSE_STARTUP_BYTES - 1;
+          let lastUiProgressAt = 0;
+          const onStartupBytesProgress = (received, total) => {
+            if (!isLoading || state.destroyed || seekGen !== state.lastSeekGen) return;
+            const now = Date.now();
+            if (received < total && now - lastUiProgressAt < 220) return;
+            lastUiProgressAt = now;
+            const recKb = Math.round(received / 1024);
+            const totKb = Math.max(recKb, Math.round((total || initialEndByte + 1) / 1024));
+            const pct = 42 + Math.min(50, Math.round((received / Math.max(1, total || initialEndByte + 1)) * 50));
+            advanceLoadingProgress(pct, `Memuat audio awal (${recKb}/${totKb} KB)...`);
+          };
+          let leadBytes = await fetchRangeWithRetry(0, initialEndByte, seekGen, {
+            onProgress: onStartupBytesProgress,
+          });
           if (!leadBytes || state.destroyed || seekGen !== state.lastSeekGen) return;
 
           let parsed = parseIsoBmffInitAndSidx(leadBytes);
