@@ -435,11 +435,13 @@ export function buildYtDlpExtractArgs(
     args.push('--extractor-args', `youtube:${ytExtractorParts.join(';')}`);
   }
   args.push(
+    '-4',
     '--ignore-config',
-    '--no-cache-dir',
+    '--cache-dir',
+    '/tmp/yt-dlp-cache',
     '--no-playlist',
     '--socket-timeout',
-    '8',
+    '6',
     '--retries',
     '1',
     '--js-runtimes',
@@ -1634,11 +1636,12 @@ export function createAltareYtBridgeServer(customConfig = {}) {
               .find((s) => /^https:\/\//i.test(s));
 
           const ytdlpTimeoutMs = Math.max(
-            15_000,
+            20_000,
             Number(customConfig.ytdlpTimeoutMs) || DEFAULT_YTDLP_TIMEOUT_MS
           );
-          // Hard total deadline across primary + fallbacks so a single song never stalls for 70+ seconds.
-          const totalBudgetMs = Math.max(20_000, Math.min(ytdlpTimeoutMs + 4_000, 34_000));
+          // On small Altare containers with -4 + cache-dir, yt-dlp solves heavy EJS tracks in ~25-29s.
+          // Give primary enough headroom (38s) to actually succeed & populate urlCache, while capping total at 42s.
+          const totalBudgetMs = Math.max(38_000, Math.min(ytdlpTimeoutMs + 12_000, 42_000));
           const deadlineMs = Date.now() + totalBudgetMs;
           const capAttemptTimeout = (desiredMs) => {
             const remainingMs = deadlineMs - Date.now();
@@ -1650,10 +1653,7 @@ export function createAltareYtBridgeServer(customConfig = {}) {
           const skipPotFirst = potAvailable && nowMs < preferNoPotUntilMs;
           const tryWarpFirst = useWarpProxy && nowMs < preferWarpUntilMs;
           const primaryUsePot = potAvailable && !skipPotFirst;
-          // Fail fast if bgutil-pot hangs so direct cookies fallback (~2s) takes over immediately.
-          const primaryTimeoutMs = primaryUsePot
-            ? Math.min(ytdlpTimeoutMs, 12_000)
-            : Math.min(ytdlpTimeoutMs, 22_000);
+          const primaryTimeoutMs = Math.min(totalBudgetMs, 38_000);
 
           const runWithOptionalCookies = async ({
             cookies = '',

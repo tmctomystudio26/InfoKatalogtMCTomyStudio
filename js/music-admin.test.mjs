@@ -691,8 +691,11 @@ describe('music-admin-core edge API & subdomain middleware', () => {
 
   it('classifies yt-dlp failures accurately, preserves fast flags, and exposes VPS offline/authAlert summaries', () => {
     const args = buildYtDlpExtractArgs('rsaOSb73mO0', '/tmp/ck.txt');
+    assert.ok(args.includes('-4'));
     assert.ok(args.includes('--ignore-config'));
-    assert.ok(args.includes('--no-cache-dir'));
+    assert.ok(args.includes('--cache-dir'));
+    assert.ok(args.includes('/tmp/yt-dlp-cache'));
+    assert.equal(args.includes('--no-cache-dir'), false);
     assert.ok(args.includes('--socket-timeout'));
     assert.ok(args.includes('--retries'));
     assert.equal(args.includes('--no-warnings'), false);
